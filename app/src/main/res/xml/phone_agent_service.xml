@@ -16,5 +16,6 @@
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
+    android:canRequestFilterKeyEvents="true"
     android:description="@string/phone_agent_description"
     android:notificationTimeout="100" />

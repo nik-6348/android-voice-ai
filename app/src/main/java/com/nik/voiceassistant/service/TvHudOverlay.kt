@@ -61,7 +61,7 @@ object TvHudOverlay {
     private var dismissRunnable: Runnable? = null
 
     @Volatile
-    var isOverlayEnabled = false
+    var isOverlayEnabled = true
 
     @Volatile
     private var isVisible = false
@@ -93,26 +93,30 @@ object TvHudOverlay {
         if (!isOverlayEnabled) return
         mainHandler.post {
             try {
+                if (isVisible && isFullScreenMode) {
+                    // Already actively showing full screen listening HUD
+                    return@post
+                }
                 isActionRunningOrCompleted = false
                 val service = PhoneAgentService.instance
                 val hostContext = service ?: context.applicationContext
                 ensureViews(hostContext)
 
-                isFullScreenMode = false
-                fullScreenLayout?.visibility = View.GONE
-                compactLayout?.visibility = View.VISIBLE
-                stopWaveAnimation()
+                isFullScreenMode = true
+                fullScreenLayout?.visibility = View.VISIBLE
+                compactLayout?.visibility = View.GONE
 
-                compactTitleView?.text = "● Sun raha hoon..."
-                compactSubtitleView?.visibility = View.VISIBLE
-                compactSubtitleView?.text = "Boliye, kya chalana hai?"
-                setDotColor(Color.parseColor("#10B981")) // Emerald Green
+                statusBadgeView?.text = "● SUN RAHA HOON"
+                statusBadgeView?.setTextColor(Color.parseColor("#10B981"))
+                listeningSpeechView?.text = "Boliye, kya dekhna ya chalana hai?"
+                listeningSpeechView?.setTextColor(Color.parseColor("#94A3B8"))
+                answerCardContainer?.visibility = View.GONE
 
-                attachOrUpdateWindow(hostContext, isFullScreen = false)
-                startOrbPulseAnimation(compactDotView)
+                attachOrUpdateWindow(hostContext, isFullScreen = true)
+                startWaveAnimation()
 
-                // 2.0s auto-dismiss if user says nothing!
-                scheduleDismiss(2000L)
+                // 4.0s auto-dismiss if user says nothing!
+                scheduleDismiss(4000L)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to show listening HUD: ${e.message}")
             }
@@ -120,22 +124,57 @@ object TvHudOverlay {
     }
 
     /**
-     * Updates recognized speech in real time in the compact bottom pill.
+     * Updates recognized speech in real time in Shiv's listening overlay.
      */
     fun updateSpeech(speechText: String) {
         if (!isOverlayEnabled) return
         mainHandler.post {
             if (!isVisible) return@post
             val formatted = "\"$speechText\""
-            if (compactTitleView?.text?.toString() == formatted) return@post
+            listeningSpeechView?.text = formatted
+            listeningSpeechView?.setTextColor(Color.WHITE)
+            statusBadgeView?.text = "● SUNA GAYA"
+            statusBadgeView?.setTextColor(Color.parseColor("#00F0FF"))
             compactTitleView?.text = formatted
             compactSubtitleView?.visibility = View.GONE
-            scheduleDismiss(2500L)
+            scheduleDismiss(3000L)
+        }
+    }
+
+    /**
+     * Shows the searching progress state so the user never experiences blank screen or flicker.
+     */
+    fun showSearching(context: Context, query: String) {
+        if (!isOverlayEnabled) return
+        mainHandler.post {
+            try {
+                isActionRunningOrCompleted = false
+                val service = PhoneAgentService.instance
+                val hostContext = service ?: context.applicationContext
+                ensureViews(hostContext)
+
+                isFullScreenMode = true
+                fullScreenLayout?.visibility = View.VISIBLE
+                compactLayout?.visibility = View.GONE
+
+                statusBadgeView?.text = "⚡ DHUNDH RAHA HOON..."
+                statusBadgeView?.setTextColor(Color.parseColor("#00F0FF"))
+                listeningSpeechView?.text = "\"$query\""
+                listeningSpeechView?.setTextColor(Color.WHITE)
+                answerCardContainer?.visibility = View.GONE
+
+                attachOrUpdateWindow(hostContext, isFullScreen = true)
+                startWaveAnimation()
+                scheduleDismiss(8000L)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to show searching HUD: ${e.message}")
+            }
         }
     }
 
     /**
      * Transitions smoothly to thinking state while Gemini analyzes the user's query.
+     * Retains the full-screen view seamlessly without flickering or collapsing.
      */
     fun showProcessing(context: Context, query: String) {
         if (!isOverlayEnabled) return
@@ -146,19 +185,23 @@ object TvHudOverlay {
                 val hostContext = service ?: context.applicationContext
                 ensureViews(hostContext)
 
-                isFullScreenMode = false
-                fullScreenLayout?.visibility = View.GONE
-                compactLayout?.visibility = View.VISIBLE
-                stopWaveAnimation()
-
-                compactTitleView?.text = "⚡ Soch raha hoon..."
-                compactSubtitleView?.visibility = View.VISIBLE
-                compactSubtitleView?.text = "\"$query\""
-                setDotColor(Color.parseColor("#38BDF8")) // Cyan
-
-                attachOrUpdateWindow(hostContext, isFullScreen = false)
-                startOrbPulseAnimation(compactDotView)
-                scheduleDismiss(3000L)
+                if (isFullScreenMode) {
+                    statusBadgeView?.text = "⚡ SOCH RAHA HOON..."
+                    statusBadgeView?.setTextColor(Color.parseColor("#38BDF8"))
+                    listeningSpeechView?.text = "\"$query\""
+                    listeningSpeechView?.setTextColor(Color.WHITE)
+                    answerCardContainer?.visibility = View.GONE
+                    startWaveAnimation()
+                } else {
+                    compactLayout?.visibility = View.VISIBLE
+                    compactTitleView?.text = "⚡ Soch raha hoon..."
+                    compactSubtitleView?.visibility = View.VISIBLE
+                    compactSubtitleView?.text = "\"$query\""
+                    setDotColor(Color.parseColor("#38BDF8")) // Cyan
+                    attachOrUpdateWindow(hostContext, isFullScreen = false)
+                    startOrbPulseAnimation(compactDotView)
+                }
+                scheduleDismiss(6000L)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to show processing HUD: ${e.message}")
             }
@@ -166,7 +209,7 @@ object TvHudOverlay {
     }
 
     /**
-     * Displays answer in the sleek bottom pill HUD without blocking TV playback.
+     * Displays answer in the same sleek view without screen flicker or window recreation.
      */
     fun showAnswer(context: Context, userQuestion: String?, agentAnswer: String) {
         if (!isOverlayEnabled) return
@@ -180,19 +223,26 @@ object TvHudOverlay {
                 val hostContext = service ?: context.applicationContext
                 ensureViews(hostContext)
 
-                isFullScreenMode = false
-                fullScreenLayout?.visibility = View.GONE
-                compactLayout?.visibility = View.VISIBLE
-                stopWaveAnimation()
-
-                compactTitleView?.text = "🤖 Shiv:"
-                compactSubtitleView?.visibility = View.VISIBLE
-                compactSubtitleView?.text = agentAnswer.take(180)
-                setDotColor(Color.parseColor("#A78BFA")) // Purple / Lavender
-
-                attachOrUpdateWindow(hostContext, isFullScreen = false)
-                stopPulseAnimation()
-                scheduleDismiss(4000L)
+                if (isFullScreenMode) {
+                    statusBadgeView?.text = "✓ SHIV KA JAWAAB"
+                    statusBadgeView?.setTextColor(Color.parseColor("#10B981"))
+                    if (!userQuestion.isNullOrBlank()) {
+                        listeningSpeechView?.text = "\"$userQuestion\""
+                    }
+                    answerCardContainer?.visibility = View.VISIBLE
+                    agentAnswerView?.text = agentAnswer
+                    stopWaveAnimation()
+                    scheduleDismiss(8000L)
+                } else {
+                    compactLayout?.visibility = View.VISIBLE
+                    compactTitleView?.text = "🤖 Shiv:"
+                    compactSubtitleView?.visibility = View.VISIBLE
+                    compactSubtitleView?.text = agentAnswer.take(180)
+                    setDotColor(Color.parseColor("#A78BFA")) // Purple / Lavender
+                    attachOrUpdateWindow(hostContext, isFullScreen = false)
+                    stopPulseAnimation()
+                    scheduleDismiss(5000L)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to show answer HUD: ${e.message}")
             }
@@ -344,19 +394,13 @@ object TvHudOverlay {
             stopPulseAnimation()
             stopWaveAnimation()
 
-            // Also dismiss native Jio Voice Assistant UI if it's still lingering on screen
-            try {
-                if (PhoneAgentService.instance?.rootInActiveWindow?.packageName == "com.android.app.jio.voiceassist") {
-                    PhoneAgentService.instance?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-                }
-            } catch (_: Exception) {}
-
             if (!isVisible || rootContainer == null) {
                 isVisible = false
                 isFullScreenMode = false
                 return@post
             }
 
+            rootContainer?.animate()?.cancel()
             rootContainer?.animate()
                 ?.alpha(0f)
                 ?.translationY(20f)
@@ -364,7 +408,7 @@ object TvHudOverlay {
                 ?.setListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
                         try {
-                            if (isVisible && rootContainer != null) {
+                            if (rootContainer?.parent != null) {
                                 windowManager?.removeViewImmediate(rootContainer)
                             }
                         } catch (e: Exception) {
@@ -396,10 +440,15 @@ object TvHudOverlay {
         }
 
         val density = targetContext.resources.displayMetrics.density
-        val targetWidth = if (isFullScreen) WindowManager.LayoutParams.MATCH_PARENT else (520 * density).toInt()
+        val targetWidth = if (isFullScreen) WindowManager.LayoutParams.MATCH_PARENT else (680 * density).toInt()
         val targetHeight = if (isFullScreen) WindowManager.LayoutParams.MATCH_PARENT else WindowManager.LayoutParams.WRAP_CONTENT
         val targetGravity = if (isFullScreen) Gravity.FILL else (Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-        val targetY = if (isFullScreen) 0 else (44 * density).toInt()
+        val targetY = if (isFullScreen) 0 else (28 * density).toInt()
+
+        rootContainer?.animate()?.cancel()
+        if (rootContainer?.parent == null) {
+            isVisible = false
+        }
 
         if (rootContainer?.parent != null && !isVisible) {
             try {
@@ -443,6 +492,10 @@ object TvHudOverlay {
                 Log.w(TAG, "addView failed: ${e.message}")
             }
         } else if (isVisible && rootContainer != null) {
+            if (isFullScreen) {
+                rootContainer?.alpha = 1f
+                rootContainer?.translationY = 0f
+            }
             val params = rootContainer?.layoutParams as? WindowManager.LayoutParams
             if (params != null && (params.width != targetWidth || params.height != targetHeight || params.gravity != targetGravity || params.y != targetY)) {
                 params.width = targetWidth
@@ -506,7 +559,7 @@ object TvHudOverlay {
         waveAnimators.clear()
     }
 
-    private fun ensureViews(context: Context) {
+    fun ensureViews(context: Context) {
         if (rootContainer != null) return
 
         val density = context.resources.displayMetrics.density
@@ -722,22 +775,22 @@ object TvHudOverlay {
         rootContainer?.addView(fullScreenLayout)
 
         // ==========================================
-        // 2. COMPACT BOTTOM ACTION HUD (Tool Execution & Live Playback)
+        // 2. COMPACT BOTTOM ACTION HUD (Listening & Tool Execution)
         // ==========================================
         compactLayout = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            val padH = (22 * density).toInt()
-            val padV = (14 * density).toInt()
+            val padH = (26 * density).toInt()
+            val padV = (16 * density).toInt()
             setPadding(padH, padV, padH, padV)
 
             val bg = GradientDrawable().apply {
-                setColor(Color.parseColor("#F40B0F19"))
-                cornerRadius = 28 * density
-                setStroke((2 * density).toInt(), Color.parseColor("#38BDF8"))
+                setColor(Color.parseColor("#F8070B14"))
+                cornerRadius = 24 * density
+                setStroke((2.5f * density).toInt(), Color.parseColor("#00F0FF"))
             }
             background = bg
-            elevation = 16 * density
+            elevation = 36 * density
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -746,13 +799,13 @@ object TvHudOverlay {
         }
 
         compactDotView = ImageView(context).apply {
-            val iconSize = (18 * density).toInt()
+            val iconSize = (22 * density).toInt()
             layoutParams = LinearLayout.LayoutParams(iconSize, iconSize).apply {
-                marginEnd = (14 * density).toInt()
+                marginEnd = (16 * density).toInt()
             }
             val dot = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#38BDF8"))
+                setColor(Color.parseColor("#00F0FF"))
             }
             setImageDrawable(dot)
         }

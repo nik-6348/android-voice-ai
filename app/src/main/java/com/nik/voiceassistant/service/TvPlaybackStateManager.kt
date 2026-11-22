@@ -25,11 +25,12 @@ object TvPlaybackStateManager {
     }
 
     fun saveYouTube(context: Context, videoId: String, title: String) {
+        val ytPkg = "io.gh.reisxd.tizentube.cobalt"
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_MODE, "youtube")
             .putString(KEY_TARGET_ID, videoId)
             .putString(KEY_TITLE, title)
-            .putString(KEY_PKG, "com.jio.yt")
+            .putString(KEY_PKG, ytPkg)
             .apply()
         Log.i(TAG, "Saved last played YouTube video: $title ($videoId)")
     }
@@ -47,7 +48,8 @@ object TvPlaybackStateManager {
     fun saveForegroundApp(context: Context, packageName: String) {
         if (packageName.isBlank() || packageName.contains("launcher") ||
             packageName.contains("voiceassistant") || packageName.contains("blokada") ||
-            packageName.contains("settings") || packageName.contains("inputmethod")) return
+            packageName.contains("setting") || packageName.contains("inputmethod") ||
+            packageName.contains("remotelibrary") || packageName.startsWith("com.android.systemui")) return
 
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val edit = prefs.edit().putString(KEY_PKG, packageName)
@@ -119,22 +121,23 @@ object TvPlaybackStateManager {
                 }
             }
             "youtube" -> {
+                val ytPkg = "io.gh.reisxd.tizentube.cobalt"
                 val ytIntent = if (!targetId.isNullOrBlank()) {
                     val playUri = "https://www.youtube.com/watch?v=$targetId"
                     Intent(Intent.ACTION_VIEW, Uri.parse(playUri)).apply {
-                        component = android.content.ComponentName("com.jio.yt", "dev.cobalt.app.MainActivity")
+                        component = android.content.ComponentName(ytPkg, "dev.cobalt.app.MainActivity")
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                     }
                 } else {
-                    (context.packageManager.getLeanbackLaunchIntentForPackage("com.jio.yt")
-                        ?: context.packageManager.getLaunchIntentForPackage("com.jio.yt"))?.apply {
+                    (context.packageManager.getLeanbackLaunchIntentForPackage(ytPkg)
+                        ?: context.packageManager.getLaunchIntentForPackage(ytPkg))?.apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                     }
                 }
                 try {
                     if (ytIntent != null) context.startActivity(ytIntent)
                 } catch (e: Exception) {
-                    context.packageManager.getLaunchIntentForPackage("com.jio.yt")?.let {
+                    context.packageManager.getLaunchIntentForPackage(ytPkg)?.let {
                         it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context.startActivity(it)
                     }

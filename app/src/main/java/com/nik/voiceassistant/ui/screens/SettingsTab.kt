@@ -137,6 +137,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     val currentVision by viewModel.visionFrames.collectAsState()
     val models by viewModel.availableModels.collectAsState()
     val modelsLoading by viewModel.modelsLoading.collectAsState()
+    val isShivAssistantEnabled by viewModel.isShivAssistantEnabled.collectAsState()
     val isWakeWordEnabled by viewModel.isWakeWordEnabled.collectAsState()
     val assistantName by viewModel.assistantName.collectAsState()
     val autoSleep by viewModel.autoSleep.collectAsState()
@@ -224,6 +225,13 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
             // ---- Assistant ----
             item {
                 SectionCard(stringResource(R.string.section_assistant), Icons.Outlined.RecordVoiceOver) {
+                    SwitchRow(
+                        "Shiv AI Assistant",
+                        isShivAssistantEnabled,
+                        { viewModel.setShivAssistantEnabled(it) },
+                        description = "ON: Shiv AI handles voice commands. OFF: Default assistant (Jio Voice Assist / Google) runs undisturbed."
+                    )
+                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
                     var nameInput by rememberSaveable { mutableStateOf(assistantName) }
                     OutlinedTextField(
                         value = nameInput,

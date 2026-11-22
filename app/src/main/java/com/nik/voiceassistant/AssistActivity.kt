@@ -50,6 +50,11 @@ class AssistActivity : Activity() {
             return
         }
         val session = VoiceSession.get(this)
+        if (!session.isShivAssistantEnabled.value) {
+            android.util.Log.i("AssistActivity", "Shiv assistant toggle is OFF; not starting session")
+            finish()
+            return
+        }
         if (!session.isActive) {
             WakeWordManager.playWakeChime()
             session.start()

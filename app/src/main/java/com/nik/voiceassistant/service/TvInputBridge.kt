@@ -20,7 +20,7 @@ import java.net.Socket
 object TvInputBridge {
     private const val TAG = "TvInputBridge"
     private const val BRIDGE_PORT = 9998
-    private const val TIMEOUT_MS = 60
+    private const val TIMEOUT_MS = 1000
 
     private val BRIDGE_SCRIPT = "/data/local/tmp/start_tv_bridge.sh"
     @Volatile private var bridgeStartAttempted = false

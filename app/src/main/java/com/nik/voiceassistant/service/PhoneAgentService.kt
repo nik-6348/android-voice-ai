@@ -47,10 +47,11 @@ class PhoneAgentService : AccessibilityService() {
         var instance: PhoneAgentService? = null
             private set
 
-        // Master switch for Shiv on Android TV / STB.
-        // True: Option A active (Fast Local Global Search Mode with zero cloud latency)
+        // Master switch for Shiv on Android TV / STB / Phone.
+        // True: Shiv intercepts Jio Voice Assist / Assistant button.
+        // False: Default assistant (Jio Voice Assist / Google) runs completely undisturbed.
         @Volatile
-        var isShivTvEnabled = true
+        var isShivTvEnabled = false
 
         // Set by the assistant overlay: true = let touches through it while a gesture plays in this
         // area of the screen (it only changes itself when the gesture actually crosses it)
@@ -78,10 +79,61 @@ class PhoneAgentService : AccessibilityService() {
     @Volatile
     private var elementSignatures: List<String> = emptyList()
 
+    fun triggerDefaultRecents() {
+        mainHandler.post {
+            try {
+                Log.i(TAG, "Triggering default recents via TvInputBridge keyevent 187...")
+                val bridgeSuccess = TvInputBridge.injectKey(187)
+                Log.i(TAG, "TvInputBridge injectKey 187 result: $bridgeSuccess")
+                if (!bridgeSuccess) {
+                    val p = Runtime.getRuntime().exec(arrayOf("input", "keyevent", "187"))
+                    val code = p.waitFor()
+                    Log.i(TAG, "input keyevent 187 process exit: $code")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error executing input keyevent 187: ${e.message}")
+            }
+        }
+    }
+
+    @Volatile
+    private var lastHomePressTime = 0L
+
+    @Volatile
+    private var lastBackPressTime = 0L
+
+    @Volatile
+    private var isRecentsReceiverRegistered = false
+    private val recentsReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                "com.nik.voiceassistant.TOGGLE_RECENTS",
+                "com.nik.voiceassistant.SHOW_RECENTS" -> triggerDefaultRecents()
+                "com.nik.voiceassistant.TEST_VOICE_QUERY" -> {
+                    val q = intent.getStringExtra("query") ?: return
+                    Log.i(TAG, "Test voice query broadcast received: $q")
+                    mainHandler.post {
+                        TvHudOverlay.showSearching(this@PhoneAgentService, q)
+                    }
+                    Thread {
+                        try {
+                            val executor = com.nik.voiceassistant.tools.DeviceToolExecutor(this@PhoneAgentService)
+                            val res = executor.executeTvDirect(q)
+                            Log.i(TAG, "Test voice query result: $res")
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Test voice query execution failed: ${e.message}", e)
+                        }
+                    }.start()
+                }
+            }
+        }
+    }
+
     @Volatile
     private var isScreenReceiverRegistered = false
     private val screenWakeReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (!isShivTvEnabled) return
             val action = intent?.action ?: return
             if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT || action == Intent.ACTION_DREAMING_STOPPED) {
                 Log.i(TAG, "TV woke up from standby ($action)! Auto-resuming last played content...")
@@ -100,6 +152,8 @@ class PhoneAgentService : AccessibilityService() {
     override fun onServiceConnected() {
         instance = this
         Log.i(TAG, "Phone agent connected")
+        val prefs = getSharedPreferences("voice_assistant_settings", Context.MODE_PRIVATE)
+        isShivTvEnabled = prefs.getBoolean("shiv_assistant_enabled", false)
         // Register standby wake receiver for auto-resume when TV wakes from sleep (remote power button)
         if (!isScreenReceiverRegistered) {
             val screenFilter = android.content.IntentFilter().apply {
@@ -115,19 +169,42 @@ class PhoneAgentService : AccessibilityService() {
                 Log.w(TAG, "Failed to register screen wake receiver: ${e.message}")
             }
         }
+        if (!isRecentsReceiverRegistered) {
+            val recentsFilter = android.content.IntentFilter().apply {
+                addAction("com.nik.voiceassistant.TOGGLE_RECENTS")
+                addAction("com.nik.voiceassistant.SHOW_RECENTS")
+                addAction("com.nik.voiceassistant.HIDE_RECENTS")
+                addAction("com.nik.voiceassistant.TEST_VOICE_QUERY")
+            }
+            try {
+                registerReceiver(recentsReceiver, recentsFilter)
+                isRecentsReceiverRegistered = true
+                Log.i(TAG, "Registered TV App Switcher / Recents broadcast receiver")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to register recents receiver: ${e.message}")
+            }
+        }
+        // Pre-warm TV HUD overlay views on main thread so first mic press has zero creation lag
+        mainHandler.post {
+            try {
+                TvHudOverlay.ensureViews(this)
+            } catch (_: Exception) {}
+        }
         // Bound at boot and after updates too: start listening for "Hi Nik" without the app being opened
         if (com.nik.voiceassistant.VoiceSession.get(this).isWakeWordEnabled.value && !VoiceAssistantService.listeningOk) bringUpListening()
         // Auto-ensure Blokada AdBlocker VPN is active on boot/reconnect
         com.nik.voiceassistant.receiver.BootReceiver.ensureBlokadaVpnActive(this)
-        // Auto-resume last played Live TV channel or media on TV boot/power-on
-        Thread {
-            try {
-                Thread.sleep(2500L)
-                TvPlaybackStateManager.resumeLastPlayed(this)
-            } catch (e: Exception) {
-                Log.w(TAG, "Error in auto-resume on boot: ${e.message}")
-            }
-        }.start()
+        // Auto-resume last played Live TV channel or media on TV boot/power-on (only if Shiv TV is enabled)
+        if (isShivTvEnabled) {
+            Thread {
+                try {
+                    Thread.sleep(2500L)
+                    TvPlaybackStateManager.resumeLastPlayed(this)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error in auto-resume on boot: ${e.message}")
+                }
+            }.start()
+        }
     }
 
     /**
@@ -159,6 +236,7 @@ class PhoneAgentService : AccessibilityService() {
     private var lastDispatchedJioQuery = ""
     private var lastDispatchedAt = 0L
     @Volatile private var isJioDismissing = false
+    @Volatile private var consumedBackDown = false
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
@@ -176,13 +254,16 @@ class PhoneAgentService : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val cls = event.className?.toString()
             if (cls == "com.iwedia.ui.rjio.launcher.ui.intro.JioPrerollVideoActivity") {
-                Log.i(TAG, "Detected Jio Boot Preroll Video Ad! Auto-dismissing immediately.")
-                performGlobalAction(GLOBAL_ACTION_BACK)
+                if (isShivTvEnabled) {
+                    Log.i(TAG, "Detected Jio Boot Preroll Video Ad! Auto-dismissing immediately.")
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
                 return
             }
             pkg?.let {
                 PaymentGuard.onForeground(this, it)
                 TvPlaybackStateManager.saveForegroundApp(this, it)
+                TvRecentAppsManager.recordAppOpened(it)
             }
             return
         }
@@ -193,31 +274,141 @@ class PhoneAgentService : AccessibilityService() {
         while (messages.size > 20) messages.pollFirst()
     }
 
+    fun dismissJioVoiceAssist() {
+        mainHandler.post {
+            isJioDismissing = true
+            try {
+                val hasJio = windows.any { it.root?.packageName == "com.android.app.jio.voiceassist" } ||
+                        rootInActiveWindow?.packageName == "com.android.app.jio.voiceassist"
+                if (hasJio) {
+                    Log.i(TAG, "Dismissing Jio Voice Assist via GLOBAL_ACTION_BACK (Jio window active)")
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                } else {
+                    Log.i(TAG, "Jio Voice Assist is not foreground, skipping GLOBAL_ACTION_BACK")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error dismissing Jio Voice Assist: ${e.message}")
+            } finally {
+                mainHandler.postDelayed({ isJioDismissing = false }, 800L)
+            }
+        }
+    }
+
     override fun onKeyEvent(event: KeyEvent?): Boolean {
         event ?: return false
         val isTv = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
         if (isTv && isShivTvEnabled) {
             val code = event.keyCode
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                // If user pressed Remote Mic/Voice key while YouTube is foreground:
-                // Override YouTube's internal in-app search and launch Global Voice Search across all apps
-                if (code == KeyEvent.KEYCODE_VOICE_ASSIST || code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_ASSIST) {
-                    val activeApp = rootInActiveWindow?.packageName?.toString()
-                    if (activeApp == "com.jio.yt" || activeApp == "com.google.android.youtube.tv") {
-                        Log.i(TAG, "Remote MIC pressed inside YouTube! Overriding internal search to launch Global Voice Search...")
-                        launchJioGlobalVoiceAssist()
-                        return true // consume key so YouTube doesn't open its internal voice search
+
+            // If we programmatically triggered back to dismiss Jio Voice Assist, let it pass through to Jio directly
+            if (isJioDismissing && (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE)) {
+                Log.d(TAG, "isJioDismissing=true: letting synthetic BACK pass through (action=${event.action})")
+                if (event.action == KeyEvent.ACTION_UP) {
+                    isJioDismissing = false
+                }
+                return false
+            }
+
+            // Active TV Search Carousel overlay remote navigation
+            if (TvSearchOverlay.isShowing()) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (code) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            TvSearchOverlay.focusPrevious()
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            TvSearchOverlay.focusNext()
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                            TvSearchOverlay.clickFocusedCard(this)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                            TvSearchStateManager.handleBackPress(this)
+                            consumedBackDown = true
+                            return true
+                        }
+                    }
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                        code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                        return true
+                    }
+                    if (consumedBackDown && (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE)) {
+                        consumedBackDown = false
+                        return true
                     }
                 }
-                if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
+            }
+
+            // Remote BACK handling for TV overlays
+            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (TvSearchStateManager.handleBackPress(this)) {
+                        consumedBackDown = true
+                        return true
+                    }
                     if (TvHudOverlay.isListeningOrActive()) {
                         Log.i(TAG, "Remote BACK pressed while Shiv HUD active -> dismissing")
                         TvHudOverlay.hide()
+                        dismissJioVoiceAssist()
                         val session = com.nik.voiceassistant.VoiceSession.get(applicationContext)
                         session.stop()
+                        consumedBackDown = true
                         return true
                     }
-                } else if (code == KeyEvent.KEYCODE_MEDIA_STOP || code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+
+                    // Permanent Double-tap Back detection for Jio Default Recent Apps
+                    val now = System.currentTimeMillis()
+                    val diff = now - lastBackPressTime
+                    if (diff in 70..450) {
+                        lastBackPressTime = 0L
+                        Log.i(TAG, "Double-tap BACK detected (diff=${diff}ms)! Triggering default Recents...")
+                        triggerDefaultRecents()
+                        consumedBackDown = true
+                        return true
+                    }
+                    lastBackPressTime = now
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    if (consumedBackDown) {
+                        consumedBackDown = false
+                        return true
+                    }
+                }
+            }
+
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                // If user pressed Remote Mic/Voice key while YouTube is foreground:
+                // Override YouTube's internal in-app search to trigger global voice assist
+                if (code == KeyEvent.KEYCODE_VOICE_ASSIST || code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_ASSIST) {
+                    val activeApp = rootInActiveWindow?.packageName?.toString()
+                    if (activeApp == "com.jio.yt" || activeApp == "com.google.android.youtube.tv" || activeApp == "io.gh.reisxd.tizentube.cobalt") {
+                        Log.i(TAG, "Remote MIC pressed inside YouTube! Overriding internal search to launch Global Voice Search...")
+                        launchJioGlobalVoiceAssist()
+                        return true
+                    }
+                    // For all other apps: let key pass through to Bluetooth remote hardware
+                }
+                if (code == KeyEvent.KEYCODE_APP_SWITCH) {
+                    triggerDefaultRecents()
+                    return true
+                }
+                if (code == KeyEvent.KEYCODE_HOME) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastHomePressTime < 450L) {
+                        lastHomePressTime = 0L
+                        triggerDefaultRecents()
+                        return true
+                    }
+                    lastHomePressTime = now
+                }
+                if (code == KeyEvent.KEYCODE_MENU) {
+                    triggerDefaultRecents()
+                    return true
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_STOP || code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
                     val session = com.nik.voiceassistant.VoiceSession.get(applicationContext)
                     if (session.isRecording.value) {
                         session.stop()
@@ -257,8 +448,8 @@ class PhoneAgentService : AccessibilityService() {
             return
         }
 
-        // NOTE: Shiv overlay is completely disabled per user preference.
-        // Native Jio Voice Assistant UI displays undisturbed at bottom of screen.
+        // Immediately show Shiv's sleek listening HUD to completely mask Jio's native assistant!
+        TvHudOverlay.showListening(this)
 
         val root = rootInActiveWindow ?: return
         try {
@@ -266,6 +457,9 @@ class PhoneAgentService : AccessibilityService() {
             if (text.isNullOrBlank() || isJioPlaceholder(text)) {
                 return
             }
+
+            // Update recognized speech live in Shiv's HUD
+            TvHudOverlay.updateSpeech(text)
 
             // Fast-path instant stop detection
             if (isStopCommand(text)) {
@@ -294,33 +488,25 @@ class PhoneAgentService : AccessibilityService() {
                         if (executor.isConversationalQuery(queryToExecute)) {
                             Log.i(TAG, "Query is conversational, dispatching to VoiceSession: $queryToExecute")
                             mainHandler.post {
-                                isJioDismissing = true
-                                try {
-                                    if (rootInActiveWindow?.packageName == "com.android.app.jio.voiceassist") {
-                                        performGlobalAction(GLOBAL_ACTION_BACK)
-                                    }
-                                } catch (_: Exception) {}
-                                mainHandler.postDelayed({ isJioDismissing = false }, 2000L)
-
+                                TvHudOverlay.showProcessing(this@PhoneAgentService, queryToExecute)
+                            }
+                            dismissJioVoiceAssist()
+                            mainHandler.post {
                                 val session = com.nik.voiceassistant.VoiceSession.get(applicationContext)
                                 session.startNewChat(keepMicMuted = true)
                                 session.sendText(queryToExecute, keepMicMuted = true)
                             }
                         } else {
                             Log.i(TAG, "Executing TV direct action locally: $queryToExecute")
+                            // 1. Maintain solid searching HUD on top first so Jio exit animation is 100% invisible
+                            mainHandler.post {
+                                TvHudOverlay.showSearching(this@PhoneAgentService, queryToExecute)
+                            }
+                            // 2. Cleanly dismiss Jio Voice Assist UI silently behind Shiv's overlay
+                            dismissJioVoiceAssist()
+
                             val result = executor.executeTvDirect(queryToExecute)
                             Log.i(TAG, "TV direct execution result: $result")
-
-                            // Cleanly dismiss Jio Voice Assist UI after local execution has started
-                            mainHandler.postDelayed({
-                                isJioDismissing = true
-                                try {
-                                    if (rootInActiveWindow?.packageName == "com.android.app.jio.voiceassist") {
-                                        performGlobalAction(GLOBAL_ACTION_BACK)
-                                    }
-                                } catch (_: Exception) {}
-                                mainHandler.postDelayed({ isJioDismissing = false }, 1000L)
-                            }, 400L)
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "Error executing direct TV command: ${e.message}", e)
@@ -387,20 +573,30 @@ class PhoneAgentService : AccessibilityService() {
     }
 
     private fun extractJioVoiceQuery(root: AccessibilityNodeInfo): String? {
-        // Only read from known view IDs that contain the user's actual spoken text.
-        // Never do a full BFS — it picks up "Try Saying" chips, time displays, etc.
         val knownIds = listOf(
             "com.android.app.jio.voiceassist:id/voiceStatesView",
             "com.android.app.jio.voiceassist:id/tvSearchQuery",
-            "com.android.app.jio.voiceassist:id/edit_query",
+            "com.android.app.jio.voiceassist:id/searchQuery",
+            "com.android.app.jio.voiceassist:id/search_query",
+            "com.android.app.jio.voiceassist:id/userQuery",
+            "com.android.app.jio.voiceassist:id/user_query",
+            "com.android.app.jio.voiceassist:id/chatBubbleText",
             "com.android.app.jio.voiceassist:id/rightMsgView",
-            "com.android.app.jio.voiceassist:id/chatBubble"
+            "com.android.app.jio.voiceassist:id/chatBubble",
+            "com.android.app.jio.voiceassist:id/edit_query",
+            "com.android.app.jio.voiceassist:id/lb_search_text_editor",
+            "com.android.app.jio.voiceassist:id/search_src_text",
+            "com.android.app.jio.voiceassist:id/open_search_view_edit_text"
         )
         for (viewId in knownIds) {
             val nodes = root.findAccessibilityNodeInfosByViewId(viewId)
             for (node in nodes) {
                 val t = node.text?.toString()?.trim()
                 if (!t.isNullOrBlank() && !isJioPlaceholder(t)) return t
+                for (i in 0 until node.childCount) {
+                    val childText = node.getChild(i)?.text?.toString()?.trim()
+                    if (!childText.isNullOrBlank() && !isJioPlaceholder(childText)) return childText
+                }
             }
         }
         return null
@@ -425,6 +621,12 @@ class PhoneAgentService : AccessibilityService() {
             try {
                 unregisterReceiver(screenWakeReceiver)
                 isScreenReceiverRegistered = false
+            } catch (_: Exception) {}
+        }
+        if (isRecentsReceiverRegistered) {
+            try {
+                unregisterReceiver(recentsReceiver)
+                isRecentsReceiverRegistered = false
             } catch (_: Exception) {}
         }
         super.onDestroy()
@@ -1325,7 +1527,7 @@ class PhoneAgentService : AccessibilityService() {
             "select", "ok", "enter", "center" -> {
                 val root = rootInActiveWindow
                 val pkg = root?.packageName?.toString()
-                if (pkg == "com.jio.yt") {
+                if (pkg == "com.jio.yt" || pkg == "io.gh.reisxd.tizentube.cobalt") {
                     ok = clickYtCard(1)
                 } else {
                     ok = TvInputBridge.dpadCenter() || run {

@@ -768,6 +768,10 @@ class DeviceToolExecutor(
 
                 "open_app" -> {
                     val name = str("app_name") ?: str("name") ?: ""
+                    if (name.contains("recent", ignoreCase = true) || name.contains("switcher", ignoreCase = true)) {
+                        com.nik.voiceassistant.service.PhoneAgentService.instance?.triggerDefaultRecents()
+                        return withScreen(mapOf("success" to true, "opened" to "Recent Apps Switcher"))
+                    }
                     when (val match = findApp(name)) {
                         is AppMatch.One -> if (launchPackage(match.app.pkg)) withScreen(mapOf("success" to true, "opened" to "${match.app.label} (${match.app.pkg})"))
                             else mapOf("success" to false, "error" to "${match.app.label} can't be opened from the launcher")
@@ -1694,10 +1698,18 @@ class DeviceToolExecutor(
         q = q.replace(Regex("(?i)\\bnine\\s*x\\b"), "9x")
         q = q.replace(Regex("(?i)\\bzee\\s*ciman[a-z]*\\b"), "zee cinema")
         q = q.replace(Regex("(?i)\\bzee\\s*cinam[a-z]*\\b"), "zee cinema")
+        q = q.replace(Regex("(?i)\\bchura[li]\\b"), "chudail")
+        q = q.replace(Regex("(?i)\\bchude[li]\\b"), "chudail")
+        q = q.replace(Regex("(?i)\\bchudi\\b"), "chudail")
+        q = q.replace(Regex("(?i)\\bsuriye\\b"), "chali")
+        q = q.replace(Regex("(?i)\\bsuriya[n]?\\b"), "chali")
+        q = q.replace(Regex("(?i)\\bchale\\b"), "chali")
         // Strip out target platform phrases
         q = q.replace(Regex("(?i)\\b(on\\s+)?(youtube|jiocinema|jio\\s+cinema|jiotv\\+?|jio\\s+tv\\+?|live\\s+tv|hotstar|yt|tv)\\s*(par|pe|me|mein)?\\b"), " ")
         // Strip out action verbs & commands
         q = q.replace(Regex("(?i)\\b(lagade|laga\\s+do|laga\\s+de|lagao|lagana|lagane|lagaye|lagan|laga|chala\\s+do|chala\\s+de|chalao|chalana|chalaye|chalane|chala|bajao|baja\\s+do|baja\\s+de|bajade|sunao|suna\\s+do|suna\\s+de|sunade|play\\s+karo|play\\s+kar\\s+do|play|khol\\s+do|khol|kholo|open\\s+karo|open|search\\s+karo|search|dhundo|dikhaye|dikhao)\\b"), " ")
+        // Strip out TV content type qualifiers (serials, natak, movies, etc.)
+        q = q.replace(Regex("(?i)\\b(serial|natak|drama|show|shows|episode|episodes|web\\s*series|series|movie|movies|film|films|cinema|picture|video|videos|song|songs|gana|gaana|gaane|channel)\\b"), " ")
         // Strip out fillers & speech recognition noise (including misrecognized 'rao' for 'chalao' or 'lao')
         q = q.replace(Regex("(?i)\\b(achaar|achha\\s+sa|achha\\s+wala|achhe|badhiya\\s+sa|badhiya|koi\\s+bhi|koi|ek|zara|thoda|kripya|please|bhai|yaar|bhi|rao|lao)\\b"), " ")
         // Strip out dangling prepositions at ends
@@ -1808,6 +1820,7 @@ class DeviceToolExecutor(
 
     private fun tuneJioTvChannel(channelDigits: String?, channelDisplay: String): Map<String, Any?> {
         com.nik.voiceassistant.service.TvHudOverlay.hide()
+        com.nik.voiceassistant.service.TvSearchOverlay.hide()
 
         val uriStr = if (!channelDigits.isNullOrBlank()) {
             "jiotvplus://open.classicplayer?cid=$channelDigits&source=VA"
@@ -1854,25 +1867,26 @@ class DeviceToolExecutor(
         com.nik.voiceassistant.service.TvHudOverlay.hide()
 
         return if (verified) {
-            mapOf("success" to true, "opened" to "Live TV tuned to $channelDisplay")
+            mapOf("success" to true, "type" to "channel", "opened" to "Live TV tuned to $channelDisplay")
         } else {
-            mapOf("success" to false, "error" to "Channel $channelDisplay playback verify nahi ho paya")
+            mapOf("success" to false, "type" to "channel", "error" to "Channel $channelDisplay playback verify nahi ho paya")
         }
     }
 
     private fun isSongOrMusicQuery(query: String): Boolean {
         val lower = query.lowercase().trim()
         val musicKeywords = listOf(
-            "song", "songs", "gana", "gaana", "geet", "music", "bhajan", "aarti",
-            "remix", "dj", "track", "rap", "mashup", "dhol", "bhojpuri gana",
-            "sad song", "romantic song", "party song", "audio", "mp3", "kirtan"
+            "song", "songs", "gana", "gaana", "gaane", "geet", "music", "dhun",
+            "ghazal", "qawwali", "bhajan", "aarti", "remix", "dj", "track", "rap",
+            "mashup", "dhol", "bhojpuri gana", "sad song", "romantic song", "party song",
+            "audio", "mp3", "kirtan", "shabad"
         )
         if (musicKeywords.any { lower.contains(it) }) return true
 
         // Known viral creators / YouTube channels
         val creatorKeywords = listOf(
             "carryminati", "mrbeast", "bhuvan bam", "bb ki vines", "ashish chanchlani",
-            "round2hell", "amit bhadana", "vlog", "recipe", "standup comedy", "standup"
+            "round2hell", "amit bhadana", "vlog", "vlogs", "recipe", "standup comedy", "standup"
         )
         return creatorKeywords.any { lower.contains(it) }
     }
@@ -1988,7 +2002,15 @@ class DeviceToolExecutor(
      * - Jio STB PatchWall Global Search fallback
      */
     fun executeTvDirect(query: String): Map<String, Any?> {
-        return searchTv(query, targetApp = null, autoPlay = true)
+        val lower = query.lowercase().trim()
+        val isExplicitSearch = lower.contains("search") || lower.contains("dhundo") ||
+            lower.contains("dikhao") || lower.contains("dikhaye") || lower.contains("list") ||
+            lower.contains("kya hai") || lower.contains("options")
+        val isExplicitPlay = lower.contains("lagao") || lower.contains("laga do") || lower.contains("laga de") ||
+            lower.contains("chalao") || lower.contains("chala do") || lower.contains("chala de") ||
+            lower.contains("play") || lower.contains("bajao") || lower.contains("sunao")
+        val autoPlay = isExplicitPlay || !isExplicitSearch
+        return searchTv(query, targetApp = null, autoPlay = autoPlay)
     }
 
     /**
@@ -2051,10 +2073,12 @@ class DeviceToolExecutor(
         Log.i(TAG, "searchTv: rawQuery='$query', targetApp='$appParam', autoPlay=$autoPlay, cleanQuery='$cleanQuery', youtubeExplicit=$youtubeExplicit")
 
         // 1. Live TV Intent Check
+        val isKnownChannel = JioTvChannels.isTvChannel(query) || JioTvChannels.isTvChannel(cleanQuery) || !explicitChannel.isNullOrBlank()
         val isTvIntent = when (appParam) {
-            "livetv", "jiotv" -> true
+            "livetv" -> true
+            "jiotv" -> isKnownChannel // Only if query is a known live broadcast channel; otherwise it's JioTV+ content search!
             "youtube", "global", "movies", "series", "shows", "jiocinema", "hotstar" -> false
-            else -> JioTvChannels.isTvChannel(query) || JioTvChannels.isTvChannel(cleanQuery) || !explicitChannel.isNullOrBlank()
+            else -> isKnownChannel
         }
 
         if (isTvIntent) {
@@ -2086,7 +2110,7 @@ class DeviceToolExecutor(
         }
 
         // 2. Universal Federated Multi-App Search (JioTV+ Movies/Series + YouTube Videos/Songs)
-        com.nik.voiceassistant.service.TvHudOverlay.hide()
+        // Keep HUD solid and visible in "Searching" state with zero black screen gap or flicker!
 
         val isExplicitYt = (appParam == "youtube" || youtubeExplicit)
         val isMusicQuery = isSongOrMusicQuery(cleanQuery) || isSongOrMusicQuery(query)
@@ -2110,72 +2134,87 @@ class DeviceToolExecutor(
         // A) If user explicitly requested YouTube or it's a song/music/creator query:
         if (isExplicitYt || isMusicQuery) {
             if (ytBest != null) {
+                val allCards = com.nik.voiceassistant.service.TvSearchRepository.searchAll(context, cleanQuery)
+                com.nik.voiceassistant.service.TvSearchStateManager.saveSearch(cleanQuery, allCards)
+                com.nik.voiceassistant.service.TvLearningMemoryEngine.recordWatch(context, ytBest.videoId, ytBest.title, "youtube")
                 return playYouTubeDirect(ytBest)
+            } else {
+                Log.i(TAG, "Direct playing YouTube in Cobalt for '$cleanQuery'")
+                val ytUri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
+                val ytPkg = when {
+                    try { context.packageManager.getPackageInfo("io.gh.reisxd.tizentube.cobalt", 0) != null } catch (_: Exception) { false } -> "io.gh.reisxd.tizentube.cobalt"
+                    else -> "com.jio.yt"
+                }
+                val playIntent = Intent(Intent.ACTION_VIEW, ytUri).apply {
+                    component = android.content.ComponentName(ytPkg, "dev.cobalt.app.MainActivity")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                context.startActivity(playIntent)
+                com.nik.voiceassistant.service.TvHudOverlay.hide()
+                return mapOf("success" to true, "type" to "youtube", "opened" to "YouTube par \"$cleanQuery\" chala diya hai")
             }
         }
 
         // B) If Jio candidate is a Live TV Channel:
         if (jioCandidate != null && jioCandidate.isChannel) {
+            val allCards = com.nik.voiceassistant.service.TvSearchRepository.searchAll(context, cleanQuery)
+            com.nik.voiceassistant.service.TvSearchStateManager.saveSearch(cleanQuery, allCards)
+            com.nik.voiceassistant.service.TvLearningMemoryEngine.recordWatch(context, jioCandidate.contentId, jioCandidate.title, "channel")
             return tuneJioTvChannel(jioCandidate.contentId, jioCandidate.title)
         }
 
-        // C) If JioTV+ has a strong full movie/show match (score >= 0.85 and NOT just trailer):
-        if (jioCandidate != null && jioCandidate.score >= 0.85 && !jioIsTrailer) {
+        // C) For a HIGH-CONFIDENCE movie/series match (score >= 0.82) when user explicitly said "play" or "chalao" or "lagao":
+        if (jioCandidate != null && jioCandidate.score >= 0.82 && !jioIsTrailer && autoPlay) {
+            val allCards = com.nik.voiceassistant.service.TvSearchRepository.searchAll(context, cleanQuery)
+            com.nik.voiceassistant.service.TvSearchStateManager.saveSearch(cleanQuery, allCards)
+            com.nik.voiceassistant.service.TvLearningMemoryEngine.recordWatch(context, jioCandidate.contentId, jioCandidate.title, "ott")
             return playJioTvContent(jioCandidate, autoPlay, cleanQuery)
         }
 
-        // D) If YouTube has a high quality match (score >= 0.70) AND (Jio has nothing or only trailer/weak score):
-        if (ytBest != null && ytBest.score >= 0.70) {
-            Log.i(TAG, "Choosing YouTube match '${ytBest.title}' (score=${ytBest.score}) over Jio '${jioCandidate?.title}' (score=${jioCandidate?.score}, isTrailer=$jioIsTrailer)")
-            return playYouTubeDirect(ytBest)
-        }
+        // D) For all content searches (movies, series, shows, multi-app content):
+        // OPEN SHIV'S CUSTOM AI SEARCH OVERLAY CAROUSEL!
+        return openGlobalSearchScreen(cleanQuery)
+    }
 
-        // E) If JioTV+ has a valid content card (trailer, show, etc., score >= 0.50):
-        if (jioCandidate != null && jioCandidate.score >= 0.50) {
-            return playJioTvContent(jioCandidate, autoPlay, cleanQuery)
-        }
+    private fun openGlobalSearchScreen(cleanQuery: String): Map<String, Any?> {
+        Log.i(TAG, "Opening Shiv Custom AI Search Overlay for: '$cleanQuery'")
+        // Maintain HUD visible in "Searching" state with zero black screen gap or flicker!
+        com.nik.voiceassistant.service.TvHudOverlay.showSearching(context, cleanQuery)
 
-        // F) If YouTube has any candidate with score >= 0.40:
-        if (ytBest != null && ytBest.score >= 0.40) {
-            return playYouTubeDirect(ytBest)
-        }
-
-        // G) Global Search Page (PatchWall Tray): opens search results across all apps
-        try {
-            val searchIntent = Intent(Intent.ACTION_VIEW, Uri.parse("jiotvplus://voice_search/${Uri.encode(cleanQuery)}")).apply {
-                setPackage("com.jio.media.jiotvplus")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            context.startActivity(searchIntent)
+        // 1. Fetch federated cards via TvSearchRepository while HUD is still on screen
+        val cards = com.nik.voiceassistant.service.TvSearchRepository.searchAll(context, cleanQuery)
+        if (cards.isNotEmpty()) {
+            com.nik.voiceassistant.service.TvSearchStateManager.saveSearch(cleanQuery, cards)
+            com.nik.voiceassistant.service.TvSearchOverlay.showCards(context, cleanQuery, cards)
+            // Seamlessly dismiss HUD only after the search carousel is attached!
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                com.nik.voiceassistant.service.TvHudOverlay.hide()
+            }, 180L)
             return withScreen(mapOf(
                 "success" to true,
-                "opened" to "Jio Global Search Results for \"$cleanQuery\""
+                "type" to "search",
+                "opened" to "Shiv Search Overlay with ${cards.size} cards for \"$cleanQuery\""
             ))
-        } catch (e: Exception) {
-            Log.w(TAG, "Direct voice_search intent failed, trying GVA broadcast: ${e.message}")
-            try {
-                val gva = Intent("com.jio.media.stb.ondemand.patchwall.GVA").apply {
-                    setPackage("com.jio.media.jiotvplus")
-                    putExtra("SEARCH_KEY", cleanQuery)
-                }
-                context.sendBroadcast(gva)
-                return withScreen(mapOf(
-                    "success" to true,
-                    "opened" to "Jio Global Search for \"$cleanQuery\""
-                ))
-            } catch (e2: Exception) {
-                Log.w(TAG, "GVA broadcast failed, falling back to YouTube: ${e2.message}")
-            }
         }
 
-        // Final fallback: Standard YouTube search
-        val fallbackIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$cleanQuery")).apply {
-            component = android.content.ComponentName("com.jio.yt", "dev.cobalt.app.MainActivity")
+        // 2. Final fallback: Standard YouTube search if no cards resolved
+        com.nik.voiceassistant.service.TvHudOverlay.hide()
+        val ytUri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
+        val ytPkg = when {
+            try { context.packageManager.getPackageInfo("io.gh.reisxd.tizentube.cobalt", 0) != null } catch (_: Exception) { false } -> "io.gh.reisxd.tizentube.cobalt"
+            else -> "com.jio.yt"
+        }
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, ytUri).apply {
+            component = android.content.ComponentName(ytPkg, "dev.cobalt.app.MainActivity")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         return try {
             context.startActivity(fallbackIntent)
-            withScreen(mapOf("success" to true, "opened" to "YouTube par \"$cleanQuery\" search kar diya hai"))
+            withScreen(mapOf(
+                "success" to true,
+                "type" to "search",
+                "opened" to "YouTube par \"$cleanQuery\" search kar diya hai"
+            ))
         } catch (e: Exception) {
             mapOf("success" to false, "error" to (e.message ?: "Failed to start search"))
         }
@@ -2184,14 +2223,20 @@ class DeviceToolExecutor(
     private fun playYouTubeDirect(video: ResolvedYtVideo): Map<String, Any?> {
         Log.i(TAG, "Playing YouTube direct: '${video.title}' (${video.videoId})")
         com.nik.voiceassistant.service.TvHudOverlay.hide()
-        val playIntent = Intent(Intent.ACTION_VIEW, Uri.parse(video.playUri)).apply {
-            component = android.content.ComponentName("com.jio.yt", "dev.cobalt.app.MainActivity")
+        com.nik.voiceassistant.service.TvSearchOverlay.hide()
+        val playUri = Uri.parse(video.playUri)
+        val ytPkg = when {
+            try { context.packageManager.getPackageInfo("io.gh.reisxd.tizentube.cobalt", 0) != null } catch (_: Exception) { false } -> "io.gh.reisxd.tizentube.cobalt"
+            else -> "com.jio.yt"
+        }
+        val playIntent = Intent(Intent.ACTION_VIEW, playUri).apply {
+            component = android.content.ComponentName(ytPkg, "dev.cobalt.app.MainActivity")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         return try {
             context.startActivity(playIntent)
             com.nik.voiceassistant.service.TvPlaybackStateManager.saveYouTube(context, video.videoId, video.title)
-            withScreen(mapOf("success" to true, "opened" to "Playing YouTube: ${video.title}"))
+            withScreen(mapOf("success" to true, "type" to "youtube", "opened" to "Playing YouTube: ${video.title}"))
         } catch (e: Exception) {
             Log.w(TAG, "Direct YouTube play failed: ${e.message}")
             mapOf("success" to false, "error" to "YouTube start nahi ho paya: ${e.message}")
@@ -2201,21 +2246,8 @@ class DeviceToolExecutor(
     private fun playJioTvContent(candidate: StbContentCandidate, autoPlay: Boolean, searchQuery: String? = null): Map<String, Any?> {
         Log.i(TAG, "Playing JioTV+ content: '${candidate.title}' (${candidate.contentId})")
         com.nik.voiceassistant.service.TvHudOverlay.hide()
+        com.nik.voiceassistant.service.TvSearchOverlay.hide()
         try {
-            // Pre-seed Global Search results page in the task backstack so that pressing
-            // BACK from the player / details card returns the user directly to the search results!
-            val queryForBackstack = searchQuery?.takeIf { it.isNotBlank() } ?: candidate.title
-            try {
-                val searchIntent = Intent(Intent.ACTION_VIEW, Uri.parse("jiotvplus://voice_search/${Uri.encode(queryForBackstack)}")).apply {
-                    setPackage("com.jio.media.jiotvplus")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(searchIntent)
-                Thread.sleep(200L)
-            } catch (se: Exception) {
-                Log.w(TAG, "Could not pre-open search backstack: ${se.message}")
-            }
-
             val uri = Uri.parse("jiotvplus://${candidate.contentId}?source=VA")
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 setPackage("com.jio.media.jiotvplus")
@@ -2399,7 +2431,7 @@ class DeviceToolExecutor(
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
         // For TV apps like YouTube (com.jio.yt) that don't hook media session
         com.nik.voiceassistant.service.PhoneAgentService.instance?.let { s ->
-            if (s.rootInActiveWindow?.packageName == "com.jio.yt" && (action == "pause" || action == "stop" || action == "play_pause")) {
+            if ((s.rootInActiveWindow?.packageName == "com.jio.yt" || s.rootInActiveWindow?.packageName == "io.gh.reisxd.tizentube.cobalt") && (action == "pause" || action == "stop" || action == "play_pause")) {
                 s.dpad("play_pause")
             }
         }

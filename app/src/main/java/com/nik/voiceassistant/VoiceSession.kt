@@ -333,6 +333,16 @@ class VoiceSession private constructor(val context: Context) {
         prefs.edit().putBoolean("fast_action_mode", enabled).apply()
     }
 
+    // Master switch: Whether Shiv Assistant intercepts voice commands / default assistant.
+    // Off by default per user preference (so default assistant like Jio Voice Assist or Google Assistant runs undisturbed).
+    private val _isShivAssistantEnabled = MutableStateFlow(prefs.getBoolean("shiv_assistant_enabled", false))
+    val isShivAssistantEnabled: StateFlow<Boolean> = _isShivAssistantEnabled.asStateFlow()
+    fun setShivAssistantEnabled(enabled: Boolean) {
+        _isShivAssistantEnabled.value = enabled
+        prefs.edit().putBoolean("shiv_assistant_enabled", enabled).apply()
+        com.nik.voiceassistant.service.PhoneAgentService.isShivTvEnabled = enabled
+    }
+
     // Silent automations: background macros (notification, broadcast, condition) run without opening
     // the mic or speaking any reply — they just act and finish.
     private val _silentAutomations = MutableStateFlow(prefs.getBoolean("silent_automations", true))
@@ -1067,6 +1077,7 @@ class VoiceSession private constructor(val context: Context) {
     init {
         // Apply saved screen understanding mode to the verifier (screenVerifier is constructed before the pref is read)
         screenVerifier.understandingMode = _screenUnderstanding.value
+        com.nik.voiceassistant.service.PhoneAgentService.isShivTvEnabled = _isShivAssistantEnabled.value
         // Forward plan changes to Tracer and drive recording lifecycle
         scope.launch {
             toolExecutor.planEngine.plan.collect { plan ->
