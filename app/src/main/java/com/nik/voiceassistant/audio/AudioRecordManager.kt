@@ -77,10 +77,10 @@ class AudioRecordManager(
                 AUDIO_FORMAT,
                 bufferSize
             )
-            val fallbackToMic = {
-                Log.w(TAG, "Primary audio source ($primarySource) unavailable, falling back to MIC")
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                Log.w(TAG, "Primary audio source failed to initialize, falling back to MIC")
                 runCatching { record.release() }
-                AudioRecord(
+                record = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     SAMPLE_RATE,
                     CHANNEL_CONFIG,
@@ -88,28 +88,10 @@ class AudioRecordManager(
                     bufferSize
                 )
             }
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
-                record = fallbackToMic()
-            }
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
-                audioRecord = record
-                return fail("AudioRecord initialization failed")
-            }
-
-            runCatching { record.startRecording() }
-            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                record = fallbackToMic()
-                if (record.state != AudioRecord.STATE_INITIALIZED) {
-                    audioRecord = record
-                    return fail("AudioRecord initialization failed")
-                }
-                record.startRecording()
-            }
             audioRecord = record
 
-            // e.g. another app holds the mic exclusively
-            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                return fail("AudioRecord did not start recording")
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                return fail("AudioRecord initialization failed")
             }
 
             // On top of the VOICE_COMMUNICATION source's own processing, where the phone offers them
@@ -120,6 +102,12 @@ class AudioRecordManager(
             noiseFloor = 0.0
             openUntil = 0L
             previousChunk = null
+
+            record.startRecording()
+            // e.g. another app holds the mic exclusively
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                return fail("AudioRecord did not start recording")
+            }
             isRecording.set(true)
             Log.i(TAG, "AudioRecord started at $SAMPLE_RATE Hz, bufferSize: $bufferSize")
 
