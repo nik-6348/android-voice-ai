@@ -638,7 +638,19 @@ class DeviceToolExecutor(
                 }
 
                 "list_recent_messages" -> {
-                    mapOf("messages" to com.nik.voiceassistant.service.DirectReplyManager.listActiveReplyable())
+                    val messages = com.nik.voiceassistant.service.DirectReplyManager.listRecentMessages(context)
+                    val listenerOn = com.nik.voiceassistant.service.MacroNotificationListener.isEnabled(context)
+                    val smsGranted = ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+                    buildMap {
+                        put("messages", messages)
+                        put("notification_access_enabled", listenerOn)
+                        put("sms_permission_granted", smsGranted)
+                        if (!listenerOn) {
+                            put("note", "Notification access is OFF for Shiv in Android Settings, so WhatsApp/app notifications cannot be read yet. Tell the user to turn on Notification access in Shiv Settings > System permissions.")
+                        } else if (messages.isEmpty() && !smsGranted) {
+                            put("note", "No active notifications right now and SMS read permission is off.")
+                        }
+                    }
                 }
 
                 "show_choices" -> {

@@ -1,14 +1,19 @@
 package com.nik.voiceassistant.service
 
+import android.Manifest
 import android.app.Notification
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Telephony
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
+import androidx.core.content.ContextCompat
+import com.nik.voiceassistant.security.Redactor
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -31,20 +36,25 @@ object DirectReplyManager {
         val appLabel: String,
         val sender: String,
         val snippet: String,
-        val replyAction: NotificationCompat.Action,
-        val remoteInput: RemoteInput,
+        val replyAction: NotificationCompat.Action?,
+        val remoteInput: RemoteInput?,
         val timestamp: Long = System.currentTimeMillis()
-    )
+    ) {
+        val canReply: Boolean get() = replyAction != null && remoteInput != null
+    }
 
     private val sessions = ConcurrentHashMap<String, ReplySession>()
 
     /**
-     * Extracts an inline reply action (RemoteInput) from an incoming notification and registers it.
+     * Captures an incoming notification (and its inline RemoteInput reply action if present).
      */
     fun register(context: Context, sbn: StatusBarNotification, appLabel: String, sender: String, snippet: String) {
         val notification = sbn.notification ?: return
-        val replyPair = findReplyAction(notification) ?: return
-        val (action, remoteInput) = replyPair
+        if (sender.isBlank() && snippet.isBlank()) return
+        // Skip persistent foreground-service / silent progress notifications unless they support reply
+        val replyPair = findReplyAction(notification)
+        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (isOngoing && replyPair == null) return
 
         // Prune stale sessions if nearing capacity
         if (sessions.size >= MAX_SESSIONS) {
@@ -58,11 +68,12 @@ object DirectReplyManager {
             appLabel = appLabel,
             sender = sender,
             snippet = snippet,
-            replyAction = action,
-            remoteInput = remoteInput
+            replyAction = replyPair?.first,
+            remoteInput = replyPair?.second,
+            timestamp = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
         )
         sessions[sbn.key] = session
-        Log.d(TAG, "Registered direct reply action: app='$appLabel' pkg='${sbn.packageName}' sender='$sender'")
+        Log.d(TAG, "Registered notification: app='$appLabel' pkg='${sbn.packageName}' sender='$sender' canReply=${session.canReply}")
     }
 
     /**
@@ -151,7 +162,7 @@ object DirectReplyManager {
 
         val now = System.currentTimeMillis()
         val activeList = sessions.values
-            .filter { now - it.timestamp <= SESSION_TTL_MS }
+            .filter { it.canReply && now - it.timestamp <= SESSION_TTL_MS }
             .sortedByDescending { it.timestamp }
 
         if (activeList.isEmpty()) {
@@ -173,16 +184,24 @@ object DirectReplyManager {
             "error" to "No matching incoming message found for ${listOfNotNull(packageName, senderQuery).joinToString(", ")}. Available senders: ${activeList.map { it.sender }.distinct().joinToString()}"
         )
 
-        val pendingIntent = target.replyAction.actionIntent ?: return mapOf(
+        val action = target.replyAction
+        val ri = target.remoteInput
+        val pendingIntent = action?.actionIntent ?: return mapOf(
             "success" to false,
             "error" to "Reply action does not have a valid PendingIntent"
         )
+        if (ri == null) {
+            return mapOf(
+                "success" to false,
+                "error" to "This notification does not support direct inline reply"
+            )
+        }
 
         return try {
             val intent = Intent()
             val bundle = Bundle()
-            bundle.putCharSequence(target.remoteInput.resultKey, cleanReply)
-            RemoteInput.addResultsToIntent(arrayOf(target.remoteInput), intent, bundle)
+            bundle.putCharSequence(ri.resultKey, cleanReply)
+            RemoteInput.addResultsToIntent(arrayOf(ri), intent, bundle)
 
             pendingIntent.send(context, 0, intent)
             Log.i(TAG, "Direct reply dispatched headlessly to '${target.sender}' on ${target.appLabel}")
@@ -203,7 +222,7 @@ object DirectReplyManager {
     }
 
     /**
-     * Lists active messages that can currently be replied to headlessly.
+     * Lists active notification sessions (optionally filtered to those captured in memory).
      */
     fun listActiveReplyable(): List<Map<String, String>> {
         val now = System.currentTimeMillis()
@@ -215,9 +234,76 @@ object DirectReplyManager {
                     "sender" to it.sender,
                     "app" to it.appLabel,
                     "package" to it.packageName,
-                    "snippet" to it.snippet.take(100),
-                    "received_seconds_ago" to ((now - it.timestamp) / 1000).toString()
+                    "snippet" to it.snippet.take(200),
+                    "can_reply" to it.canReply.toString(),
+                    "source" to "notification",
+                    "received_seconds_ago" to ((now - it.timestamp) / 1000).coerceAtLeast(0L).toString()
                 )
             }
+    }
+
+    /**
+     * Lists recent incoming messages from active notifications plus recent SMS inbox messages
+     * (when READ_SMS is granted), sorted newest first.
+     */
+    fun listRecentMessages(context: Context): List<Map<String, String>> {
+        val now = System.currentTimeMillis()
+        val combined = mutableListOf<Pair<Long, Map<String, String>>>()
+
+        for (s in sessions.values) {
+            if (now - s.timestamp > SESSION_TTL_MS) continue
+            combined.add(
+                s.timestamp to mapOf(
+                    "sender" to s.sender,
+                    "app" to s.appLabel,
+                    "package" to s.packageName,
+                    "snippet" to s.snippet.take(200),
+                    "can_reply" to s.canReply.toString(),
+                    "source" to "notification",
+                    "received_seconds_ago" to ((now - s.timestamp) / 1000).coerceAtLeast(0L).toString()
+                )
+            )
+        }
+
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
+            val cutoff = now - 24 * 60 * 60_000L
+            runCatching {
+                context.contentResolver.query(
+                    Telephony.Sms.Inbox.CONTENT_URI,
+                    arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
+                    "${Telephony.Sms.DATE} >= ?",
+                    arrayOf(cutoff.toString()),
+                    "${Telephony.Sms.DATE} DESC"
+                )?.use { c ->
+                    val addrIdx = c.getColumnIndex(Telephony.Sms.ADDRESS)
+                    val bodyIdx = c.getColumnIndex(Telephony.Sms.BODY)
+                    val dateIdx = c.getColumnIndex(Telephony.Sms.DATE)
+                    var count = 0
+                    while (c.moveToNext() && count < 10) {
+                        val addr = c.getString(addrIdx).orEmpty().trim()
+                        val body = Redactor.forModel(c.getString(bodyIdx).orEmpty().trim())
+                        val ts = c.getLong(dateIdx)
+                        if (addr.isNotBlank() || body.isNotBlank()) {
+                            combined.add(
+                                ts to mapOf(
+                                    "sender" to addr.ifBlank { "SMS" },
+                                    "app" to "SMS",
+                                    "package" to "sms",
+                                    "snippet" to body.take(200),
+                                    "can_reply" to "false",
+                                    "source" to "sms_inbox",
+                                    "received_seconds_ago" to ((now - ts) / 1000).coerceAtLeast(0L).toString()
+                                )
+                            )
+                            count++
+                        }
+                    }
+                }
+            }.onFailure {
+                Log.w(TAG, "Couldn't read SMS inbox: ${it.javaClass.simpleName}")
+            }
+        }
+
+        return combined.sortedByDescending { it.first }.take(25).map { it.second }
     }
 }

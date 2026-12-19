@@ -39,17 +39,32 @@ class MacroNotificationListener : NotificationListenerService() {
         }
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        // Seed existing active notifications (e.g. WhatsApp/SMS already sitting in the shade)
+        // so list_recent_messages works immediately without waiting for a brand-new message.
+        try {
+            val active = activeNotifications ?: return
+            for (sbn in active) {
+                runCatching { handle(sbn, triggerMacros = false) }
+            }
+            Log.i(TAG, "Notification listener connected; seeded ${active.size} active notifications")
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't seed active notifications: ${e.javaClass.simpleName}")
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val n = sbn ?: return
         try {
-            handle(n)
+            handle(n, triggerMacros = true)
         } catch (e: Exception) {
             // One odd notification (a malformed extras bundle on some OEM app) must not take the listener down
             Log.w(TAG, "Couldn't read a notification: ${e.javaClass.simpleName}")
         }
     }
 
-    private fun handle(sbn: StatusBarNotification) {
+    private fun handle(sbn: StatusBarNotification, triggerMacros: Boolean) {
         if (sbn.packageName == packageName) return // never trigger on our own notifications
         val notification = sbn.notification ?: return
         val appLabel = try {
@@ -64,9 +79,10 @@ class MacroNotificationListener : NotificationListenerService() {
 
         Log.i(TAG, "Notification received: pkg=${sbn.packageName} app='$appLabel' sender='$title' text='${text.take(60)}'")
 
-        // Register with DirectReplyManager for headless background replies (WhatsApp, Telegram, etc.)
+        // Register with DirectReplyManager for list_recent_messages and headless background replies
         DirectReplyManager.register(applicationContext, sbn, appLabel, title, text)
 
+        if (!triggerMacros) return
         if (title.isBlank() && text.isBlank()) {
             Log.d(TAG, "Notification has no text/title, skipping macro match: ${sbn.packageName}")
             return

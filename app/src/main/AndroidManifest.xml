@@ -35,8 +35,10 @@
 
     <!-- "Call X": place the call directly (make_call tool), not just open the dialer -->
     <uses-permission android:name="android.permission.CALL_PHONE" />
-    <!-- Headless SMS sending: send text messages directly without opening the Messages app -->
+    <!-- Headless SMS sending & reading: send/read SMS messages and react to incoming SMS triggers -->
     <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
 
     <!-- Contacts lookup for "call / message <name>" (find_contact tool), and to name a caller in a
          call-triggered macro ("jab Mummy ka call aaye…") -->

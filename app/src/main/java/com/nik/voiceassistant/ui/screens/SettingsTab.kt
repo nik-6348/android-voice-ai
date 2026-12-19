@@ -92,6 +92,7 @@ import com.nik.voiceassistant.VoiceSession
 import com.nik.voiceassistant.data.trace.AgentTrace
 import com.nik.voiceassistant.data.trace.Tracer
 import com.nik.voiceassistant.security.AgentPolicy
+import com.nik.voiceassistant.service.MacroNotificationListener
 import com.nik.voiceassistant.service.PaymentGuard
 import com.nik.voiceassistant.service.WebhookServer
 import androidx.compose.material.icons.outlined.Webhook
@@ -628,9 +629,27 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                 val notifyOk = remember(resumes) {
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || granted(context, Manifest.permission.POST_NOTIFICATIONS)
                 }
+                val notificationAccessOk = remember(resumes) { MacroNotificationListener.isEnabled(context) }
+                val smsOk = remember(resumes) {
+                    granted(context, Manifest.permission.READ_SMS) && granted(context, Manifest.permission.RECEIVE_SMS)
+                }
                 SectionCard(stringResource(R.string.section_permissions), Icons.Outlined.Security) {
                     PermissionRow(stringResource(R.string.perm_accessibility), stringResource(R.string.perm_accessibility_desc), isAgentEnabled) {
                         open(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                    PermissionRow(
+                        "Notification access",
+                        "Required so Shiv can read incoming messages (WhatsApp, SMS, apps) and trigger message automations.",
+                        notificationAccessOk
+                    ) {
+                        open(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }
+                    PermissionRow(
+                        "SMS access",
+                        "Read incoming SMS messages and run SMS automations.",
+                        smsOk
+                    ) {
+                        open(context, appDetails(context))
                     }
                     PermissionRow(stringResource(R.string.perm_overlay), stringResource(R.string.perm_overlay_desc), overlayOk) {
                         open(context, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))

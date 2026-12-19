@@ -65,7 +65,7 @@ object GenericBroadcastMonitor {
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                app.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
+                app.registerReceiver(r, filter, Context.RECEIVER_EXPORTED)
             } else {
                 app.registerReceiver(r, filter)
             }
