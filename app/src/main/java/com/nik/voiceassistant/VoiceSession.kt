@@ -51,6 +51,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** A selectable Gemini voice (populated dynamically from the Live API or gateway). */
+data class VoiceOption(val id: String, val displayName: String = id, val meta: String = "")
+
 /** A list the user picks from by tapping or saying it (show_choices tool). */
 data class Choices(val question: String, val options: List<String>)
 
@@ -94,6 +97,15 @@ class VoiceSession private constructor(val context: Context) {
         const val MODE_SERVER = "server"
         const val DEFAULT_LIVE_MODEL = "gemini-3.8-live"
         const val DEFAULT_LLM_BASE_URL = "https://ai.nik6348.in"
+        const val THINKING_AUTO = "auto"
+        const val MEDIA_LOW = "MEDIA_RESOLUTION_LOW"
+        const val MEDIA_MEDIUM = "MEDIA_RESOLUTION_MEDIUM"
+        const val MEDIA_HIGH = "MEDIA_RESOLUTION_HIGH"
+        const val SPEED_FAST = "fast"
+        const val SPEED_BALANCED = "balanced"
+        const val SPEED_PATIENT = "patient"
+        val FALLBACK_VOICES = listOf("Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Fola")
+            .map { VoiceOption(it, it) }
 
         @Volatile private var instance: VoiceSession? = null
 
@@ -251,6 +263,34 @@ class VoiceSession private constructor(val context: Context) {
 
     private val _isSearchEnabled = MutableStateFlow(prefs.getBoolean("search_enabled", false))
     val isSearchEnabled: StateFlow<Boolean> = _isSearchEnabled.asStateFlow()
+
+    // Thinking level/budget ("auto" | "off" | "minimal" | "low" | "medium" | "high")
+    private val _thinkingMode = MutableStateFlow(prefs.getString("thinking_mode", THINKING_AUTO) ?: THINKING_AUTO)
+    val thinkingMode: StateFlow<String> = _thinkingMode.asStateFlow()
+
+    // Whether device/agent function declarations are sent to the Live model
+    private val _toolsEnabled = MutableStateFlow(prefs.getBoolean("tools_enabled", true))
+    val toolsEnabled: StateFlow<Boolean> = _toolsEnabled.asStateFlow()
+
+    // Media resolution for screen/image inputs ("MEDIA_RESOLUTION_LOW" | "MEDIA_RESOLUTION_MEDIUM" | "MEDIA_RESOLUTION_HIGH")
+    private val _mediaResolution = MutableStateFlow(prefs.getString("media_resolution", MEDIA_MEDIUM) ?: MEDIA_MEDIUM)
+    val mediaResolution: StateFlow<String> = _mediaResolution.asStateFlow()
+
+    // VAD turn-taking speed ("fast" | "balanced" | "patient")
+    private val _responseSpeed = MutableStateFlow(prefs.getString("response_speed", SPEED_FAST) ?: SPEED_FAST)
+    val responseSpeed: StateFlow<String> = _responseSpeed.asStateFlow()
+
+    private fun vadSilenceMs(): Int = when (_responseSpeed.value) {
+        SPEED_FAST -> 400
+        SPEED_PATIENT -> 1000
+        else -> 600
+    }
+
+    private fun micReopenQuietMs(): Long = when (_responseSpeed.value) {
+        SPEED_FAST -> 200L
+        SPEED_PATIENT -> 700L
+        else -> 450L
+    }
 
     // What the assistant calls itself (settings); shown in the UI and used in the prompt
     private val _assistantName = MutableStateFlow(prefs.getString("assistant_name", "Shiv")?.ifBlank { "Shiv" } ?: "Shiv")
@@ -773,10 +813,11 @@ class VoiceSession private constructor(val context: Context) {
                     resumeTaskAfterDrop()
                     return
                 }
-                val searchStatus = if (_isSearchEnabled.value) "Web Search ON" else "Instant Low-Latency"
+                val searchStatus = if (_isSearchEnabled.value) "Search ON" else "Search OFF"
+                val toolsStatus = if (_toolsEnabled.value) "Tools ON" else "Voice Only"
                 val route = if (webSocketClient === directClient) "direct" else "via server"
-                AgentTrace.log(AgentTrace.Kind.NETWORK, "Connected $route (${_selectedModel.value}, voice ${_selectedVoice.value})")
-                addTranscript("system", "Connected $route (${_selectedModel.value.substringAfter("gemini-")}, Voice: ${_selectedVoice.value}, $searchStatus)")
+                AgentTrace.log(AgentTrace.Kind.NETWORK, "Connected $route (${_selectedModel.value}, voice ${_selectedVoice.value}, thinking ${_thinkingMode.value})")
+                addTranscript("system", "Connected $route (${_selectedModel.value.substringAfter("gemini-")}, Voice: ${_selectedVoice.value}, $searchStatus, $toolsStatus)")
             }
 
             override fun onReconnecting(attempt: Int, reason: String) {
@@ -1142,6 +1183,7 @@ class VoiceSession private constructor(val context: Context) {
                 return@launch
             }
             webSocketClient = if (direct) directClient else relayClient
+            audioTrackManager.initialize()
             Log.i(TAG, "Conversation starting${if (preroll != null) " (wake word, ${preroll.size} bytes preroll)" else ""}${if (keepMicMuted) " [silent macro]" else ""}")
             _connectionStatus.value = ConnectionStatus.CONNECTING
             endRequested = false
@@ -1171,7 +1213,9 @@ class VoiceSession private constructor(val context: Context) {
             webSocketClient.connect(
                 LiveClient.Config(
                     serverUrl = _serverUrl.value, apiKey = key, model = _selectedModel.value, voice = _selectedVoice.value,
-                    search = _isSearchEnabled.value, instructions = ::instructionsFor, resumeHandle = resumeHandleToUse
+                    search = _isSearchEnabled.value, thinkingMode = _thinkingMode.value, toolsEnabled = _toolsEnabled.value,
+                    mediaResolution = _mediaResolution.value, vadSilenceMs = vadSilenceMs(),
+                    instructions = ::instructionsFor, resumeHandle = resumeHandleToUse
                 )
             )
             _isRecording.value = true
@@ -1365,17 +1409,18 @@ class VoiceSession private constructor(val context: Context) {
         watchdog = scope.launch {
             var silentSince = 0L
             while (isActive) {
-                delay(250)
+                delay(150)
                 val now = System.currentTimeMillis()
                 val audible = audioTrackManager.isAudible()
                 silentSince = if (audible) 0L else if (silentSince == 0L) now else silentSince
                 val quietFor = if (silentSince == 0L) 0L else now - silentSince
+                val reopenMs = micReopenQuietMs()
                 val isBusy = audible || webSocketClient.isToolRunning() || (!isAutomationRun && !silentMacroRun && now < taskInProgressUntil)
                 // The assistant is done (turn over, voice quiet, no tool for a moment): the user's turn
                 // A task still in progress keeps it closed (noise can't derail the task), unless the agent has gone idle
                 val taskRunning = toolExecutor.plan?.status == "working" && now - maxOf(lastToolEnd, lastActivity) < TASK_IDLE_REOPEN_MS
-                if (!isAutomationRun && !silentMacroRun && reopenWhenDone && _isMicMuted.value && _autoMute.value && quietFor >= MIC_REOPEN_QUIET_MS &&
-                    !webSocketClient.isToolRunning() && now - lastToolEnd >= MIC_REOPEN_QUIET_MS && !endRequested && !taskRunning
+                if (!isAutomationRun && !silentMacroRun && reopenWhenDone && _isMicMuted.value && _autoMute.value && quietFor >= reopenMs &&
+                    !webSocketClient.isToolRunning() && now - lastToolEnd >= reopenMs && !endRequested && !taskRunning
                 ) openMic()
                 when {
                     // "bye" or completed task ends, even with auto-sleep off
@@ -1470,18 +1515,23 @@ class VoiceSession private constructor(val context: Context) {
      * transcript) so a new session still knows what was going on.
      */
     private fun instructionsFor(resuming: Boolean): String {
-        val vision = if (_visionFrames.value && webSocketClient.supportsVision)
-            "\n            SEEING: after each action you also get an image of the screen. Use it with the element list: it shows what the list misses (popups, ads, images, colours, where things are). Close what is in the way first."
-        else ""
-        val fastMode = if (_fastActionMode.value)
-            "\n\nFAST ACTION MODE IS ON: Act silently. Do NOT speak or narrate while working — no \"theek hai\", no step-by-step commentary. Just do the actions. Speak ONLY once: after the very last action, say one short line reporting the final result or asking what's next."
-        else ""
-        val base = DEFAULT_INSTRUCTIONS
-            .replace("{NAME}", _assistantName.value)
-            .replace("{SELF}", toolExecutor.selfDescription())
-            .replace("{OWNER}", ownerLine())
-            .replace("{DEVICE}", toolExecutor.deviceProfile())
-            .replace("{VISION}", vision) + fastMode + "\n\n" + lockPolicy()
+        val base = if (!_toolsEnabled.value) {
+            "You are ${_assistantName.value}, a fast, natural, conversational live voice assistant. " +
+                "Device tools are disabled right now, so answer questions directly and concisely without trying to tap or open apps."
+        } else {
+            val vision = if (_visionFrames.value && webSocketClient.supportsVision)
+                "\n            SEEING: after each action you also get an image of the screen. Use it with the element list: it shows what the list misses (popups, ads, images, colours, where things are). Close what is in the way first."
+            else ""
+            val fastMode = if (_fastActionMode.value)
+                "\n\nFAST ACTION MODE IS ON: Act silently. Do NOT speak or narrate while working — no \"theek hai\", no step-by-step commentary. Just do the actions. Speak ONLY once: after the very last action, say one short line reporting the final result or asking what's next."
+            else ""
+            DEFAULT_INSTRUCTIONS
+                .replace("{NAME}", _assistantName.value)
+                .replace("{SELF}", toolExecutor.selfDescription())
+                .replace("{OWNER}", ownerLine())
+                .replace("{DEVICE}", toolExecutor.deviceProfile())
+                .replace("{VISION}", vision) + fastMode + "\n\n" + lockPolicy()
+        }
         if (resuming) return base
         val recent = _transcripts.value.filter { it.sender == "user" || it.sender == "assistant" }.takeLast(10)
         if (recent.isEmpty()) return base
@@ -1529,7 +1579,11 @@ class VoiceSession private constructor(val context: Context) {
      */
     fun saveSettings(
         model: String, voice: String, searchEnabled: Boolean, url: String, mode: String,
-        geminiKey: String?, llmBaseUrl: String, llmKey: String?, vision: Boolean
+        geminiKey: String?, llmBaseUrl: String, llmKey: String?, vision: Boolean,
+        thinkingMode: String = _thinkingMode.value,
+        toolsEnabled: Boolean = _toolsEnabled.value,
+        mediaResolution: String = _mediaResolution.value,
+        responseSpeed: String = _responseSpeed.value
     ): SaveResult {
         val serverUrl = url.trim()
         val serverOk = isSecureUrl(serverUrl, "wss://")
@@ -1556,6 +1610,10 @@ class VoiceSession private constructor(val context: Context) {
         _selectedModel.value = model
         _selectedVoice.value = voice
         _isSearchEnabled.value = searchEnabled
+        _thinkingMode.value = thinkingMode
+        _toolsEnabled.value = toolsEnabled
+        _mediaResolution.value = mediaResolution
+        _responseSpeed.value = responseSpeed
         // In direct mode the server URL isn't used: a half-typed one keeps the saved value
         if (serverOk) _serverUrl.value = serverUrl
         _connectionMode.value = mode
@@ -1566,13 +1624,17 @@ class VoiceSession private constructor(val context: Context) {
             .putString("model", model)
             .putString("voice", voice)
             .putBoolean("search_enabled", searchEnabled)
+            .putString("thinking_mode", thinkingMode)
+            .putBoolean("tools_enabled", toolsEnabled)
+            .putString("media_resolution", mediaResolution)
+            .putString("response_speed", responseSpeed)
             .putString("server_url", _serverUrl.value)
             .putString("connection_mode", mode)
             .putString("llm_base_url", _llmBaseUrl.value)
             .putBoolean("vision_frames", vision)
             .apply()
 
-        addTranscript("system", "Settings updated: $model ($voice), ${if (mode == MODE_DIRECT) "direct to Gemini" else "via server"}, Search: $searchEnabled")
+        addTranscript("system", "Settings updated: $model ($voice), thinking=$thinkingMode, tools=$toolsEnabled, speed=$responseSpeed, ${if (mode == MODE_DIRECT) "direct" else "via server"}, Search: $searchEnabled")
         if (wasActive) start()
         return if (stored) SaveResult.OK else SaveResult.KEY_NOT_STORED
     }
@@ -1607,31 +1669,176 @@ class VoiceSession private constructor(val context: Context) {
         if (name == SecurePrefs.LLM_API_KEY) _apiKey.value = ""
     }
 
+    private fun gatewayHttpBase(): String {
+        val ws = _serverUrl.value.trim()
+        if (ws.startsWith("wss://", ignoreCase = true) || ws.startsWith("ws://", ignoreCase = true)) {
+            val httpUrl = ws.replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+                .replaceFirst(Regex("^ws://", RegexOption.IGNORE_CASE), "http://")
+                .toHttpUrlOrNull()
+            if (httpUrl != null) return "${httpUrl.scheme}://${httpUrl.host}${if (httpUrl.port != 80 && httpUrl.port != 443) ":${httpUrl.port}" else ""}"
+        }
+        return _llmBaseUrl.value.trimEnd('/')
+    }
+
+    /** Cached voices from the last Live API / gateway fetch, or fallback defaults if none saved yet. */
+    fun cachedVoices(): List<VoiceOption> {
+        val raw = prefs.getString("cached_voices_json", null) ?: return FALLBACK_VOICES
+        return runCatching {
+            val arr = JSONArray(raw)
+            val parsed = (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id").trim()
+                if (id.isEmpty()) null else VoiceOption(id, o.optString("name", id).ifBlank { id }, o.optString("meta", ""))
+            }
+            parsed.ifEmpty { FALLBACK_VOICES }
+        }.getOrElse { FALLBACK_VOICES }
+    }
+
+    private fun saveCachedVoices(voices: List<VoiceOption>) {
+        if (voices.isEmpty()) return
+        val arr = JSONArray()
+        voices.forEach { v ->
+            arr.put(JSONObject().apply {
+                put("id", v.id)
+                put("name", v.displayName)
+                put("meta", v.meta)
+            })
+        }
+        prefs.edit().putString("cached_voices_json", arr.toString()).apply()
+    }
+
     /**
-     * Live models this Gemini key can use, read from Google (models that support the Live API's
-     * bidiGenerateContent), so new models show up without an app update. Null on failure.
+     * Live models this Gemini key (or gateway server) can use, fetched at runtime so new models
+     * show up without an app update. Null on failure.
      */
     suspend fun fetchLiveModels(): List<String>? = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        val key = SecurePrefs.secret(context, SecurePrefs.GEMINI_API_KEY) ?: return@withContext null
-        val request = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
-            .header("x-goog-api-key", key)
-            .build()
+        val key = SecurePrefs.secret(context, SecurePrefs.GEMINI_API_KEY)
+        if (key != null) {
+            val request = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
+                .header("x-goog-api-key", key)
+                .build()
+            try {
+                http.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val models = JSONObject(response.body?.string().orEmpty()).optJSONArray("models")
+                        if (models != null) {
+                            return@withContext (0 until models.length()).mapNotNull { i ->
+                                val m = models.getJSONObject(i)
+                                val methods = m.optJSONArray("supportedGenerationMethods") ?: return@mapNotNull null
+                                val live = (0 until methods.length()).any { methods.getString(it) == "bidiGenerateContent" }
+                                if (live) m.optString("name").removePrefix("models/") else null
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't list Gemini live models: ${e.message}")
+            }
+        }
+        // Gateway fallback (/api/models) for server mode or when no Gemini key is saved
         try {
-            http.newCall(request).execute().use { response ->
+            val req = Request.Builder().url("${gatewayHttpBase()}/api/models").apply {
+                _apiKey.value.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") }
+            }.build()
+            http.newCall(req).execute().use { response ->
                 if (!response.isSuccessful) return@use null
-                val models = JSONObject(response.body?.string().orEmpty()).optJSONArray("models") ?: return@use null
-                (0 until models.length()).mapNotNull { i ->
-                    val m = models.getJSONObject(i)
-                    val methods = m.optJSONArray("supportedGenerationMethods") ?: return@mapNotNull null
-                    val live = (0 until methods.length()).any { methods.getString(it) == "bidiGenerateContent" }
-                    if (live) m.optString("name").removePrefix("models/") else null
+                val arr = JSONObject(response.body?.string().orEmpty()).optJSONArray("live_models") ?: return@use null
+                (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.optString("id")?.takeIf { it.isNotBlank() } }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't list gateway live models: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Fetches available Gemini voices at runtime from Google's Live/Voices API (`GET /v1beta/voices`)
+     * or falls back to the gateway's `/api/models`. Null on failure.
+     */
+    suspend fun fetchLiveVoices(): List<VoiceOption>? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val out = LinkedHashMap<String, VoiceOption>()
+        val key = SecurePrefs.secret(context, SecurePrefs.GEMINI_API_KEY)
+        if (key != null) {
+            var pageToken: String? = null
+            var pages = 0
+            try {
+                do {
+                    val url = buildString {
+                        append("https://generativelanguage.googleapis.com/v1beta/voices?pageSize=200")
+                        if (!pageToken.isNullOrBlank()) append("&pageToken=${java.net.URLEncoder.encode(pageToken, "UTF-8")}")
+                    }
+                    val req = Request.Builder().url(url).header("x-goog-api-key", key).build()
+                    http.newCall(req).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            pageToken = null
+                            return@use
+                        }
+                        val root = JSONObject(response.body?.string().orEmpty())
+                        val voices = root.optJSONArray("voices")
+                        if (voices != null) {
+                            for (i in 0 until voices.length()) {
+                                val v = voices.optJSONObject(i) ?: continue
+                                val id = v.optString("id").ifBlank { v.optString("name").substringAfterLast("/") }.trim()
+                                if (id.isEmpty()) continue
+                                val display = v.optString("displayName").ifBlank { v.optString("display_name") }.ifBlank { id }
+                                val meta = listOfNotNull(
+                                    v.optString("gender").takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() },
+                                    v.optString("accent").takeIf { it.isNotBlank() },
+                                    v.optString("languageCode").ifBlank { v.optString("language_code") }.takeIf { it.isNotBlank() }
+                                ).joinToString(" • ")
+                                out.putIfAbsent(id.lowercase(), VoiceOption(id, display, meta))
+                            }
+                        }
+                        pageToken = root.optString("nextPageToken").ifBlank { root.optString("next_page_token") }.ifBlank { null }
+                    }
+                    pages++
+                } while (!pageToken.isNullOrBlank() && pages < 5)
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't list Gemini voices: ${e.message}")
+            }
+        }
+        // Also query gateway /api/models (works in server mode and adds any extra gateway voices)
+        try {
+            val req = Request.Builder().url("${gatewayHttpBase()}/api/models").apply {
+                _apiKey.value.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") }
+            }.build()
+            http.newCall(req).execute().use { response ->
+                if (response.isSuccessful) {
+                    val root = JSONObject(response.body?.string().orEmpty())
+                    val details = root.optJSONArray("voice_details")
+                    if (details != null) {
+                        for (i in 0 until details.length()) {
+                            val d = details.optJSONObject(i) ?: continue
+                            val id = d.optString("id").trim()
+                            if (id.isEmpty()) continue
+                            val display = d.optString("name", id).ifBlank { id }
+                            val meta = listOfNotNull(
+                                d.optString("gender").takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() },
+                                d.optString("language").takeIf { it.isNotBlank() }
+                            ).joinToString(" • ")
+                            out.putIfAbsent(id.lowercase(), VoiceOption(id, display, meta))
+                        }
+                    }
+                    val voices = root.optJSONArray("voices")
+                    if (voices != null) {
+                        for (i in 0 until voices.length()) {
+                            val id = voices.optString(i).trim()
+                            if (id.isNotEmpty()) out.putIfAbsent(id.lowercase(), VoiceOption(id, id))
+                        }
+                    }
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Couldn't list live models: ${e.message}")
-            null
+            Log.w(TAG, "Couldn't list gateway voices: ${e.message}")
         }
+        if (out.isEmpty()) return@withContext null
+        // Keep current selected voice present even if custom
+        val selected = _selectedVoice.value.trim()
+        if (selected.isNotEmpty()) out.putIfAbsent(selected.lowercase(), VoiceOption(selected, selected))
+        val list = out.values.toList()
+        saveCachedVoices(list)
+        list
     }
 
     /** Screen control (accessibility service) is on. */

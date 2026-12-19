@@ -28,6 +28,7 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
     private val knownModels = listOf(
         ModelOption(VoiceSession.DEFAULT_LIVE_MODEL, "Gemini 3.8 Live", "Recommended • Fastest", "Google's default Live model: low latency voice, tools and Google Search."),
         ModelOption("gemini-3.8-live-extended-thinking", "Gemini 3.8 Live Thinking", "Smarter • Slower", "Reasons more before answering: better for long multi-step tasks, a little more delay."),
+        ModelOption("gemini-4-live", "Gemini 4 Live", "Latest • Fast & Search", "Gemini 4 Live: configurable thinking, tools, media resolution and Google Search."),
         ModelOption("gemini-2.5-flash-native-audio-preview-12-2025", "Gemini 2.5 Flash Native Audio", "Older", "Previous native-audio model (only for keys that used 2.5 before).")
     )
     private val _availableModels = MutableStateFlow(knownModels)
@@ -36,7 +37,13 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
     private val _modelsLoading = MutableStateFlow(false)
     val modelsLoading: StateFlow<Boolean> = _modelsLoading.asStateFlow()
 
-    /** Reads the Live models this Gemini key can use from Google; returns false if that failed. */
+    private val _availableVoices = MutableStateFlow(session.cachedVoices())
+    val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
+
+    private val _voicesLoading = MutableStateFlow(false)
+    val voicesLoading: StateFlow<Boolean> = _voicesLoading.asStateFlow()
+
+    /** Reads the Live models this Gemini key (or gateway) can use at runtime; returns false if that failed. */
     fun refreshLiveModels(onDone: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
             _modelsLoading.value = true
@@ -51,11 +58,26 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    val availableVoices = listOf("Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Aoede")
+    /** Reads available voices dynamically from the Live API (/v1beta/voices) or gateway; returns false if failed. */
+    fun refreshLiveVoices(onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            _voicesLoading.value = true
+            val fetched = session.fetchLiveVoices()
+            _voicesLoading.value = false
+            if (!fetched.isNullOrEmpty()) {
+                _availableVoices.value = fetched
+            }
+            onDone(!fetched.isNullOrEmpty())
+        }
+    }
 
     val selectedModel: StateFlow<String> = session.selectedModel
     val selectedVoice: StateFlow<String> = session.selectedVoice
     val isSearchEnabled: StateFlow<Boolean> = session.isSearchEnabled
+    val thinkingMode: StateFlow<String> = session.thinkingMode
+    val toolsEnabled: StateFlow<Boolean> = session.toolsEnabled
+    val mediaResolution: StateFlow<String> = session.mediaResolution
+    val responseSpeed: StateFlow<String> = session.responseSpeed
     val serverUrl: StateFlow<String> = session.serverUrl
     val apiKey: StateFlow<String> = session.apiKey
     val hasGeminiKey: StateFlow<Boolean> = session.hasGeminiKey
@@ -135,8 +157,15 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
 
     fun saveSettings(
         model: String, voice: String, searchEnabled: Boolean, url: String, mode: String,
-        geminiKey: String?, llmBaseUrl: String, llmKey: String?, vision: Boolean
-    ): VoiceSession.SaveResult = session.saveSettings(model, voice, searchEnabled, url, mode, geminiKey, llmBaseUrl, llmKey, vision)
+        geminiKey: String?, llmBaseUrl: String, llmKey: String?, vision: Boolean,
+        thinkingMode: String = session.thinkingMode.value,
+        toolsEnabled: Boolean = session.toolsEnabled.value,
+        mediaResolution: String = session.mediaResolution.value,
+        responseSpeed: String = session.responseSpeed.value
+    ): VoiceSession.SaveResult = session.saveSettings(
+        model, voice, searchEnabled, url, mode, geminiKey, llmBaseUrl, llmKey, vision,
+        thinkingMode, toolsEnabled, mediaResolution, responseSpeed
+    )
 
     // ---- Safety & privacy (Settings) ----
     val policy: StateFlow<com.nik.voiceassistant.security.AgentPolicy.Settings> = com.nik.voiceassistant.security.AgentPolicy.state
@@ -165,6 +194,8 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
 
     init {
         refreshAutomations()
+        refreshLiveVoices()
+        if (session.hasCredentials()) refreshLiveModels()
     }
 
     fun refreshAutomations() {

@@ -82,6 +82,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.nik.voiceassistant.R
@@ -123,6 +124,10 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     val currentModel by viewModel.selectedModel.collectAsState()
     val currentVoice by viewModel.selectedVoice.collectAsState()
     val currentSearch by viewModel.isSearchEnabled.collectAsState()
+    val currentThinking by viewModel.thinkingMode.collectAsState()
+    val currentTools by viewModel.toolsEnabled.collectAsState()
+    val currentMediaRes by viewModel.mediaResolution.collectAsState()
+    val currentSpeed by viewModel.responseSpeed.collectAsState()
     val currentServerUrl by viewModel.serverUrl.collectAsState()
     val currentApiKey by viewModel.apiKey.collectAsState()
     val hasGeminiKey by viewModel.hasGeminiKey.collectAsState()
@@ -131,6 +136,8 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     val currentVision by viewModel.visionFrames.collectAsState()
     val models by viewModel.availableModels.collectAsState()
     val modelsLoading by viewModel.modelsLoading.collectAsState()
+    val voices by viewModel.availableVoices.collectAsState()
+    val voicesLoading by viewModel.voicesLoading.collectAsState()
     val isWakeWordEnabled by viewModel.isWakeWordEnabled.collectAsState()
     val assistantName by viewModel.assistantName.collectAsState()
     val autoSleep by viewModel.autoSleep.collectAsState()
@@ -146,6 +153,12 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     var model by rememberSaveable { mutableStateOf(currentModel) }
     var voice by rememberSaveable { mutableStateOf(currentVoice) }
     var searchEnabled by rememberSaveable { mutableStateOf(currentSearch) }
+    var thinkingMode by rememberSaveable { mutableStateOf(currentThinking) }
+    var toolsEnabled by rememberSaveable { mutableStateOf(currentTools) }
+    var mediaResolution by rememberSaveable { mutableStateOf(currentMediaRes) }
+    var responseSpeed by rememberSaveable { mutableStateOf(currentSpeed) }
+    var voiceQuery by rememberSaveable { mutableStateOf("") }
+    var showAllVoices by rememberSaveable { mutableStateOf(false) }
     var serverUrl by rememberSaveable { mutableStateOf(currentServerUrl) }
     var mode by rememberSaveable { mutableStateOf(currentMode) }
     var llmBase by rememberSaveable { mutableStateOf(currentLlmBase) }
@@ -157,6 +170,8 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     var saveError by rememberSaveable { mutableStateOf<VoiceSession.SaveResult?>(null) }
 
     val dirty = model != currentModel || voice != currentVoice || searchEnabled != currentSearch ||
+        thinkingMode != currentThinking || toolsEnabled != currentTools ||
+        mediaResolution != currentMediaRes || responseSpeed != currentSpeed ||
         serverUrl != currentServerUrl || mode != currentMode || llmBase != currentLlmBase || vision != currentVision ||
         geminiKey.isNotBlank() || apiKey.isNotBlank()
 
@@ -176,7 +191,8 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     fun save() {
         val result = viewModel.saveSettings(
             model, voice, searchEnabled, serverUrl, mode,
-            geminiKey.ifBlank { null }, llmBase, apiKey.ifBlank { null }, vision
+            geminiKey.ifBlank { null }, llmBase, apiKey.ifBlank { null }, vision,
+            thinkingMode, toolsEnabled, mediaResolution, responseSpeed
         )
         saveError = result.takeUnless { it == VoiceSession.SaveResult.OK }
         if (result == VoiceSession.SaveResult.OK) {
@@ -195,6 +211,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
 
     fun discard() {
         model = currentModel; voice = currentVoice; searchEnabled = currentSearch; serverUrl = currentServerUrl
+        thinkingMode = currentThinking; toolsEnabled = currentTools; mediaResolution = currentMediaRes; responseSpeed = currentSpeed
         mode = currentMode; llmBase = currentLlmBase; vision = currentVision; geminiKey = ""; apiKey = ""; saveError = null
     }
 
@@ -226,18 +243,62 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(Modifier.size(Spacing.s))
-                    Text(stringResource(R.string.assistant_voice), style = MaterialTheme.typography.labelLarge)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${stringResource(R.string.assistant_voice)} (${voices.size})", style = MaterialTheme.typography.labelLarge)
+                            Text("Selected: $voice", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (voicesLoading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        else TextButton(onClick = {
+                            viewModel.refreshLiveVoices { ok ->
+                                scope.launch { snackbar.showSnackbar(if (ok) "Voices updated from Live API" else "Couldn't refresh voices") }
+                            }
+                        }) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(Spacing.xs))
+                            Text(stringResource(R.string.models_refresh))
+                        }
+                    }
+                    if (voices.size > 9) {
+                        Spacer(Modifier.size(Spacing.xs))
+                        OutlinedTextField(
+                            value = voiceQuery,
+                            onValueChange = { voiceQuery = it },
+                            label = { Text("Search voices") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     Spacer(Modifier.size(Spacing.xs))
-                    viewModel.availableVoices.chunked(3).forEach { row ->
+                    val filteredVoices = remember(voices, voiceQuery, voice) {
+                        val q = voiceQuery.trim().lowercase()
+                        val list = if (q.isEmpty()) voices else voices.filter {
+                            it.id.lowercase().contains(q) || it.displayName.lowercase().contains(q) || it.meta.lowercase().contains(q)
+                        }
+                        if (list.any { it.id == voice }) list else listOf(com.nik.voiceassistant.VoiceOption(voice, voice)) + list
+                    }
+                    val visibleVoices = if (voiceQuery.isNotBlank() || showAllVoices || filteredVoices.size <= 12) {
+                        filteredVoices
+                    } else {
+                        val top = filteredVoices.take(12)
+                        if (top.any { it.id == voice }) top else (top.dropLast(1) + filteredVoices.first { it.id == voice })
+                    }
+                    visibleVoices.chunked(3).forEach { row ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
                             row.forEach { v ->
                                 FilterChip(
-                                    selected = voice == v,
-                                    onClick = { voice = v },
-                                    label = { Text(v) },
+                                    selected = voice == v.id,
+                                    onClick = { voice = v.id },
+                                    label = { Text(v.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 )
                             }
+                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                    if (voiceQuery.isBlank() && filteredVoices.size > 12) {
+                        TextButton(onClick = { showAllVoices = !showAllVoices }) {
+                            Text(if (showAllVoices) "Show fewer voices" else "Show all ${filteredVoices.size} voices")
                         }
                     }
                     HorizontalDivider(Modifier.padding(vertical = Spacing.s))
@@ -274,15 +335,13 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                 SectionCard(stringResource(R.string.section_model), Icons.Outlined.Psychology) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.model_live), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-                        if (hasGeminiKey) {
-                            if (modelsLoading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                            else TextButton(onClick = {
-                                viewModel.refreshLiveModels { ok -> scope.launch { snackbar.showSnackbar(if (ok) msgModels else msgModelsFailed) } }
-                            }) {
-                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(Spacing.xs))
-                                Text(stringResource(R.string.models_refresh))
-                            }
+                        if (modelsLoading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        else TextButton(onClick = {
+                            viewModel.refreshLiveModels { ok -> scope.launch { snackbar.showSnackbar(if (ok) msgModels else msgModelsFailed) } }
+                        }) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(Spacing.xs))
+                            Text(stringResource(R.string.models_refresh))
                         }
                     }
                     models.forEach { opt ->
@@ -295,11 +354,88 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         )
                     }
                     HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                    Text("Thinking mode", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        "Controls reasoning depth on Gemini 4 Live, 3.8 Thinking, and 2.5 (Auto = fastest).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    val thinkingOptions = listOf(
+                        "auto" to "Auto",
+                        "off" to "Off",
+                        "minimal" to "Minimal",
+                        "low" to "Low",
+                        "medium" to "Medium",
+                        "high" to "High"
+                    )
+                    thinkingOptions.chunked(3).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                            row.forEach { (value, label) ->
+                                FilterChip(
+                                    selected = thinkingMode == value,
+                                    onClick = { thinkingMode = value },
+                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp)
+                                )
+                            }
+                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                    Spacer(Modifier.size(Spacing.s))
+                    Text("Voice response speed", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        "Fast uses 400ms end-of-speech detection & rapid mic reopen for snappier turns.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                        listOf(
+                            VoiceSession.SPEED_FAST to "Fast",
+                            VoiceSession.SPEED_BALANCED to "Balanced",
+                            VoiceSession.SPEED_PATIENT to "Patient"
+                        ).forEach { (value, label) ->
+                            FilterChip(
+                                selected = responseSpeed == value,
+                                onClick = { responseSpeed = value },
+                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.size(Spacing.s))
+                    Text("Media resolution", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        "Controls image detail & token speed on Gemini 4 Live / screen frames.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                        listOf(
+                            VoiceSession.MEDIA_LOW to "Low (Fast)",
+                            VoiceSession.MEDIA_MEDIUM to "Medium",
+                            VoiceSession.MEDIA_HIGH to "High"
+                        ).forEach { (value, label) ->
+                            FilterChip(
+                                selected = mediaResolution == value,
+                                onClick = { mediaResolution = value },
+                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp)
+                            )
+                        }
+                    }
+                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                    SwitchRow(
+                        "Device & agent tools", toolsEnabled, { toolsEnabled = it },
+                        description = "Allow tapping, opening apps, reading the screen, and phone actions. Turn off for pure low-latency voice chat."
+                    )
                     SwitchRow(
                         stringResource(R.string.search_title), searchEnabled, { searchEnabled = it },
                         description = stringResource(R.string.search_desc)
                     )
-                    if (mode == VoiceSession.MODE_DIRECT) {
+                    if (mode == VoiceSession.MODE_DIRECT && toolsEnabled) {
                         SwitchRow(
                             stringResource(R.string.vision_title), vision, { vision = it },
                             description = stringResource(R.string.vision_desc)

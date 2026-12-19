@@ -36,6 +36,10 @@ interface LiveClient {
         val model: String,
         val voice: String,
         val search: Boolean,
+        val thinkingMode: String = "auto",
+        val toolsEnabled: Boolean = true,
+        val mediaResolution: String = "MEDIA_RESOLUTION_MEDIUM",
+        val vadSilenceMs: Int = 450,
         // (resuming) -> system instructions; a fresh session also gets the recent conversation
         val instructions: (Boolean) -> String,
         val resumeHandle: String?

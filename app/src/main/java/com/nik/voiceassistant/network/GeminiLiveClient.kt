@@ -11,6 +11,7 @@ import com.nik.voiceassistant.audio.AudioTrackManager
 import com.nik.voiceassistant.audio.WakeWordManager
 import com.nik.voiceassistant.data.trace.AgentTrace
 import com.nik.voiceassistant.tools.ToolCallRunner
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -56,9 +57,10 @@ class GeminiLiveClient(
 
     private val gson = Gson()
     private val http = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(2, 5, TimeUnit.MINUTES))
         .pingInterval(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .build()
     private val reconnector = Executors.newSingleThreadScheduledExecutor()
 
@@ -216,14 +218,20 @@ class GeminiLiveClient(
 
     private fun setup(cfg: LiveClient.Config): Map<String, Any> {
         val resuming = resumeHandle != null
-        val functions = declarations().map { d ->
-            // Phone actions must run in order on the current screen: blocking calls (3.x defaults to async)
-            buildMap {
-                put("name", d["name"]!!)
-                d["description"]?.let { put("description", it) }
-                (d["parameters"] as? Map<*, *>)?.let { put("parameters", geminiSchema(it)) }
-                put("behavior", "BLOCKING")
+        val modelId = cfg.model.removePrefix("models/")
+        val isGemini4 = modelId.startsWith("gemini-4")
+        val functions = if (cfg.toolsEnabled) {
+            declarations().map { d ->
+                // Phone actions must run in order on the current screen: blocking calls (3.x defaults to async)
+                buildMap {
+                    put("name", d["name"]!!)
+                    d["description"]?.let { put("description", it) }
+                    (d["parameters"] as? Map<*, *>)?.let { put("parameters", geminiSchema(it)) }
+                    put("behavior", "BLOCKING")
+                }
             }
+        } else {
+            emptyList()
         }
         val toolList = buildList {
             if (cfg.search && !searchOff) add(mapOf("googleSearch" to emptyMap<String, Any>()))
@@ -232,8 +240,10 @@ class GeminiLiveClient(
         val generation = buildMap<String, Any> {
             put("responseModalities", listOf("AUDIO"))
             put("speechConfig", mapOf("voiceConfig" to mapOf("prebuiltVoiceConfig" to mapOf("voiceName" to cfg.voice))))
-            // 2.5 native audio thinks by default, which delays the reply; 3.x live models reject thinking settings
-            if (cfg.model.contains("2.5")) put("thinkingConfig", mapOf("thinkingBudget" to 0))
+            if (isGemini4) {
+                put("mediaResolution", cfg.mediaResolution)
+            }
+            thinkingConfigFor(modelId, cfg.thinkingMode)?.let { put("thinkingConfig", it) }
         }
         return buildMap {
             put("model", if (cfg.model.startsWith("models/")) cfg.model else "models/${cfg.model}")
@@ -246,7 +256,7 @@ class GeminiLiveClient(
                         "startOfSpeechSensitivity" to "START_SENSITIVITY_HIGH",
                         "endOfSpeechSensitivity" to "END_SENSITIVITY_HIGH",
                         "prefixPaddingMs" to 100,
-                        "silenceDurationMs" to 600
+                        "silenceDurationMs" to cfg.vadSilenceMs
                     )
                 )
             )
@@ -256,8 +266,52 @@ class GeminiLiveClient(
                 .distinct().take(4)
             put("inputAudioTranscription", mapOf("languageCodes" to languages))
             put("outputAudioTranscription", emptyMap<String, Any>())
-            put("contextWindowCompression", mapOf("slidingWindow" to emptyMap<String, Any>()))
+            put(
+                "contextWindowCompression",
+                if (isGemini4) {
+                    mapOf("triggerTokens" to "104857", "slidingWindow" to mapOf("targetTokens" to "52428"))
+                } else {
+                    mapOf("slidingWindow" to emptyMap<String, Any>())
+                }
+            )
             put("sessionResumption", resumeHandle?.let { mapOf("handle" to it) } ?: emptyMap<String, Any>())
+        }
+    }
+
+    private fun thinkingConfigFor(modelId: String, mode: String): Map<String, Any>? {
+        val m = mode.lowercase()
+        return when {
+            modelId.contains("2.5") -> {
+                val budget = when (m) {
+                    "auto", "off", "minimal" -> 0
+                    "low" -> 1024
+                    "medium" -> 4096
+                    "high" -> 8192
+                    else -> 0
+                }
+                mapOf("thinkingBudget" to budget)
+            }
+            modelId.startsWith("gemini-4") -> {
+                val level = when (m) {
+                    "low" -> "LOW"
+                    "medium" -> "MEDIUM"
+                    "high" -> "HIGH"
+                    else -> "MINIMAL"
+                }
+                mapOf("thinkingLevel" to level)
+            }
+            modelId.contains("extended-thinking") -> {
+                val level = when (m) {
+                    "off", "minimal" -> "MINIMAL"
+                    "low", "auto" -> "LOW"
+                    "medium" -> "MEDIUM"
+                    "high" -> "HIGH"
+                    else -> null
+                }
+                level?.let { mapOf("thinkingLevel" to it) }
+            }
+            // 3.8-live and 3.1-flash-live-preview reject thinkingConfig
+            else -> null
         }
     }
 

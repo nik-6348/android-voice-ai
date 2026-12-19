@@ -67,6 +67,7 @@ class LiveAudioWebSocketClient(
     // the same conversation, so the call just carries on
     @Volatile private var wsUrl = ""
     @Volatile private var apiKey = ""
+    @Volatile private var toolsEnabled = true
     // (resuming) -> system instructions; a fresh session (no handle) also gets the recent conversation
     @Volatile private var instructions: (Boolean) -> String = { "" }
     @Volatile private var resumeHandle: String? = null
@@ -107,9 +108,11 @@ class LiveAudioWebSocketClient(
         // setup=true: tools and instructions go in the first message; transcribe: the server's
         // speech-to-text writes the user's words (better Hindi than the voice model's)
         val gen = synchronized(lock) {
-            this.wsUrl = "$base?model=${config.model}&voice=${config.voice}&search=${config.search}" +
+            this.wsUrl = "$base?model=${URLEncoder.encode(config.model, "UTF-8")}&voice=${URLEncoder.encode(config.voice, "UTF-8")}" +
+                "&search=${config.search}&thinking=${URLEncoder.encode(config.thinkingMode, "UTF-8")}&tools=${config.toolsEnabled}" +
                 "&setup=true&transcribe=true&transcribe_language=hi-IN,en-IN"
             this.apiKey = config.apiKey
+            this.toolsEnabled = config.toolsEnabled
             this.instructions = config.instructions
             // Continue the last conversation (Gemini keeps it for a while) instead of starting from nothing
             resumeHandle = config.resumeHandle
@@ -167,7 +170,7 @@ class LiveAudioWebSocketClient(
             // (built outside the lock: the instructions read the app's state)
             val setup = mapOf(
                 "type" to "setup",
-                "tools" to declarations(),
+                "tools" to if (toolsEnabled) declarations() else emptyList<Any>(),
                 "instructions" to instructions(resumeHandle != null)
             )
             val opened = synchronized(lock) {

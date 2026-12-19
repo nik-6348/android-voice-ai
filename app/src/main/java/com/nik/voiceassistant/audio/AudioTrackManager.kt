@@ -34,7 +34,7 @@ class AudioTrackManager(
 
         // After the last sample has played, the room still echoes and the speaker lags a little;
         // a gap this short between network chunks also shouldn't count as the reply ending
-        private const val TAIL_MS = 600L
+        private const val TAIL_MS = 350L
     }
 
     @Volatile private var audioTrack: AudioTrack? = null
