@@ -37,7 +37,7 @@ class PhoneAgentService : AccessibilityService() {
         private const val MAX_ELEMENTS = 150
         private const val MAX_LABEL = 80
         // Time for the UI to settle after an action before the screen is read again
-        private const val SETTLE_MS = 350L
+        private const val SETTLE_MS = 220L
         // Packages that draw the lock screen's PIN pad (AOSP, Pixel, Samsung, Moto, Xiaomi…)
         private val KEYGUARD_PACKAGES = setOf("com.android.systemui", "com.android.keyguard", "com.miui.keyguard")
 
@@ -959,7 +959,7 @@ class PhoneAgentService : AccessibilityService() {
 
     /** The screen after something outside this service changed it (an app or intent launch). */
     fun screenAfterLaunch(): Map<String, Any?> {
-        Thread.sleep(SETTLE_MS + 400)
+        Thread.sleep(SETTLE_MS + 250)
         return readScreen()
     }
 

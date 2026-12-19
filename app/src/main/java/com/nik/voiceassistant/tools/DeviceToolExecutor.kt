@@ -1627,7 +1627,7 @@ class DeviceToolExecutor(
         val typed = agent.typeText(query, null, submit = true)
         if (typed["error"] != null) return typed + ("note" to "Settings search didn't take the text; tap its search box (read_screen) and use type_text")
         // Results come in as you type; give them a moment
-        Thread.sleep(700)
+        Thread.sleep(400)
         return mapOf(
             "success" to true,
             "done" to "searched Settings for \"$query\"",

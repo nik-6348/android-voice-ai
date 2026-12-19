@@ -99,9 +99,11 @@ class PlanEngine {
         if (nextIdx >= 0) {
             updatedSteps[nextIdx] = updatedSteps[nextIdx].copy(status = StepStatus.RUNNING, startedAt = now)
         }
+        val allFinished = updatedSteps.none { it.status == StepStatus.PENDING || it.status == StepStatus.RUNNING || it.status == StepStatus.VERIFYING }
         val event = PlanEvent(at = now, kind = "TOOL", text = "step $stepId done: $summary".take(120))
         _plan.value = current.copy(
             steps = updatedSteps,
+            status = if (allFinished) "done" else current.status,
             events = ringAppend(current.events, event)
         )
         return null

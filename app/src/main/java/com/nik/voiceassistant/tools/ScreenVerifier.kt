@@ -37,7 +37,10 @@ class ScreenVerifier(
     private val apiKey: () -> String,
     private val agent: () -> PhoneAgentService?,
     var understandingMode: String = MODE_SMART,
-    private val deniedApps: Set<String> = emptySet()
+    private val deniedApps: Set<String> = emptySet(),
+    // When the active Live transport already sends screen JPEGs directly (e.g. Gemini 4 / 3.8 Direct),
+    // skip slow remote /v1/screen/verify HTTP roundtrips unless forceVision is requested.
+    private val liveVisionActive: () -> Boolean = { false }
 ) {
     companion object {
         const val MODE_TEXT_ONLY = "text_only"
@@ -88,6 +91,20 @@ class ScreenVerifier(
         // Tier-1: fast local element match (skip when forceVision or every_action mode)
         if (!forceVision && understandingMode != MODE_EVERY_ACTION) {
             ElementVerifier.check(expect, elements, app)?.let { return it }
+        }
+
+        // Direct Live vision already receives the screenshot JPEG in beforeToolResponse():
+        // don't stall every tap for 4-11s on a redundant remote /v1/screen/verify HTTP call.
+        if (!forceVision && liveVisionActive()) {
+            return VerifyResult(
+                verified = "unsure",
+                via = "live_vision",
+                evidence = "Screenshot attached directly to Live model",
+                blocker = null,
+                stepDone = false,
+                nextAction = null,
+                elementRefs = emptyList()
+            )
         }
 
         // Text-only mode: don't send screenshots

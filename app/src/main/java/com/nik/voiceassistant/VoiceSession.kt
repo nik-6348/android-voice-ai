@@ -515,7 +515,8 @@ class VoiceSession private constructor(val context: Context) {
     private val screenVerifier = ScreenVerifier(
         gatewayBase = ::gatewayBase,
         apiKey = { _apiKey.value },
-        agent = { PhoneAgentService.instance }
+        agent = { PhoneAgentService.instance },
+        liveVisionActive = { webSocketClient.supportsVision && _visionFrames.value }
     )
 
     private val toolExecutor = DeviceToolExecutor(
@@ -1610,6 +1611,7 @@ class VoiceSession private constructor(val context: Context) {
         _selectedModel.value = model
         _selectedVoice.value = voice
         _isSearchEnabled.value = searchEnabled
+        if (searchEnabled) GeminiLiveClient.clearSearchRefusal()
         _thinkingMode.value = thinkingMode
         _toolsEnabled.value = toolsEnabled
         _mediaResolution.value = mediaResolution

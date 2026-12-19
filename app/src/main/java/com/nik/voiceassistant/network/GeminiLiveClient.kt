@@ -51,6 +51,8 @@ class GeminiLiveClient(
         // ~8 s of 16 kHz PCM kept while (re)connecting
         private const val MAX_QUEUED_BYTES = 16000 * 2 * 8
         private const val AUDIO_MIME = "audio/pcm;rate=16000"
+        private val searchRefusedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        fun clearSearchRefusal() = searchRefusedKeys.clear()
     }
 
     override val supportsVision = true
@@ -96,6 +98,9 @@ class GeminiLiveClient(
     private val queued = ArrayDeque<ByteArray>()
     private var queuedBytes = 0
 
+    private fun searchScopeKey(cfg: LiveClient.Config): String =
+        "${cleanKey(cfg.apiKey).hashCode()}:${cfg.model.removePrefix("models/")}"
+
     override fun connect(config: LiveClient.Config) {
         val gen = synchronized(lock) {
             if (!userClosed) return
@@ -105,7 +110,7 @@ class GeminiLiveClient(
             everConnected = false
             handingOver = false
             lastRefusal = null
-            searchOff = false
+            searchOff = searchScopeKey(config) in searchRefusedKeys
             synchronized(drops) { drops.clear() }
             userClosed = false
             ++generation
@@ -186,6 +191,7 @@ class GeminiLiveClient(
                 dropSearch -> {
                     // The same refusal again without Search means it wasn't Search: it then stops at once
                     searchOff = true
+                    config?.let { searchRefusedKeys.add(searchScopeKey(it)) }
                     AgentTrace.log(AgentTrace.Kind.WARNING, "Gemini refused the session with Google Search on ($reason); continuing without Search (the research tool still works)")
                     val gen = generation
                     reconnector.execute { open(gen) }
