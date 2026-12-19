@@ -139,7 +139,7 @@ class VoiceAssistantService : Service() {
             // Still needed? (the user may have turned "Hi Nik" off, or the mic came back meanwhile)
             val needed = if (session.isActive) !foreground else session.isWakeWordEnabled.value && !listeningOk
             if (!needed || !hasMicPermission(context)) return
-            if (inPhoneCall(context, session.isActive)) {
+            if (inPhoneCall(context, session.isActive) && !(session.isActive && session.keepActiveDuringCalls.value)) {
                 // The call has the mic and relaunching can't change that: look again once it may be over
                 Log.i(TAG, "Phone call in progress: not reopening the app for the mic")
                 bringUpPending = true

@@ -48,7 +48,9 @@ class CallAudio(
         if (active) exit()
         try {
             // A phone call owns the audio mode and routing: don't take them over
-            if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_RINGTONE) {
+            if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_RINGTONE ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && am.mode == AudioManager.MODE_CALL_SCREENING)
+            ) {
                 Log.w(TAG, "Phone call in progress: not taking audio focus")
                 return false
             }

@@ -371,9 +371,17 @@ class VoiceSession private constructor(val context: Context) {
         _callAudioMode.value = enabled
         prefs.edit().putBoolean("call_audio_mode", enabled).apply()
         audioTrackManager.setUsage(
-            if (enabled) AudioAttributes.USAGE_VOICE_COMMUNICATION
+            if (enabled && !inPhoneCall()) AudioAttributes.USAGE_VOICE_COMMUNICATION
             else AudioAttributes.USAGE_ASSISTANT
         )
+    }
+
+    // Keep Shiv active during phone calls instead of auto-ending on call audio focus loss or call start.
+    private val _keepActiveDuringCalls = MutableStateFlow(prefs.getBoolean("keep_active_during_calls", true))
+    val keepActiveDuringCalls: StateFlow<Boolean> = _keepActiveDuringCalls.asStateFlow()
+    fun setKeepActiveDuringCalls(enabled: Boolean) {
+        _keepActiveDuringCalls.value = enabled
+        prefs.edit().putBoolean("keep_active_during_calls", enabled).apply()
     }
 
     // Fast action mode: model acts silently (no step-by-step narration); also skips waiting for
@@ -1004,13 +1012,20 @@ class VoiceSession private constructor(val context: Context) {
         sendTextNow(note)
     }
 
-    // A phone call takes the audio: the conversation ends. If another app (like YouTube) takes
+    // When a phone call takes focus: stay connected if keepActiveDuringCalls is on (yielding our focus/mode
+    // so telecom owns the call), otherwise end the conversation. If another app (like YouTube) takes
     // permanent focus while in Call Audio mode, release MODE_IN_COMMUNICATION so media plays on stereo speakers.
     private val callAudio = CallAudio(context, onFocusLost = ::onAudioFocusLost)
 
     private fun onAudioFocusLost(permanent: Boolean) {
         if (inPhoneCall()) {
-            scope.launch { endConversation("Phone call — conversation ended") }
+            if (_keepActiveDuringCalls.value) {
+                callAudio.exit()
+                audioTrackManager.setUsage(AudioAttributes.USAGE_ASSISTANT)
+                Log.i(TAG, "Phone call active — keeping session connected (keepActiveDuringCalls=true)")
+            } else {
+                scope.launch { endConversation("Phone call — conversation ended") }
+            }
         } else if (permanent && _callAudioMode.value) {
             callAudio.exit()
         }
@@ -1205,12 +1220,14 @@ class VoiceSession private constructor(val context: Context) {
                 return@launch
             }
             webSocketClient = if (direct) directClient else relayClient
+            val onPhoneCall = inPhoneCall()
+            val useCallMode = _callAudioMode.value && !onPhoneCall
             audioTrackManager.setUsage(
-                if (_callAudioMode.value) AudioAttributes.USAGE_VOICE_COMMUNICATION
+                if (useCallMode) AudioAttributes.USAGE_VOICE_COMMUNICATION
                 else AudioAttributes.USAGE_ASSISTANT
             )
             audioTrackManager.initialize()
-            Log.i(TAG, "Conversation starting${if (preroll != null) " (wake word, ${preroll.size} bytes preroll)" else ""}${if (keepMicMuted) " [silent macro]" else ""}")
+            Log.i(TAG, "Conversation starting${if (preroll != null) " (wake word, ${preroll.size} bytes preroll)" else ""}${if (keepMicMuted) " [silent macro]" else ""}${if (onPhoneCall) " [during call]" else ""}")
             _connectionStatus.value = ConnectionStatus.CONNECTING
             endRequested = false
             touch()
@@ -1221,7 +1238,7 @@ class VoiceSession private constructor(val context: Context) {
             if (!keepMicMuted) openMic()
             // The service keeps the mic and the process alive while the screen is off or the app is closed
             if (!keepMicMuted) VoiceAssistantService.startConversation(context)
-            if (!keepMicMuted && !callAudio.enter(callMode = _callAudioMode.value) && inPhoneCall()) {
+            if (!keepMicMuted && !callAudio.enter(callMode = useCallMode) && onPhoneCall && !_keepActiveDuringCalls.value) {
                 _connectionStatus.value = ConnectionStatus.DISCONNECTED
                 addTranscript("system", "A phone call is on: try again after it.")
                 onConversationEnded?.invoke()
@@ -1246,7 +1263,7 @@ class VoiceSession private constructor(val context: Context) {
             )
             _isRecording.value = true
             if (!keepMicMuted) {
-                if (!audioRecordManager.startRecording(scope, useCommunicationSource = _callAudioMode.value)) {
+                if (!audioRecordManager.startRecording(scope, useCommunicationSource = useCallMode)) {
                     // onError has already ended it with the reason; make sure it is over
                     endConversation("⚠️ The microphone couldn't start. Tap the mic to try again.")
                     return@launch

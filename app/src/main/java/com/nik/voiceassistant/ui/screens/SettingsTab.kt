@@ -145,6 +145,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     val autoMute by viewModel.autoMute.collectAsState()
     val fastActionMode by viewModel.fastActionMode.collectAsState()
     val callAudioMode by viewModel.callAudioMode.collectAsState()
+    val keepActiveDuringCalls by viewModel.keepActiveDuringCalls.collectAsState()
     val screenUnderstanding by viewModel.screenUnderstanding.collectAsState()
     val silentAutomations by viewModel.silentAutomations.collectAsState()
     val policy by viewModel.policy.collectAsState()
@@ -342,6 +343,10 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     SwitchRow(
                         "Fast Action Mode", fastActionMode, { viewModel.setFastActionMode(it) },
                         description = "Act silently — no step-by-step narration while working; speaks only the final result. Actions also fire without waiting for speech to finish."
+                    )
+                    SwitchRow(
+                        "Stay active during calls", keepActiveDuringCalls, { viewModel.setKeepActiveDuringCalls(it) },
+                        description = "Keep Shiv connected during phone calls instead of auto-ending when a call starts or takes audio focus."
                     )
                     SwitchRow(
                         "Voice call audio mode", callAudioMode, { viewModel.setCallAudioMode(it) },
