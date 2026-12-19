@@ -248,14 +248,7 @@ fun AssistantLiveTab(
                         }
                     }
                     plan?.let { p ->
-                        if (p.status == "done") {
-                            TaskCompletionCard(
-                                plan = p,
-                                onViewDetails = { showCompletionDetails = true },
-                                onNewTask = { viewModel.startNewChat() },
-                                modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs)
-                            )
-                        } else {
+                        if (p.status != "done") {
                             PlanCard(p, toolStatus = null, modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs))
                         }
                     }

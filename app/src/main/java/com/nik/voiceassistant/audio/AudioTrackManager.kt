@@ -32,9 +32,8 @@ class AudioTrackManager(
         const val CHANNEL_CONFIG = AudioFormat.CHANNEL_OUT_MONO
         const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
 
-        // After the last sample has played, the room still echoes and the speaker lags a little;
-        // a gap this short between network chunks also shouldn't count as the reply ending
-        private const val TAIL_MS = 350L
+        // Short tail after playbackHeadPosition catches chunk gaps without cutting off the user's reply
+        private const val TAIL_MS = 140L
     }
 
     @Volatile private var audioTrack: AudioTrack? = null
@@ -44,6 +43,18 @@ class AudioTrackManager(
     private val isPlaying = AtomicBoolean(false)
     // When true, incoming audio chunks are silently dropped (silent macro runs)
     @Volatile var mutePlayback: Boolean = false
+    // Temporarily ducks output volume during loudspeaker barge-in verification
+    @Volatile private var ducked: Boolean = false
+
+    fun setDucking(enabled: Boolean) {
+        if (ducked == enabled) return
+        ducked = enabled
+        synchronized(trackLock) {
+            audioTrack?.let { t ->
+                runCatching { t.setVolume(if (enabled) 0.06f else 1.0f) }
+            }
+        }
+    }
 
     // Frames written since the track was last flushed, and whether reply audio is audible now
     private val framesWritten = AtomicLong(0)
@@ -75,6 +86,7 @@ class AudioTrackManager(
     }
 
     private fun setAudible(value: Boolean) {
+        if (!value) setDucking(false)
         if (audible.getAndSet(value) != value) onPlaybackStateChanged?.invoke(value)
     }
 
@@ -135,6 +147,7 @@ class AudioTrackManager(
         }
 
         try {
+            if (ducked) track.setVolume(0.06f)
             track.play()
             isPlaying.set(true)
             Log.i(TAG, "AudioTrack initialized at $SAMPLE_RATE Hz, bufferSize: $bufferSize")
@@ -251,6 +264,7 @@ class AudioTrackManager(
         }
 
         flushTrack()
+        setDucking(false)
         setAudible(false)
 
         onPlaybackAmplitudeChanged?.invoke(0f)
@@ -291,6 +305,7 @@ class AudioTrackManager(
                 framesWritten.set(0)
             }
         }
+        setDucking(false)
         setAudible(false)
         onPlaybackAmplitudeChanged?.invoke(0f)
     }
@@ -299,6 +314,7 @@ class AudioTrackManager(
     fun release() {
         playbackJob?.cancel()
         playbackJob = null
+        ducked = false
         flushGeneration.incrementAndGet()
 
         synchronized(trackLock) {

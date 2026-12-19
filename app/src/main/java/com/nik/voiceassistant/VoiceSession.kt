@@ -288,9 +288,9 @@ class VoiceSession private constructor(val context: Context) {
     }
 
     private fun micReopenQuietMs(): Long = when (_responseSpeed.value) {
-        SPEED_FAST -> 200L
-        SPEED_PATIENT -> 700L
-        else -> 450L
+        SPEED_FAST -> 80L
+        SPEED_PATIENT -> 500L
+        else -> 250L
     }
 
     // What the assistant calls itself (settings); shown in the UI and used in the prompt
@@ -747,7 +747,7 @@ class VoiceSession private constructor(val context: Context) {
         }
     }
 
-    val audioTrackManager = AudioTrackManager(
+    val audioTrackManager: AudioTrackManager = AudioTrackManager(
         onPlaybackAmplitudeChanged = { amp ->
             _aiAmplitude.value = amp
             if (amp > 0.02f) touch()
@@ -757,6 +757,7 @@ class VoiceSession private constructor(val context: Context) {
             if (playing) {
                 bargeInOpenUntil = 0L
                 playbackEndedAt = 0L
+                echoFloor = 0.0
             } else {
                 playbackEndedAt = System.currentTimeMillis()
             }
@@ -1036,13 +1037,27 @@ class VoiceSession private constructor(val context: Context) {
     private val BARGE_IN_LEVEL = 0.05
     // Higher bar when the user explicitly speaks while loudspeaker media is playing
     private val MEDIA_BARGE_IN_LEVEL = 0.09
-    // Extra quiet guard after speaker playback ends so room echo / HAL tail doesn't feed back
-    private val PLAYBACK_ECHO_GUARD_MS = 400L
+    // Short guard after playbackHeadPosition drains (AudioTrackManager already includes TAIL_MS)
+    private val PLAYBACK_ECHO_GUARD_MS = 50L
     // Window after explicit mic tap / wake word during which user speech is accepted even if media is playing
     private val OVER_MEDIA_ALLOW_MS = 12_000L
+    // Duck-to-verify loudspeaker barge-in constants (lets user interrupt Gemini without self-echo loops)
+    private val SPEAKER_VERIFY_MIN_RMS = 0.065
+    private val DUCK_SETTLE_MS = 120L
+    private val DUCK_WINDOW_MS = 260L
+    private val USER_CONFIRMED_RMS = 0.024
+    private val USER_CONFIRMED_CHUNKS = 3
     @Volatile private var bargeInOpenUntil = 0L
     @Volatile private var playbackEndedAt = 0L
     @Volatile private var allowOverMediaUntil = 0L
+    @Volatile private var echoFloor = 0.0
+    private var verifyStartedAt = 0L
+    private var verifyPeakRms = 0.0
+    private var verifySpeechHits = 0
+    private var verifyCooldownUntil = 0L
+    private var loudStreak = 0
+    private var preTriggerChunk: ByteArray? = null
+    private val verifyChunks = mutableListOf<ByteArray>()
 
     private val audioManager = context.getSystemService(android.media.AudioManager::class.java)
 
@@ -1090,6 +1105,13 @@ class VoiceSession private constructor(val context: Context) {
     private val audioRecordManager = AudioRecordManager(
         onAudioChunkReady = { chunk ->
             if (_isMicMuted.value) {
+                if (verifyStartedAt > 0L) {
+                    verifyStartedAt = 0L
+                    verifyChunks.clear()
+                    audioTrackManager.setDucking(false)
+                }
+                loudStreak = 0
+                preTriggerChunk = null
                 // Mic is MUTED: send silent zeroed frames so Gemini server stays alive without hearing room speech
                 webSocketClient.sendAudioChunk(ByteArray(chunk.size))
                 return@AudioRecordManager
@@ -1102,17 +1124,89 @@ class VoiceSession private constructor(val context: Context) {
             val mediaAudio = otherAudioPlaying()
             val hasAec = _callAudioMode.value || headset
 
-            // Without hardware AEC (normal loudspeaker) or a headset, Shiv's own reply leaks
-            // directly from speaker to mic and causes an endless self-reply loop: never forward it.
-            if (selfAudio && !hasAec) {
-                bargeInOpenUntil = 0L
+            // Without hardware AEC (normal loudspeaker) or a headset, test suspected barge-in by
+            // momentarily ducking Shiv's speaker: real human speech keeps going, speaker echo drops silent.
+            if (selfAudio && !hasAec && now >= bargeInOpenUntil) {
+                if (verifyStartedAt > 0L) {
+                    verifyChunks.add(chunk)
+                    verifyPeakRms = maxOf(verifyPeakRms, chunkRms)
+                    val elapsed = now - verifyStartedAt
+                    if (elapsed >= DUCK_SETTLE_MS && chunkRms >= USER_CONFIRMED_RMS) {
+                        verifySpeechHits++
+                    }
+                    if (verifySpeechHits >= USER_CONFIRMED_CHUNKS) {
+                        val replay = verifyChunks.toList()
+                        verifyChunks.clear()
+                        verifyStartedAt = 0L
+                        loudStreak = 0
+                        preTriggerChunk = null
+                        bargeInOpenUntil = now + 1200L
+                        allowOverMediaUntil = now + OVER_MEDIA_ALLOW_MS
+                        lastUserInputAt = now
+                        audioTrackManager.stopAndFlush()
+                        playbackEndedAt = 0L
+                        webSocketClient.interrupt()
+                        for (c in replay) webSocketClient.sendAudioChunk(c)
+                        return@AudioRecordManager
+                    }
+                    if (elapsed >= DUCK_WINDOW_MS) {
+                        echoFloor = maxOf(echoFloor, verifyPeakRms * 1.15).coerceAtMost(0.45)
+                        verifyCooldownUntil = now + 250L
+                        verifyChunks.clear()
+                        verifyStartedAt = 0L
+                        loudStreak = 0
+                        preTriggerChunk = null
+                        audioTrackManager.setDucking(false)
+                    }
+                    webSocketClient.sendAudioChunk(ByteArray(chunk.size))
+                    return@AudioRecordManager
+                }
+
+                val aiQuietNow = _aiAmplitude.value < 0.025f
+                val triggerThreshold = if (aiQuietNow) 0.040 else maxOf(SPEAKER_VERIFY_MIN_RMS, echoFloor)
+                if (now >= verifyCooldownUntil && chunkRms > triggerThreshold) {
+                    loudStreak++
+                    if (loudStreak == 1) {
+                        preTriggerChunk = chunk
+                    } else {
+                        verifyStartedAt = now
+                        verifyChunks.clear()
+                        preTriggerChunk?.let { verifyChunks.add(it) }
+                        preTriggerChunk = null
+                        verifyChunks.add(chunk)
+                        verifyPeakRms = chunkRms
+                        verifySpeechHits = 0
+                        audioTrackManager.setDucking(true)
+                    }
+                } else {
+                    loudStreak = 0
+                    preTriggerChunk = null
+                    bargeInOpenUntil = 0L
+                }
                 webSocketClient.sendAudioChunk(ByteArray(chunk.size))
                 return@AudioRecordManager
             }
 
+            if (verifyStartedAt > 0L) {
+                val replay = if (verifySpeechHits > 0 || chunkRms > 0.020) verifyChunks.toList() else emptyList()
+                verifyChunks.clear()
+                verifyStartedAt = 0L
+                loudStreak = 0
+                preTriggerChunk = null
+                audioTrackManager.setDucking(false)
+                if (replay.isNotEmpty()) {
+                    bargeInOpenUntil = now + 800L
+                    lastUserInputAt = now
+                    for (c in replay) webSocketClient.sendAudioChunk(c)
+                }
+            } else {
+                loudStreak = 0
+                preTriggerChunk = null
+            }
+
             // When system/media audio (YouTube, songs, reels) plays on the loudspeaker, don't let it
-            // leak into Gemini unless the user just tapped mic/wake-word to speak over it.
-            if (mediaAudio && !headset && now >= allowOverMediaUntil) {
+            // leak into Gemini unless the user tapped mic/wake-word or spoke clearly above the music.
+            if (mediaAudio && !headset && now >= allowOverMediaUntil && chunkRms < 0.22) {
                 bargeInOpenUntil = 0L
                 webSocketClient.sendAudioChunk(ByteArray(chunk.size))
                 return@AudioRecordManager
@@ -1506,7 +1600,7 @@ class VoiceSession private constructor(val context: Context) {
         watchdog = scope.launch {
             var silentSince = 0L
             while (isActive) {
-                delay(150)
+                delay(100)
                 val now = System.currentTimeMillis()
                 val audible = audioTrackManager.isAudible()
                 silentSince = if (audible) 0L else if (silentSince == 0L) now else silentSince
