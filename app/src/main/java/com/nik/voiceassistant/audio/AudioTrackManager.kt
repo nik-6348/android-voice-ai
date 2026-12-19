@@ -20,7 +20,7 @@ import kotlin.math.sqrt
  * Features instant barge-in / interruption flush to cut assistant speech immediately when needed.
  */
 class AudioTrackManager(
-    private val usage: Int = AudioAttributes.USAGE_VOICE_COMMUNICATION,
+    @Volatile private var usage: Int = AudioAttributes.USAGE_ASSISTANT,
     private val onPlaybackAmplitudeChanged: ((Float) -> Unit)? = null,
     // true when reply audio starts coming out of the speaker, false once all of it has played
     // (plus a short tail); the mic is sent as silence meanwhile so the assistant doesn't hear itself
@@ -76,6 +76,21 @@ class AudioTrackManager(
 
     private fun setAudible(value: Boolean) {
         if (audible.getAndSet(value) != value) onPlaybackStateChanged?.invoke(value)
+    }
+
+    fun setUsage(newUsage: Int) {
+        if (usage == newUsage) return
+        usage = newUsage
+        synchronized(trackLock) {
+            audioTrack?.let { old ->
+                runCatching {
+                    if (old.playState == AudioTrack.PLAYSTATE_PLAYING) old.stop()
+                    old.release()
+                }
+                audioTrack = null
+                framesWritten.set(0)
+            }
+        }
     }
 
     fun initialize() {
@@ -247,6 +262,28 @@ class AudioTrackManager(
             // flush() resets the playback head to 0
             framesWritten.set(0)
         }
+    }
+
+    /** Stops playback and pauses/flushes the track when a conversation ends (keeps AudioFlinger clean). */
+    fun stopAndReleaseTrack() {
+        flushGeneration.incrementAndGet()
+        while (audioQueue.tryReceive().isSuccess) {
+            // drop
+        }
+        synchronized(trackLock) {
+            val track = audioTrack
+            if (track != null) {
+                runCatching {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
+                    track.flush()
+                    track.release()
+                }
+                audioTrack = null
+                framesWritten.set(0)
+            }
+        }
+        setAudible(false)
+        onPlaybackAmplitudeChanged?.invoke(0f)
     }
 
     /** Stops the worker and frees the track; startPlaybackWorker() builds a new one. */

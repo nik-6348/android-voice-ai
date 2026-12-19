@@ -92,6 +92,8 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
     fun setScreenUnderstanding(mode: String) = session.setScreenUnderstanding(mode)
     val fastActionMode: StateFlow<Boolean> = session.fastActionMode
     fun setFastActionMode(enabled: Boolean) = session.setFastActionMode(enabled)
+    val callAudioMode: StateFlow<Boolean> = session.callAudioMode
+    fun setCallAudioMode(enabled: Boolean) = session.setCallAudioMode(enabled)
     val silentAutomations: StateFlow<Boolean> = session.silentAutomations
     fun setSilentAutomations(enabled: Boolean) = session.setSilentAutomations(enabled)
     fun hasCredentials(): Boolean = session.hasCredentials()

@@ -55,7 +55,7 @@ class AudioRecordManager(
     /** Returns true if the mic is recording now (also when it already was); on false, onError was called. */
     @SuppressLint("MissingPermission")
     @Synchronized
-    fun startRecording(coroutineScope: CoroutineScope): Boolean {
+    fun startRecording(coroutineScope: CoroutineScope, useCommunicationSource: Boolean = false): Boolean {
         if (isRecording.get()) {
             Log.w(TAG, "Recording is already active")
             return true
@@ -69,16 +69,16 @@ class AudioRecordManager(
         val bufferSize = maxOf(minBufferSize, CHUNK_SIZE_BYTES * 4)
 
         try {
-            // VOICE_COMMUNICATION enables hardware Acoustic Echo Cancellation (AEC) & Noise Suppression (NS)
+            val primarySource = if (useCommunicationSource) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
             var record = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                primarySource,
                 SAMPLE_RATE,
                 CHANNEL_CONFIG,
                 AUDIO_FORMAT,
                 bufferSize
             )
             if (record.state != AudioRecord.STATE_INITIALIZED) {
-                Log.w(TAG, "VOICE_COMMUNICATION source failed to initialize, falling back to MIC")
+                Log.w(TAG, "Primary audio source failed to initialize, falling back to MIC")
                 runCatching { record.release() }
                 record = AudioRecord(
                     MediaRecorder.AudioSource.MIC,

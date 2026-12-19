@@ -144,6 +144,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     val autoSleep by viewModel.autoSleep.collectAsState()
     val autoMute by viewModel.autoMute.collectAsState()
     val fastActionMode by viewModel.fastActionMode.collectAsState()
+    val callAudioMode by viewModel.callAudioMode.collectAsState()
     val screenUnderstanding by viewModel.screenUnderstanding.collectAsState()
     val silentAutomations by viewModel.silentAutomations.collectAsState()
     val policy by viewModel.policy.collectAsState()
@@ -341,6 +342,10 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     SwitchRow(
                         "Fast Action Mode", fastActionMode, { viewModel.setFastActionMode(it) },
                         description = "Act silently — no step-by-step narration while working; speaks only the final result. Actions also fire without waiting for speech to finish."
+                    )
+                    SwitchRow(
+                        "Voice call audio mode", callAudioMode, { viewModel.setCallAudioMode(it) },
+                        description = "Off (recommended): uses normal stereo speaker/media audio so the phone never enters call/earpiece mode. Turn on only if you want hands-free barge-in over speaker via hardware AEC."
                     )
                     SwitchRow(
                         "Silent Automations", silentAutomations, { viewModel.setSilentAutomations(it) },
