@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
@@ -199,10 +200,14 @@ fun AssistantLiveTab(
         }
     )
 
+    val isShivAssistantEnabled by viewModel.isShivAssistantEnabled.collectAsState()
+
     Column(Modifier.fillMaxSize()) {
         TopBar(
             name = assistantName,
             subtitle = if (sessionId == null) stringResource(R.string.new_chat) else sessionTitle,
+            isShivEnabled = isShivAssistantEnabled,
+            onToggleShiv = { viewModel.setShivAssistantEnabled(it) },
             onNewChat = { viewModel.startNewChat() }
         )
 
@@ -322,7 +327,13 @@ fun AssistantLiveTab(
 }
 
 @Composable
-private fun TopBar(name: String, subtitle: String, onNewChat: () -> Unit) {
+private fun TopBar(
+    name: String,
+    subtitle: String,
+    isShivEnabled: Boolean,
+    onToggleShiv: (Boolean) -> Unit,
+    onNewChat: () -> Unit
+) {
     Row(
         Modifier.fillMaxWidth().padding(start = Spacing.m, end = Spacing.xs, top = Spacing.s, bottom = Spacing.xs),
         verticalAlignment = Alignment.CenterVertically
@@ -343,6 +354,33 @@ private fun TopBar(name: String, subtitle: String, onNewChat: () -> Unit) {
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        // Quick Toggle Pill directly on the main screen
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = if (isShivEnabled) Color(0xFF1B5E20) else Color(0xFF37474F),
+            border = androidx.compose.foundation.BorderStroke(1.dp, if (isShivEnabled) Color(0xFF00E676) else Color.Gray),
+            modifier = Modifier
+                .padding(end = 8.dp)
+                .clickable { onToggleShiv(!isShivEnabled) }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (isShivEnabled) Color(0xFF00E676) else Color.LightGray)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (isShivEnabled) "Shiv: ON" else "Shiv: OFF",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White
+                )
+            }
         }
         IconButton(onClick = onNewChat) {
             Icon(Icons.Outlined.AddComment, contentDescription = stringResource(R.string.new_chat))

@@ -1194,7 +1194,7 @@ class VoiceSession private constructor(val context: Context) {
             (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
 
     fun start(preroll: ByteArray? = null, keepMicMuted: Boolean = false) {
-        val effectiveKeepMicMuted = keepMicMuted || isTvDevice
+        val effectiveKeepMicMuted = keepMicMuted
         scope.launch {
             if (_isRecording.value) return@launch
             if (!effectiveKeepMicMuted && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1268,6 +1268,7 @@ class VoiceSession private constructor(val context: Context) {
                 )
             )
             _isRecording.value = true
+            _isMicMuted.value = effectiveKeepMicMuted
             if (!effectiveKeepMicMuted) {
                 if (!audioRecordManager.startRecording(scope)) {
                     // onError has already ended it with the reason; make sure it is over
@@ -1510,7 +1511,7 @@ class VoiceSession private constructor(val context: Context) {
         if (wasActive) shutDown()
         resetChat()
         addTranscript("system", "New conversation started")
-        if (wasActive) start(keepMicMuted = if (isTvDevice) true else keepMicMuted)
+        if (wasActive) start(keepMicMuted = keepMicMuted)
     }
 
     private fun resetChat() {

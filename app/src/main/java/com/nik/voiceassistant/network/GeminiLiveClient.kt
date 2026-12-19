@@ -240,11 +240,17 @@ class GeminiLiveClient(
             if (cfg.search && !searchOff) add(mapOf("googleSearch" to emptyMap<String, Any>()))
             if (functions.isNotEmpty()) add(mapOf("functionDeclarations" to functions))
         }
+        val isGemini4 = cfg.model.removePrefix("models/").startsWith("gemini-4")
         val generation = buildMap<String, Any> {
             put("responseModalities", listOf("AUDIO"))
             put("speechConfig", mapOf("voiceConfig" to mapOf("prebuiltVoiceConfig" to mapOf("voiceName" to cfg.voice))))
-            // 2.5 native audio thinks by default, which delays the reply; 3.x live models reject thinking settings
+            // 2.5 native audio thinks by default, which delays the reply; 3.x live models reject thinking settings;
+            // Gemini 4 Live uses minimal thinking + medium media resolution
             if (cfg.model.contains("2.5")) put("thinkingConfig", mapOf("thinkingBudget" to 0))
+            if (isGemini4) {
+                put("mediaResolution", "MEDIA_RESOLUTION_MEDIUM")
+                put("thinkingConfig", mapOf("thinkingLevel" to "MINIMAL"))
+            }
         }
         return buildMap {
             put("model", if (cfg.model.startsWith("models/")) cfg.model else "models/${cfg.model}")
@@ -267,7 +273,14 @@ class GeminiLiveClient(
                 .distinct().take(4)
             put("inputAudioTranscription", mapOf("languageCodes" to languages))
             put("outputAudioTranscription", emptyMap<String, Any>())
-            put("contextWindowCompression", mapOf("slidingWindow" to emptyMap<String, Any>()))
+            put(
+                "contextWindowCompression",
+                if (isGemini4) {
+                    mapOf("triggerTokens" to "104857", "slidingWindow" to mapOf("targetTokens" to "52428"))
+                } else {
+                    mapOf("slidingWindow" to emptyMap<String, Any>())
+                }
+            )
             put("sessionResumption", resumeHandle?.let { mapOf("handle" to it) } ?: emptyMap<String, Any>())
         }
     }

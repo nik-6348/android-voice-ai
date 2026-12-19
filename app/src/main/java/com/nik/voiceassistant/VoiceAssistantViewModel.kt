@@ -28,6 +28,7 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
     private val knownModels = listOf(
         ModelOption(VoiceSession.DEFAULT_LIVE_MODEL, "Gemini 3.8 Live", "Recommended • Fastest", "Google's default Live model: low latency voice, tools and Google Search."),
         ModelOption("gemini-3.8-live-extended-thinking", "Gemini 3.8 Live Thinking", "Smarter • Slower", "Reasons more before answering: better for long multi-step tasks, a little more delay."),
+        ModelOption("gemini-4-live", "Gemini 4 Live", "Latest • Search", "Gemini 4 Live: minimal thinking, tools and Google Search."),
         ModelOption("gemini-2.5-flash-native-audio-preview-12-2025", "Gemini 2.5 Flash Native Audio", "Older", "Previous native-audio model (only for keys that used 2.5 before).")
     )
     private val _availableModels = MutableStateFlow(knownModels)
@@ -51,7 +52,7 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    val availableVoices = listOf("Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Aoede")
+    val availableVoices = listOf("Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Fola")
 
     val selectedModel: StateFlow<String> = session.selectedModel
     val selectedVoice: StateFlow<String> = session.selectedVoice

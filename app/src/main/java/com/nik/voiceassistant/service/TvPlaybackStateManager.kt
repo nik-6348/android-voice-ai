@@ -14,6 +14,34 @@ object TvPlaybackStateManager {
     private const val KEY_PKG = "last_pkg"
     private const val KEY_AUTO_RESUME = "auto_resume_on_boot"
 
+    @Volatile
+    private var hasResumedThisBoot = false
+
+    /**
+     * Runs auto-resume at most once during fresh STB boot (< 2 min uptime), waiting briefly
+     * for Blokada VPN to come up first so media/OTT apps launch with ad-blocking active.
+     */
+    fun resumeOnBootOnce(context: Context) {
+        if (!isAutoResumeEnabled(context)) return
+        if (android.os.SystemClock.elapsedRealtime() > 120_000L) {
+            Log.d(TAG, "Skipping boot auto-resume (service reconnected after uptime > 2m)")
+            return
+        }
+        synchronized(this) {
+            if (hasResumedThisBoot) {
+                Log.d(TAG, "Boot auto-resume already ran for this boot, skipping duplicate")
+                return
+            }
+            hasResumedThisBoot = true
+        }
+        var waited = 0L
+        while (waited < 6000L && !BlokadaVpnController.isVpnActive(context)) {
+            try { Thread.sleep(300L) } catch (_: Exception) { break }
+            waited += 300L
+        }
+        resumeLastPlayed(context)
+    }
+
     fun saveChannel(context: Context, channelId: String?, channelName: String) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_MODE, "livetv")

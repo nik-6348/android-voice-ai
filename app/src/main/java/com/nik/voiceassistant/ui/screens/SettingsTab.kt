@@ -222,16 +222,55 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
         ) {
             item { ScreenHeader(stringResource(R.string.settings_title), stringResource(R.string.settings_subtitle)) }
 
+            // ---- MASTER ON/OFF TOGGLE (Prominent at the very top) ----
+            item {
+                Surface(
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                    color = if (isShivAssistantEnabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    border = androidx.compose.foundation.BorderStroke(
+                        2.dp,
+                        if (isShivAssistantEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                    ),
+                    modifier = Modifier.fillMaxWidth().tvDpadNavigable(focusManager)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isShivAssistantEnabled) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
+                            contentDescription = null,
+                            tint = if (isShivAssistantEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Spacer(Modifier.size(16.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "⚡ Shiv AI Assistant",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = if (isShivAssistantEnabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.size(4.dp))
+                            Text(
+                                if (isShivAssistantEnabled)
+                                    "🟢 ACTIVE — Remote mic triggers Shiv AI & Gemini Live"
+                                else
+                                    "⚪ OFF — Remote mic triggers default Jio Voice Assist",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isShivAssistantEnabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = isShivAssistantEnabled,
+                            onCheckedChange = { viewModel.setShivAssistantEnabled(it) }
+                        )
+                    }
+                }
+            }
+
             // ---- Assistant ----
             item {
                 SectionCard(stringResource(R.string.section_assistant), Icons.Outlined.RecordVoiceOver) {
-                    SwitchRow(
-                        "Shiv AI Assistant",
-                        isShivAssistantEnabled,
-                        { viewModel.setShivAssistantEnabled(it) },
-                        description = "ON: Shiv AI handles voice commands. OFF: Default assistant (Jio Voice Assist / Google) runs undisturbed."
-                    )
-                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
                     var nameInput by rememberSaveable { mutableStateOf(assistantName) }
                     OutlinedTextField(
                         value = nameInput,
@@ -259,6 +298,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 )
                             }
+                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                         }
                     }
                     HorizontalDivider(Modifier.padding(vertical = Spacing.s))

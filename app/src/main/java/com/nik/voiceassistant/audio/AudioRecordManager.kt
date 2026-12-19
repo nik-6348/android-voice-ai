@@ -36,11 +36,12 @@ class AudioRecordManager(
 
         // Noise gate (16-bit RMS units): open above max(floor * GATE_RATIO, GATE_MIN_RMS),
         // stay open GATE_HOLD_MS after the last loud chunk so word endings aren't clipped
-        private const val GATE_RATIO = 2.5
-        private const val GATE_MIN_RMS = 200.0
-        private const val GATE_HOLD_MS = 600L
+        private const val GATE_RATIO = 1.5
+        private const val GATE_MIN_RMS = 40.0
+        private const val GATE_HOLD_MS = 1800L
     }
 
+    private var lastLogTime = 0L
     private var audioRecord: AudioRecord? = null
     private var recordingJob: Job? = null
     private val isRecording = AtomicBoolean(false)
@@ -69,11 +70,11 @@ class AudioRecordManager(
         val bufferSize = maxOf(minBufferSize, CHUNK_SIZE_BYTES * 4)
 
         try {
-            // Try VOICE_COMMUNICATION (AEC on phones), VOICE_RECOGNITION (Bluetooth remote mic on Android TV), or MIC
+            // Try VOICE_RECOGNITION first (Bluetooth remote mic on Android TV), then MIC, then VOICE_COMMUNICATION
             val sources = intArrayOf(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
             )
             var record: AudioRecord? = null
             for (src in sources) {
@@ -115,6 +116,11 @@ class AudioRecordManager(
                     if (bytesRead > 0) {
                         val chunkCopy = audioBuffer.copyOf(bytesRead)
                         val level = calculateRms(chunkCopy, bytesRead)
+                        val now = System.currentTimeMillis()
+                        if (now - lastLogTime > 1500L) {
+                            lastLogTime = now
+                            Log.d(TAG, "AudioRecord reading live audio: $bytesRead bytes, RMS level: $level")
+                        }
                         for (out in gate(chunkCopy, level * 32768.0)) onAudioChunkReady(out)
 
                         // Normalized RMS amplitude for visualization [0.0 .. 1.0]

@@ -53,6 +53,14 @@ class PhoneAgentService : AccessibilityService() {
         @Volatile
         var isShivTvEnabled = false
 
+        fun setShivEnabled(context: Context, enabled: Boolean) {
+            isShivTvEnabled = enabled
+            context.getSharedPreferences("voice_assistant_settings", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("shiv_assistant_enabled", enabled)
+                .apply()
+        }
+
         // Set by the assistant overlay: true = let touches through it while a gesture plays in this
         // area of the screen (it only changes itself when the gesture actually crosses it)
         @Volatile
@@ -109,6 +117,11 @@ class PhoneAgentService : AccessibilityService() {
             when (intent?.action) {
                 "com.nik.voiceassistant.TOGGLE_RECENTS",
                 "com.nik.voiceassistant.SHOW_RECENTS" -> triggerDefaultRecents()
+                "com.nik.voiceassistant.SET_SHIV_ENABLED" -> {
+                    val enabled = intent.getBooleanExtra("enabled", true)
+                    setShivEnabled(this@PhoneAgentService, enabled)
+                    Log.i(TAG, "Shiv assistant enabled set to: $enabled via broadcast")
+                }
                 "com.nik.voiceassistant.TEST_VOICE_QUERY" -> {
                     val q = intent.getStringExtra("query") ?: return
                     Log.i(TAG, "Test voice query broadcast received: $q")
@@ -175,6 +188,7 @@ class PhoneAgentService : AccessibilityService() {
                 addAction("com.nik.voiceassistant.SHOW_RECENTS")
                 addAction("com.nik.voiceassistant.HIDE_RECENTS")
                 addAction("com.nik.voiceassistant.TEST_VOICE_QUERY")
+                addAction("com.nik.voiceassistant.SET_SHIV_ENABLED")
             }
             try {
                 registerReceiver(recentsReceiver, recentsFilter)
@@ -194,12 +208,12 @@ class PhoneAgentService : AccessibilityService() {
         if (com.nik.voiceassistant.VoiceSession.get(this).isWakeWordEnabled.value && !VoiceAssistantService.listeningOk) bringUpListening()
         // Auto-ensure Blokada AdBlocker VPN is active on boot/reconnect
         com.nik.voiceassistant.receiver.BootReceiver.ensureBlokadaVpnActive(this)
-        // Auto-resume last played Live TV channel or media on TV boot/power-on (only if Shiv TV is enabled)
+        // Auto-resume last played Live TV channel or media on TV boot (only once on real boot, after Blokada VPN)
         if (isShivTvEnabled) {
             Thread {
                 try {
                     Thread.sleep(2500L)
-                    TvPlaybackStateManager.resumeLastPlayed(this)
+                    TvPlaybackStateManager.resumeOnBootOnce(this)
                 } catch (e: Exception) {
                     Log.w(TAG, "Error in auto-resume on boot: ${e.message}")
                 }
@@ -276,16 +290,25 @@ class PhoneAgentService : AccessibilityService() {
 
     fun dismissJioVoiceAssist() {
         mainHandler.post {
+            val root = rootInActiveWindow
+            val activePkg = root?.packageName?.toString()
+            // If another foreground app is already active (like YouTube, Cobalt, LiveTV), do NOT press BACK!
+            if (activePkg != null && activePkg != "com.android.app.jio.voiceassist" && activePkg != packageName && !activePkg.contains("launcher")) {
+                Log.d(TAG, "dismissJioVoiceAssist: active package is '$activePkg' -> skipping BACK to prevent closing foreground app")
+                return@post
+            }
             isJioDismissing = true
             try {
-                val hasJio = windows.any { it.root?.packageName == "com.android.app.jio.voiceassist" } ||
-                        rootInActiveWindow?.packageName == "com.android.app.jio.voiceassist"
-                if (hasJio) {
-                    Log.i(TAG, "Dismissing Jio Voice Assist via GLOBAL_ACTION_BACK (Jio window active)")
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                } else {
-                    Log.i(TAG, "Jio Voice Assist is not foreground, skipping GLOBAL_ACTION_BACK")
-                }
+                Log.i(TAG, "Dismissing Jio Voice Assist via GLOBAL_ACTION_BACK (activePkg=$activePkg)")
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                mainHandler.postDelayed({
+                    try {
+                        val current = rootInActiveWindow?.packageName?.toString()
+                        if (current == "com.android.app.jio.voiceassist") {
+                            performGlobalAction(GLOBAL_ACTION_BACK)
+                        }
+                    } catch (_: Exception) {}
+                }, 120L)
             } catch (e: Exception) {
                 Log.w(TAG, "Error dismissing Jio Voice Assist: ${e.message}")
             } finally {
@@ -379,17 +402,29 @@ class PhoneAgentService : AccessibilityService() {
                 }
             }
 
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                // If user pressed Remote Mic/Voice key while YouTube is foreground:
-                // Override YouTube's internal in-app search to trigger global voice assist
+            if (event.action == KeyEvent.ACTION_UP) {
                 if (code == KeyEvent.KEYCODE_VOICE_ASSIST || code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_ASSIST) {
-                    val activeApp = rootInActiveWindow?.packageName?.toString()
-                    if (activeApp == "com.jio.yt" || activeApp == "com.google.android.youtube.tv" || activeApp == "io.gh.reisxd.tizentube.cobalt") {
-                        Log.i(TAG, "Remote MIC pressed inside YouTube! Overriding internal search to launch Global Voice Search...")
-                        launchJioGlobalVoiceAssist()
-                        return true
+                    return true
+                }
+            }
+
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (code == KeyEvent.KEYCODE_VOICE_ASSIST || code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_ASSIST) {
+                    Log.i(TAG, "Remote MIC pressed (code=$code) -> Directly activating Shiv Gemini Live!")
+                    val session = com.nik.voiceassistant.VoiceSession.get(applicationContext)
+                    mainHandler.post {
+                        if (session.isRecording.value) {
+                            Log.i(TAG, "Mic pressed while recording -> stopping session")
+                            session.stop()
+                            TvHudOverlay.hide()
+                        } else {
+                            Log.i(TAG, "Starting Shiv Gemini Live with direct audio recording!")
+                            TvHudOverlay.showListening(this@PhoneAgentService)
+                            session.startNewChat(keepMicMuted = false)
+                            session.start(keepMicMuted = false)
+                        }
                     }
-                    // For all other apps: let key pass through to Bluetooth remote hardware
+                    return true
                 }
                 if (code == KeyEvent.KEYCODE_APP_SWITCH) {
                     triggerDefaultRecents()
@@ -443,12 +478,13 @@ class PhoneAgentService : AccessibilityService() {
     }
 
     private fun handleJioVoiceAssistEvent(event: AccessibilityEvent) {
+        if (!isShivTvEnabled) return
         if (isJioDismissing) {
             // Jio assistant is closing after dispatch: ignore exit events to prevent flicker
             return
         }
 
-        // Immediately show Shiv's sleek listening HUD to completely mask Jio's native assistant!
+        // 1. Immediately show Shiv's sleek listening HUD to completely mask Jio's native assistant!
         TvHudOverlay.showListening(this)
 
         val root = rootInActiveWindow ?: return
@@ -458,9 +494,6 @@ class PhoneAgentService : AccessibilityService() {
                 return
             }
 
-            // Update recognized speech live in Shiv's HUD
-            TvHudOverlay.updateSpeech(text)
-
             // Fast-path instant stop detection
             if (isStopCommand(text)) {
                 pendingJioQueryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -469,52 +502,28 @@ class PhoneAgentService : AccessibilityService() {
                 return
             }
 
-            val now = System.currentTimeMillis()
-            if (text == lastDispatchedJioQuery && now - lastDispatchedAt < 5000L) return
+            Log.d(TAG, "Jio Voice UI text captured: $text")
+            TvHudOverlay.updateSpeech(text)
 
-            Log.d(TAG, "Jio Voice speech detected: $text")
+            val now = System.currentTimeMillis()
+            if (text == lastDispatchedJioQuery && now - lastDispatchedAt < 4000L) return
 
             pendingJioQueryRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingJioQueryRunnable = Runnable {
                 val queryToExecute = text
                 lastDispatchedJioQuery = queryToExecute
                 lastDispatchedAt = System.currentTimeMillis()
-                Log.i(TAG, "Dispatching captured Jio speech to direct TV executor: $queryToExecute")
+                Log.i(TAG, "Dispatching captured speech query directly to Gemini AI: $queryToExecute")
 
-                // Option A: Fast Local Global Search Mode (no cloud LLM roundtrip lag for TV commands)
-                Thread {
-                    try {
-                        val executor = com.nik.voiceassistant.tools.DeviceToolExecutor(this@PhoneAgentService)
-                        if (executor.isConversationalQuery(queryToExecute)) {
-                            Log.i(TAG, "Query is conversational, dispatching to VoiceSession: $queryToExecute")
-                            mainHandler.post {
-                                TvHudOverlay.showProcessing(this@PhoneAgentService, queryToExecute)
-                            }
-                            dismissJioVoiceAssist()
-                            mainHandler.post {
-                                val session = com.nik.voiceassistant.VoiceSession.get(applicationContext)
-                                session.startNewChat(keepMicMuted = true)
-                                session.sendText(queryToExecute, keepMicMuted = true)
-                            }
-                        } else {
-                            Log.i(TAG, "Executing TV direct action locally: $queryToExecute")
-                            // 1. Maintain solid searching HUD on top first so Jio exit animation is 100% invisible
-                            mainHandler.post {
-                                TvHudOverlay.showSearching(this@PhoneAgentService, queryToExecute)
-                            }
-                            // 2. Cleanly dismiss Jio Voice Assist UI silently behind Shiv's overlay
-                            dismissJioVoiceAssist()
+                dismissJioVoiceAssist()
 
-                            val result = executor.executeTvDirect(queryToExecute)
-                            Log.i(TAG, "TV direct execution result: $result")
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error executing direct TV command: ${e.message}", e)
-                    }
-                }.start()
+                mainHandler.post {
+                    TvHudOverlay.showProcessing(this@PhoneAgentService, queryToExecute)
+                    val session = com.nik.voiceassistant.VoiceSession.get(applicationContext)
+                    session.sendText(queryToExecute, keepMicMuted = true)
+                }
             }
-            // 750ms debounce ensures user has fully finished speaking before dispatching
-            mainHandler.postDelayed(pendingJioQueryRunnable!!, 750L)
+            mainHandler.postDelayed(pendingJioQueryRunnable!!, 900L)
         } catch (e: Exception) {
             Log.w(TAG, "Error in Jio voice bridge: ${e.message}")
         }

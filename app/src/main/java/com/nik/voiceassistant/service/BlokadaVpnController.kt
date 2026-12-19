@@ -39,8 +39,8 @@ object BlokadaVpnController {
     private const val BLOKADA_PKG = "org.blokada.origin.alarm"
     private const val MIN_VALID_YEAR = 2026
 
-    // Baseline fallback epoch: Nov 19, 2026 15:00:00 GMT+5:30 (approx 1763544600000 ms)
-    private const val BUILD_TIME_MILLIS = 1763544600000L
+    // Baseline fallback epoch: Dec 18, 2026 08:00:00 UTC (1797580800000 ms)
+    private const val BUILD_TIME_MILLIS = 1797580800000L
     private const val PREF_FILE = "time_guard_prefs"
     private const val KEY_LAST_TIMESTAMP = "last_known_timestamp"
 
@@ -54,6 +54,13 @@ object BlokadaVpnController {
 
     @Volatile
     private var isListening = false
+    @Volatile
+    private var isCheckingClock = false
+    @Volatile
+    private var isLaunchingBlokada = false
+    @Volatile
+    private var watchdogScheduled = false
+    private val launchLock = Any()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     fun isSystemTimeSynchronized(): Boolean {
@@ -76,8 +83,9 @@ object BlokadaVpnController {
 
         Thread {
             try {
-                // 1. Prevent Android OS from auto-starting Blokada before time sync
+                // 1. Prevent Android OS from auto-starting Blokada before time sync & avoid Private DNS conflicts
                 preventAlwaysOnVpnDeadlock(appContext)
+                configureSystemNtpSettings(appContext)
 
                 // 2. Check if time is already valid
                 if (isSystemTimeSynchronized()) {
@@ -85,6 +93,7 @@ object BlokadaVpnController {
                     Log.i(TAG, "STB clock is valid (year: $currentYear). Saving timestamp and launching Blokada if needed.")
                     saveCurrentTimestamp(appContext, System.currentTimeMillis())
                     launchBlokadaIfInactive(appContext)
+                    schedulePostBootWatchdog(appContext)
                     return@Thread
                 }
 
@@ -107,14 +116,21 @@ object BlokadaVpnController {
                     saveCurrentTimestamp(appContext, ntpTime)
                     configureSystemNtpSettings(appContext)
 
-                    // Step 3c: Now safely launch Blokada
-                    launchBlokadaIfInactive(appContext)
-                    return@Thread
+                    // On non-system UIDs applySystemTime() cannot mutate OS clock directly;
+                    // only launch immediately if OS clock has actually flipped to >= MIN_VALID_YEAR.
+                    if (isSystemTimeSynchronized()) {
+                        launchBlokadaIfInactive(appContext)
+                        return@Thread
+                    }
+                    Log.i(TAG, "Waiting for OS NetworkTimeUpdateService to apply NTP time before launching Blokada...")
                 }
 
-                // Step 3d: If network is not yet available, register NetworkCallback to retry as soon as network is UP
-                Log.w(TAG, "Immediate SNTP did not return (Wi-Fi may still be associating). Registering NetworkCallback...")
+                // Step 3d: If offline or waiting on OS NTP update, register NetworkCallback & wait safely
+                Log.w(TAG, "Clock not yet >= $MIN_VALID_YEAR (offline or waiting for OS NTP). Registering NetworkCallback...")
                 registerNetworkListener(appContext)
+                if (ntpTime != null) {
+                    checkClockAndLaunch(appContext)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error in ensureBlokadaVpnSafely", e)
             }
@@ -129,14 +145,24 @@ object BlokadaVpnController {
                 Settings.Secure.putString(context.contentResolver, "always_on_vpn_app", null)
                 Settings.Secure.putInt(context.contentResolver, "always_on_vpn_lockdown", 0)
             }
+            // Keep Private DNS off so Android does not probe port 853 over Blokada's tun0
+            val privDns = Settings.Global.getString(context.contentResolver, "private_dns_mode")
+            if (privDns != "off") {
+                Settings.Global.putString(context.contentResolver, "private_dns_mode", "off")
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "Could not clear always_on_vpn_app: ${e.message}")
+            Log.w(TAG, "Could not clear always_on_vpn_app / private_dns_mode: ${e.message}")
         }
     }
 
     private fun configureSystemNtpSettings(context: Context) {
         try {
             Settings.Global.putString(context.contentResolver, "ntp_server", "216.239.35.0")
+            Settings.Global.putString(
+                context.contentResolver,
+                "ntp_server_list",
+                "216.239.35.0,162.159.200.1,129.6.15.28,time.google.com"
+            )
             Settings.Global.putInt(context.contentResolver, "auto_time", 1)
             Settings.Global.putInt(context.contentResolver, "auto_time_zone", 1)
             Log.i(TAG, "Configured system ntp_server to 216.239.35.0 (Anycast IP)")
@@ -261,38 +287,59 @@ object BlokadaVpnController {
         }
     }
 
+    private fun nudgeSystemNtpSync(context: Context) {
+        try {
+            configureSystemNtpSettings(context)
+            Settings.Global.putInt(context.contentResolver, "auto_time", 0)
+            Settings.Global.putInt(context.contentResolver, "auto_time", 1)
+            Log.i(TAG, "Nudged OS NetworkTimeUpdateService via auto_time toggle.")
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not nudge auto_time: ${e.message}")
+        }
+    }
+
     private fun checkClockAndLaunch(context: Context) {
+        synchronized(launchLock) {
+            if (isCheckingClock) return
+            isCheckingClock = true
+        }
         Thread {
             try {
                 var attempts = 0
-                while (attempts < 20) {
+                var nudgedNtp = false
+                while (attempts < 25) {
                     if (isSystemTimeSynchronized()) {
                         val currentYear = Calendar.getInstance().get(Calendar.YEAR)
                         Log.i(TAG, "System clock successfully synchronized to year $currentYear! Starting Blokada safely.")
+                        configureSystemNtpSettings(context)
                         saveCurrentTimestamp(context, System.currentTimeMillis())
                         launchBlokadaIfInactive(context)
                         unregisterNetworkListener(context)
                         return@Thread
                     }
 
-                    // Attempt direct active SNTP
+                    // Check if internet is reachable via direct UDP SNTP; if reachable but OS clock
+                    // hasn't flipped yet (e.g. non-system UID cannot call setTime), nudge OS NTP once.
                     val ntpTime = querySntpDirect(timeoutMs = 1500)
                     if (ntpTime != null && ntpTime > BUILD_TIME_MILLIS) {
                         applySystemTime(context, ntpTime)
                         saveCurrentTimestamp(context, ntpTime)
-                        configureSystemNtpSettings(context)
-                        Log.i(TAG, "SNTP synchronized time to $ntpTime. Starting Blokada safely.")
-                        launchBlokadaIfInactive(context)
-                        unregisterNetworkListener(context)
-                        return@Thread
+                        if (!isSystemTimeSynchronized() && !nudgedNtp) {
+                            nudgedNtp = true
+                            nudgeSystemNtpSync(context)
+                        }
                     }
 
                     Thread.sleep(1000L)
                     attempts++
                 }
-                Log.w(TAG, "NTP did not sync clock within 20s. Waiting for next network event.")
+                Log.w(TAG, "OS clock did not sync within 25s; keeping NetworkCallback armed for next network event.")
             } catch (e: Exception) {
                 Log.e(TAG, "Error waiting for NTP sync", e)
+            } finally {
+                synchronized(launchLock) {
+                    isCheckingClock = false
+                }
             }
         }.start()
     }
@@ -315,25 +362,81 @@ object BlokadaVpnController {
             return
         }
 
-        if (isVpnActive(context)) {
-            Log.i(TAG, "Blokada VPN is already active. No launch needed.")
-            return
+        synchronized(launchLock) {
+            if (isLaunchingBlokada) {
+                Log.d(TAG, "Blokada launch already in progress, skipping duplicate request.")
+                return
+            }
+            if (isVpnActive(context)) {
+                Log.i(TAG, "Blokada VPN is already active. No launch needed.")
+                return
+            }
+            isLaunchingBlokada = true
         }
 
-        val pm = context.packageManager
-        if (pm.getLaunchIntentForPackage(BLOKADA_PKG) == null) {
-            Log.w(TAG, "Blokada package $BLOKADA_PKG is not installed on this device.")
-            return
-        }
+        try {
+            val pm = context.packageManager
+            val launchIntent = pm.getLaunchIntentForPackage(BLOKADA_PKG)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            }
+            if (launchIntent == null) {
+                Log.w(TAG, "Blokada package $BLOKADA_PKG is not installed on this device.")
+                return
+            }
 
-        Log.i(TAG, "Starting Blokada AdBlocker safely now that system clock is valid...")
-        val launchIntent = pm.getLaunchIntentForPackage(BLOKADA_PKG)?.apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-        }
-        if (launchIntent != null) {
+            Log.i(TAG, "Starting Blokada AdBlocker safely now that system clock is valid...")
             context.startActivity(launchIntent)
-            Thread.sleep(1500L)
-            PhoneAgentService.instance?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+
+            // Wait up to 6s for tun0 to come up instead of fixed 1.5s sleep
+            var waitedMs = 0L
+            while (waitedMs < 6000L && !isVpnActive(context)) {
+                Thread.sleep(300L)
+                waitedMs += 300L
+            }
+            if (isVpnActive(context)) {
+                Log.i(TAG, "Blokada VPN established in ${waitedMs}ms.")
+                Thread.sleep(400L)
+            } else {
+                Log.w(TAG, "Blokada VPN did not report active within 6s; closing UI if still foreground.")
+            }
+
+            // Only press BACK if Blokada itself is currently in foreground (never close another app)
+            val activePkg = PhoneAgentService.instance?.rootInActiveWindow?.packageName?.toString()
+            if (activePkg == BLOKADA_PKG) {
+                PhoneAgentService.instance?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            } else {
+                Log.d(TAG, "Skipping BACK after Blokada launch; foreground package is '$activePkg'")
+            }
+
+            schedulePostBootWatchdog(context)
+        } finally {
+            isLaunchingBlokada = false
         }
+    }
+
+    /**
+     * Verifies Blokada stays active after boot-time blocklist download/merge (which can briefly
+     * restart SystemTunnel or spike RAM). Re-launches Blokada automatically if tun0 drops.
+     */
+    private fun schedulePostBootWatchdog(context: Context) {
+        synchronized(launchLock) {
+            if (watchdogScheduled) return
+            watchdogScheduled = true
+        }
+        val appContext = context.applicationContext
+        Thread {
+            try {
+                for (delayMs in listOf(15000L, 25000L)) {
+                    Thread.sleep(delayMs)
+                    if (isSystemTimeSynchronized() && !isVpnActive(appContext)) {
+                        Log.w(TAG, "Post-boot watchdog detected Blokada VPN inactive after reload/kill -> restarting safely")
+                        launchBlokadaIfInactive(appContext)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                watchdogScheduled = false
+            }
+        }.start()
     }
 }

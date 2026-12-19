@@ -111,6 +111,51 @@ class BootReceiver : BroadcastReceiver() {
                     session.audioTrackManager.enqueueAudioChunk(pcm)
                     Log.i(TAG, "Queued 0.8s test tone to AudioTrackManager")
                 }
+                "test_record" -> {
+                    Thread {
+                        try {
+                            Log.i(TAG, "=== Starting Test AudioRecord on TV ===")
+                            val sampleRate = 16000
+                            val minBuf = android.media.AudioRecord.getMinBufferSize(
+                                sampleRate,
+                                android.media.AudioFormat.CHANNEL_IN_MONO,
+                                android.media.AudioFormat.ENCODING_PCM_16BIT
+                            )
+                            val sources = listOf(
+                                android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
+                                android.media.MediaRecorder.AudioSource.MIC to "MIC",
+                                android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMMUNICATION",
+                                android.media.MediaRecorder.AudioSource.DEFAULT to "DEFAULT"
+                            )
+                            for ((src, name) in sources) {
+                                try {
+                                    val rec = android.media.AudioRecord(
+                                        src, sampleRate,
+                                        android.media.AudioFormat.CHANNEL_IN_MONO,
+                                        android.media.AudioFormat.ENCODING_PCM_16BIT,
+                                        maxOf(minBuf, 4096)
+                                    )
+                                    Log.i(TAG, "Source $name initialized state: ${rec.state == android.media.AudioRecord.STATE_INITIALIZED}")
+                                    if (rec.state == android.media.AudioRecord.STATE_INITIALIZED) {
+                                        rec.startRecording()
+                                        Log.i(TAG, "Source $name recordingState: ${rec.recordingState}")
+                                        val buf = ByteArray(1024)
+                                        val read = rec.read(buf, 0, buf.size)
+                                        val nonZero = buf.any { it != 0.toByte() }
+                                        Log.i(TAG, "Source $name read: $read bytes, nonZero: $nonZero")
+                                        rec.stop()
+                                        rec.release()
+                                    }
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "Source $name failed: ${e.message}")
+                                }
+                            }
+                            Log.i(TAG, "=== Finished Test AudioRecord on TV ===")
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Test AudioRecord thread error", e)
+                        }
+                    }.start()
+                }
             }
             return
         }
@@ -143,11 +188,11 @@ class BootReceiver : BroadcastReceiver() {
 
         ensureBlokadaVpnActive(context)
 
-        // Auto-resume last played Live TV channel or OTT media on TV boot
+        // Auto-resume last played Live TV channel or OTT media on TV boot (only once on real boot)
         Thread {
             try {
                 Thread.sleep(2800L)
-                com.nik.voiceassistant.service.TvPlaybackStateManager.resumeLastPlayed(context)
+                com.nik.voiceassistant.service.TvPlaybackStateManager.resumeOnBootOnce(context)
             } catch (e: Exception) {
                 Log.w(TAG, "Error in boot auto-resume: ${e.message}")
             }

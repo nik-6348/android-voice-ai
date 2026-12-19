@@ -1695,6 +1695,8 @@ class DeviceToolExecutor(
     private fun cleanTvQuery(rawQuery: String): String {
         var q = rawQuery.trim()
         // Common speech recognition phonetic fixes
+        q = q.replace(Regex("(?i)\\b(any\\s*sinni|ani\\s*singh|ani\\s*sing|hani\\s*singh|hani\\s*sing|honey\\s*sing)\\b"), "honey singh")
+        q = q.replace(Regex("(?i)\\b(ami\\s*se[i]?|ami\\s*singh|arijit\\s*sing|ari\\s*jeet)\\b"), "arijit singh")
         q = q.replace(Regex("(?i)\\bnine\\s*x\\b"), "9x")
         q = q.replace(Regex("(?i)\\bzee\\s*ciman[a-z]*\\b"), "zee cinema")
         q = q.replace(Regex("(?i)\\bzee\\s*cinam[a-z]*\\b"), "zee cinema")
@@ -1709,7 +1711,7 @@ class DeviceToolExecutor(
         // Strip out action verbs & commands
         q = q.replace(Regex("(?i)\\b(lagade|laga\\s+do|laga\\s+de|lagao|lagana|lagane|lagaye|lagan|laga|chala\\s+do|chala\\s+de|chalao|chalana|chalaye|chalane|chala|bajao|baja\\s+do|baja\\s+de|bajade|sunao|suna\\s+do|suna\\s+de|sunade|play\\s+karo|play\\s+kar\\s+do|play|khol\\s+do|khol|kholo|open\\s+karo|open|search\\s+karo|search|dhundo|dikhaye|dikhao)\\b"), " ")
         // Strip out TV content type qualifiers (serials, natak, movies, etc.)
-        q = q.replace(Regex("(?i)\\b(serial|natak|drama|show|shows|episode|episodes|web\\s*series|series|movie|movies|film|films|cinema|picture|video|videos|song|songs|gana|gaana|gaane|channel)\\b"), " ")
+        q = q.replace(Regex("(?i)\\b(serial|natak|drama|show|shows|episode|episodes|web\\s*series|series|movie|movies|film|films|cinema|picture|video|videos|song|songs|gana|gane|gaana|gaane|gaano|channel)\\b"), " ")
         // Strip out fillers & speech recognition noise (including misrecognized 'rao' for 'chalao' or 'lao')
         q = q.replace(Regex("(?i)\\b(achaar|achha\\s+sa|achha\\s+wala|achhe|badhiya\\s+sa|badhiya|koi\\s+bhi|koi|ek|zara|thoda|kripya|please|bhai|yaar|bhi|rao|lao)\\b"), " ")
         // Strip out dangling prepositions at ends
@@ -1876,10 +1878,10 @@ class DeviceToolExecutor(
     private fun isSongOrMusicQuery(query: String): Boolean {
         val lower = query.lowercase().trim()
         val musicKeywords = listOf(
-            "song", "songs", "gana", "gaana", "gaane", "geet", "music", "dhun",
+            "song", "songs", "gana", "gane", "gaana", "gaane", "gaano", "geet", "geeto", "music", "dhun",
             "ghazal", "qawwali", "bhajan", "aarti", "remix", "dj", "track", "rap",
             "mashup", "dhol", "bhojpuri gana", "sad song", "romantic song", "party song",
-            "audio", "mp3", "kirtan", "shabad"
+            "audio", "mp3", "kirtan", "shabad", "honey singh", "arijit singh", "sidhu moosewala", "badshah", "karan aujla", "diljit"
         )
         if (musicKeywords.any { lower.contains(it) }) return true
 
