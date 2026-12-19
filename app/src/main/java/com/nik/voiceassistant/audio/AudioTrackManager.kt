@@ -175,7 +175,16 @@ class AudioTrackManager(
                     if (head >= framesWritten.get()) {
                         val now = System.currentTimeMillis()
                         if (drainedAt == 0L) drainedAt = now
-                        if (now - drainedAt >= TAIL_MS) setAudible(false)
+                        if (now - drainedAt >= TAIL_MS) {
+                            setAudible(false)
+                            synchronized(trackLock) {
+                                audioTrack?.let { t ->
+                                    if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                                        runCatching { t.pause() }
+                                    }
+                                }
+                            }
+                        }
                     }
                     withTimeoutOrNull(50) { audioQueue.receive() }
                 } ?: continue

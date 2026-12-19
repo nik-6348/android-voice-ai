@@ -457,8 +457,10 @@ class VoiceSession private constructor(val context: Context) {
         if (muted) {
             awaitingUser = false
             openedByUser = false
+            allowOverMediaUntil = 0L
             _isMicMuted.value = true
         } else {
+            allowOverMediaUntil = System.currentTimeMillis() + OVER_MEDIA_ALLOW_MS
             openMic()
             openedByUser = true
         }
@@ -474,13 +476,13 @@ class VoiceSession private constructor(val context: Context) {
 
     /**
      * The assistant is working on a request: close the mic until it's done (auto-mute). A reply only
-     * closes it after the user has spoken; a tool call (the agent acting) closes it in any case,
-     * unless the user opened it themselves.
+     * closes it after the user has spoken (or once actual speaker audio starts); a tool call
+     * (the agent acting) closes it in any case, unless the user opened it themselves.
      */
     private fun autoMuteForWork(tool: Boolean) {
         reopenWhenDone = false
         if (!_autoMute.value || _isMicMuted.value || openedByUser) return
-        if (tool || !awaitingUser) {
+        if (tool || !awaitingUser || audioTrackManager.isAudible()) {
             awaitingUser = false
             _isMicMuted.value = true
         }
@@ -752,6 +754,12 @@ class VoiceSession private constructor(val context: Context) {
         },
         // The server learns when the reply is audible (it uses this for barge-in with barge_in=words)
         onPlaybackStateChanged = { playing ->
+            if (playing) {
+                bargeInOpenUntil = 0L
+                playbackEndedAt = 0L
+            } else {
+                playbackEndedAt = System.currentTimeMillis()
+            }
             sendPlayback(playing)
             if (playing) autoMuteForWork(tool = false)
         }
@@ -868,6 +876,9 @@ class VoiceSession private constructor(val context: Context) {
 
                 if (WakeWordManager.isWakeWord(text, _assistantName.value)) {
                     WakeWordManager.playWakeChime()
+                    allowOverMediaUntil = System.currentTimeMillis() + OVER_MEDIA_ALLOW_MS
+                } else {
+                    allowOverMediaUntil = 0L
                 }
 
                 // Voice commands change the session: done on the main thread, not this socket thread
@@ -1023,12 +1034,47 @@ class VoiceSession private constructor(val context: Context) {
 
     // Mic level (RMS 0..1) that counts as the user talking over the reply, after echo cancelling
     private val BARGE_IN_LEVEL = 0.05
+    // Higher bar when the user explicitly speaks while loudspeaker media is playing
+    private val MEDIA_BARGE_IN_LEVEL = 0.09
+    // Extra quiet guard after speaker playback ends so room echo / HAL tail doesn't feed back
+    private val PLAYBACK_ECHO_GUARD_MS = 400L
+    // Window after explicit mic tap / wake word during which user speech is accepted even if media is playing
+    private val OVER_MEDIA_ALLOW_MS = 12_000L
     @Volatile private var bargeInOpenUntil = 0L
+    @Volatile private var playbackEndedAt = 0L
+    @Volatile private var allowOverMediaUntil = 0L
 
     private val audioManager = context.getSystemService(android.media.AudioManager::class.java)
 
-    /** Music / video playing on the phone (our own reply is call audio, so it doesn't count). */
-    private fun otherAudioPlaying(): Boolean = audioManager?.isMusicActive == true
+    /** True when audio is routed to personal earphones/headset instead of the phone's loudspeaker. */
+    private fun isHeadsetOutput(): Boolean {
+        val am = audioManager ?: return false
+        return am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+            when (dev.type) {
+                android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
+                else -> android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                    dev.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+        }
+    }
+
+    /** External music / video / game audio playing on the phone (excludes our own USAGE_ASSISTANT reply). */
+    private fun otherAudioPlaying(): Boolean {
+        val am = audioManager ?: return false
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val externalMedia = am.activePlaybackConfigurations.any { cfg ->
+                val usage = cfg.audioAttributes.usage
+                usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
+            }
+            if (externalMedia) return true
+        }
+        return am.isMusicActive && !audioTrackManager.isAudible() &&
+            (playbackEndedAt == 0L || System.currentTimeMillis() - playbackEndedAt > 1500L)
+    }
 
     private fun rms(chunk: ByteArray): Double {
         var sum = 0.0
@@ -1050,8 +1096,31 @@ class VoiceSession private constructor(val context: Context) {
             }
             val now = System.currentTimeMillis()
             val chunkRms = rms(chunk)
-            val strict = audioTrackManager.isAudible() || webSocketClient.isToolRunning() || otherAudioPlaying()
-            if (strict && now >= bargeInOpenUntil && chunkRms > BARGE_IN_LEVEL) bargeInOpenUntil = now + 800
+            val headset = isHeadsetOutput()
+            val selfAudio = audioTrackManager.isAudible() ||
+                (playbackEndedAt != 0L && now - playbackEndedAt < PLAYBACK_ECHO_GUARD_MS)
+            val mediaAudio = otherAudioPlaying()
+            val hasAec = _callAudioMode.value || headset
+
+            // Without hardware AEC (normal loudspeaker) or a headset, Shiv's own reply leaks
+            // directly from speaker to mic and causes an endless self-reply loop: never forward it.
+            if (selfAudio && !hasAec) {
+                bargeInOpenUntil = 0L
+                webSocketClient.sendAudioChunk(ByteArray(chunk.size))
+                return@AudioRecordManager
+            }
+
+            // When system/media audio (YouTube, songs, reels) plays on the loudspeaker, don't let it
+            // leak into Gemini unless the user just tapped mic/wake-word to speak over it.
+            if (mediaAudio && !headset && now >= allowOverMediaUntil) {
+                bargeInOpenUntil = 0L
+                webSocketClient.sendAudioChunk(ByteArray(chunk.size))
+                return@AudioRecordManager
+            }
+
+            val strict = selfAudio || webSocketClient.isToolRunning() || mediaAudio
+            val threshold = if (mediaAudio && !headset) MEDIA_BARGE_IN_LEVEL else BARGE_IN_LEVEL
+            if (strict && now >= bargeInOpenUntil && chunkRms > threshold) bargeInOpenUntil = now + 800
 
             // Noise gate filter: background whispers & ambient noise (< 0.012 RMS) are filtered
             val pass = if (strict) {
@@ -1218,6 +1287,8 @@ class VoiceSession private constructor(val context: Context) {
             toolExecutor.resetPlan()
             _liveReply.value = ""
             replyTurnOpen = false
+            playbackEndedAt = 0L
+            allowOverMediaUntil = if (!keepMicMuted) System.currentTimeMillis() + OVER_MEDIA_ALLOW_MS else 0L
             if (!keepMicMuted) openMic()
             // The service keeps the mic and the process alive while the screen is off or the app is closed
             if (!keepMicMuted) VoiceAssistantService.startConversation(context)
