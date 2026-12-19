@@ -1680,9 +1680,10 @@ class VoiceSession private constructor(val context: Context) {
         return _llmBaseUrl.value.trimEnd('/')
     }
 
-    /** Cached voices from the last Live API / gateway fetch, or fallback defaults if none saved yet. */
+    /** Cached named voices from the last Live API / gateway fetch, or fallback defaults if none saved yet. */
     fun cachedVoices(): List<VoiceOption> {
-        val raw = prefs.getString("cached_voices_json", null) ?: return FALLBACK_VOICES
+        if (prefs.contains("cached_voices_json")) prefs.edit().remove("cached_voices_json").apply()
+        val raw = prefs.getString("cached_voices_v2_json", null) ?: return FALLBACK_VOICES
         return runCatching {
             val arr = JSONArray(raw)
             val parsed = (0 until arr.length()).mapNotNull { i ->
@@ -1704,7 +1705,7 @@ class VoiceSession private constructor(val context: Context) {
                 put("meta", v.meta)
             })
         }
-        prefs.edit().putString("cached_voices_json", arr.toString()).apply()
+        prefs.edit().putString("cached_voices_v2_json", arr.toString()).apply()
     }
 
     /**
@@ -1754,90 +1755,101 @@ class VoiceSession private constructor(val context: Context) {
 
     /**
      * Fetches available Gemini voices at runtime from Google's Live/Voices API (`GET /v1beta/voices`)
-     * or falls back to the gateway's `/api/models`. Null on failure.
+     * filtered cleanly to avoid 1000+ cross-language duplicates:
+     *   "named" -> unique named prebuilt + custom voices (en-US named voices + core studio voices)
+     *   "hi-IN" / "en-IN" -> regional voices for that language, labeled with gender/persona
      */
-    suspend fun fetchLiveVoices(): List<VoiceOption>? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    suspend fun fetchLiveVoices(filter: String = "named"): List<VoiceOption>? = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val out = LinkedHashMap<String, VoiceOption>()
+        if (filter == "named") {
+            FALLBACK_VOICES.forEach { out.putIfAbsent(it.id.lowercase(), it) }
+        }
         val key = SecurePrefs.secret(context, SecurePrefs.GEMINI_API_KEY)
         if (key != null) {
-            var pageToken: String? = null
-            var pages = 0
+            val lang = if (filter == "named") "en-US" else filter
             try {
-                do {
-                    val url = buildString {
-                        append("https://generativelanguage.googleapis.com/v1beta/voices?pageSize=200")
-                        if (!pageToken.isNullOrBlank()) append("&pageToken=${java.net.URLEncoder.encode(pageToken, "UTF-8")}")
-                    }
-                    val req = Request.Builder().url(url).header("x-goog-api-key", key).build()
-                    http.newCall(req).execute().use { response ->
-                        if (!response.isSuccessful) {
-                            pageToken = null
-                            return@use
-                        }
+                val url = "https://generativelanguage.googleapis.com/v1beta/voices?language_code=${java.net.URLEncoder.encode(lang, "UTF-8")}&pageSize=300"
+                val req = Request.Builder().url(url).header("x-goog-api-key", key).build()
+                http.newCall(req).execute().use { response ->
+                    if (response.isSuccessful) {
                         val root = JSONObject(response.body?.string().orEmpty())
                         val voices = root.optJSONArray("voices")
                         if (voices != null) {
                             for (i in 0 until voices.length()) {
                                 val v = voices.optJSONObject(i) ?: continue
-                                val id = v.optString("id").ifBlank { v.optString("name").substringAfterLast("/") }.trim()
-                                if (id.isEmpty()) continue
-                                val display = v.optString("displayName").ifBlank { v.optString("display_name") }.ifBlank { id }
-                                val meta = listOfNotNull(
-                                    v.optString("gender").takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() },
-                                    v.optString("accent").takeIf { it.isNotBlank() },
-                                    v.optString("languageCode").ifBlank { v.optString("language_code") }.takeIf { it.isNotBlank() }
-                                ).joinToString(" • ")
-                                out.putIfAbsent(id.lowercase(), VoiceOption(id, display, meta))
+                                val rawId = v.optString("id").ifBlank { v.optString("name").substringAfterLast("/") }.trim()
+                                val display = v.optString("displayName").ifBlank { v.optString("display_name") }.ifBlank { rawId }.trim()
+                                val type = v.optString("type")
+                                val isCustom = type.isNotBlank() && type != "prebuilt"
+                                if (display.isEmpty() || rawId.isEmpty()) continue
+                                if (filter == "named") {
+                                    // Skip numbered generic roles like "Tutor 1", "Concierge 11" in Named tab
+                                    if (!isCustom && display.matches(Regex(".*\\d+$"))) continue
+                                    val voiceId = if (isCustom) rawId else display
+                                    val meta = listOfNotNull(
+                                        v.optString("gender").takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() },
+                                        v.optString("accent").takeIf { it.isNotBlank() }
+                                    ).joinToString(" • ")
+                                    out.putIfAbsent(voiceId.lowercase(), VoiceOption(voiceId, display, meta))
+                                } else {
+                                    val genderShort = when (v.optString("gender").lowercase()) {
+                                        "female" -> "F"
+                                        "male" -> "M"
+                                        else -> ""
+                                    }
+                                    val label = if (genderShort.isNotEmpty()) "$display ($genderShort)" else display
+                                    val meta = listOfNotNull(
+                                        v.optString("gender").takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() },
+                                        v.optString("persona").takeIf { it.isNotBlank() }
+                                    ).joinToString(" • ")
+                                    out.putIfAbsent(rawId.lowercase(), VoiceOption(rawId, label, meta))
+                                }
                             }
                         }
-                        pageToken = root.optString("nextPageToken").ifBlank { root.optString("next_page_token") }.ifBlank { null }
                     }
-                    pages++
-                } while (!pageToken.isNullOrBlank() && pages < 5)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Couldn't list Gemini voices: ${e.message}")
             }
         }
-        // Also query gateway /api/models (works in server mode and adds any extra gateway voices)
-        try {
-            val req = Request.Builder().url("${gatewayHttpBase()}/api/models").apply {
-                _apiKey.value.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") }
-            }.build()
-            http.newCall(req).execute().use { response ->
-                if (response.isSuccessful) {
-                    val root = JSONObject(response.body?.string().orEmpty())
-                    val details = root.optJSONArray("voice_details")
-                    if (details != null) {
-                        for (i in 0 until details.length()) {
-                            val d = details.optJSONObject(i) ?: continue
-                            val id = d.optString("id").trim()
-                            if (id.isEmpty()) continue
-                            val display = d.optString("name", id).ifBlank { id }
-                            val meta = listOfNotNull(
-                                d.optString("gender").takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() },
-                                d.optString("language").takeIf { it.isNotBlank() }
-                            ).joinToString(" • ")
-                            out.putIfAbsent(id.lowercase(), VoiceOption(id, display, meta))
+        // Gateway /api/models fallback (for server mode or named list when Gemini key isn't set)
+        if (filter == "named") {
+            try {
+                val req = Request.Builder().url("${gatewayHttpBase()}/api/models").apply {
+                    _apiKey.value.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") }
+                }.build()
+                http.newCall(req).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val root = JSONObject(response.body?.string().orEmpty())
+                        val details = root.optJSONArray("voice_details")
+                        if (details != null) {
+                            for (i in 0 until details.length()) {
+                                val d = details.optJSONObject(i) ?: continue
+                                val id = d.optString("id").trim()
+                                val name = d.optString("name", id).ifBlank { id }
+                                if (id.isEmpty() || name.matches(Regex(".*\\d+$"))) continue
+                                val meta = d.optString("gender").takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() } ?: ""
+                                out.putIfAbsent(id.lowercase(), VoiceOption(id, name, meta))
+                            }
                         }
-                    }
-                    val voices = root.optJSONArray("voices")
-                    if (voices != null) {
-                        for (i in 0 until voices.length()) {
-                            val id = voices.optString(i).trim()
-                            if (id.isNotEmpty()) out.putIfAbsent(id.lowercase(), VoiceOption(id, id))
+                        val voices = root.optJSONArray("voices")
+                        if (voices != null) {
+                            for (i in 0 until voices.length()) {
+                                val id = voices.optString(i).trim()
+                                if (id.isNotEmpty() && !id.matches(Regex(".*\\d+$"))) {
+                                    out.putIfAbsent(id.lowercase(), VoiceOption(id, id))
+                                }
+                            }
                         }
                     }
                 }
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't list gateway voices: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Couldn't list gateway voices: ${e.message}")
         }
         if (out.isEmpty()) return@withContext null
-        // Keep current selected voice present even if custom
-        val selected = _selectedVoice.value.trim()
-        if (selected.isNotEmpty()) out.putIfAbsent(selected.lowercase(), VoiceOption(selected, selected))
         val list = out.values.toList()
-        saveCachedVoices(list)
+        if (filter == "named") saveCachedVoices(list)
         list
     }
 

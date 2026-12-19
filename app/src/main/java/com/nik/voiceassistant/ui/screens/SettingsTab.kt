@@ -138,6 +138,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     val modelsLoading by viewModel.modelsLoading.collectAsState()
     val voices by viewModel.availableVoices.collectAsState()
     val voicesLoading by viewModel.voicesLoading.collectAsState()
+    val voiceFilter by viewModel.voiceFilter.collectAsState()
     val isWakeWordEnabled by viewModel.isWakeWordEnabled.collectAsState()
     val assistantName by viewModel.assistantName.collectAsState()
     val autoSleep by viewModel.autoSleep.collectAsState()
@@ -250,13 +251,31 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         }
                         if (voicesLoading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         else TextButton(onClick = {
-                            viewModel.refreshLiveVoices { ok ->
+                            viewModel.refreshLiveVoices(voiceFilter) { ok ->
                                 scope.launch { snackbar.showSnackbar(if (ok) "Voices updated from Live API" else "Couldn't refresh voices") }
                             }
                         }) {
                             Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(Spacing.xs))
                             Text(stringResource(R.string.models_refresh))
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                        listOf(
+                            "named" to "Named",
+                            "hi-IN" to "Hindi",
+                            "en-IN" to "India (EN)"
+                        ).forEach { (key, label) ->
+                            FilterChip(
+                                selected = voiceFilter == key,
+                                onClick = {
+                                    voiceQuery = ""
+                                    showAllVoices = false
+                                    viewModel.refreshLiveVoices(key)
+                                },
+                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f).heightIn(min = 40.dp)
+                            )
                         }
                     }
                     if (voices.size > 9) {

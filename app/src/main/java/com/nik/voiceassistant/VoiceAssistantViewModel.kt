@@ -43,6 +43,9 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
     private val _voicesLoading = MutableStateFlow(false)
     val voicesLoading: StateFlow<Boolean> = _voicesLoading.asStateFlow()
 
+    private val _voiceFilter = MutableStateFlow("named")
+    val voiceFilter: StateFlow<String> = _voiceFilter.asStateFlow()
+
     /** Reads the Live models this Gemini key (or gateway) can use at runtime; returns false if that failed. */
     fun refreshLiveModels(onDone: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
@@ -59,10 +62,11 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
     }
 
     /** Reads available voices dynamically from the Live API (/v1beta/voices) or gateway; returns false if failed. */
-    fun refreshLiveVoices(onDone: (Boolean) -> Unit = {}) {
+    fun refreshLiveVoices(filter: String = _voiceFilter.value, onDone: (Boolean) -> Unit = {}) {
+        _voiceFilter.value = filter
         viewModelScope.launch {
             _voicesLoading.value = true
-            val fetched = session.fetchLiveVoices()
+            val fetched = session.fetchLiveVoices(filter)
             _voicesLoading.value = false
             if (!fetched.isNullOrEmpty()) {
                 _availableVoices.value = fetched
