@@ -72,6 +72,8 @@ class ScreenVerifier(
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    fun isLiveVisionActive(): Boolean = liveVisionActive()
+
     /**
      * Main entry: run tier-1 element check, fall back to tier-2 vision if needed.
      *

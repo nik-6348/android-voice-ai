@@ -67,6 +67,10 @@ class PhoneAgentService : AccessibilityService() {
     // What each of those elements was (kind + label) when it was listed, to notice a changed screen
     @Volatile
     private var elementSignatures: List<String> = emptyList()
+    @Volatile
+    private var lastLines: List<String> = emptyList()
+    @Volatile
+    private var lastAppPkg: String? = null
 
     override fun onServiceConnected() {
         instance = this
@@ -181,6 +185,8 @@ class PhoneAgentService : AccessibilityService() {
         }
         elements = found
         elementSignatures = found.map(::signature)
+        lastLines = lines
+        lastAppPkg = active?.packageName?.toString()
         return mapOf(
             "app" to active?.packageName?.toString(),
             "locked" to isLocked(),
@@ -345,16 +351,56 @@ class PhoneAgentService : AccessibilityService() {
     private fun notFound(elementId: Int?, text: String?) =
         mapOf("error" to "Element ${elementId?.let { "[$it]" } ?: "\"$text\""} not found; call read_screen and use a current element id")
 
+    /** Snapshot of the current active window package and element signatures before an action/launch. */
+    fun activeSnapshot(): Pair<String?, Int> =
+        rootInActiveWindow?.packageName?.toString() to elementSignatures.hashCode()
+
+    private fun screenNeedsResultsWait(screen: Map<String, Any?>): Boolean {
+        @Suppress("UNCHECKED_CAST")
+        val lines = (screen["elements"] as? List<String>).orEmpty()
+        if (lines.isEmpty()) return true
+        if (lines.any { it.contains("Loading…", ignoreCase = true) || it.contains("Loading...", ignoreCase = true) }) return true
+        // Search screens often show only top bar + bottom nav (~10 lines) before network results arrive
+        val hasResultContainer = lines.any { it.contains("RecyclerView", ignoreCase = true) || it.contains("ListView", ignoreCase = true) }
+        return !hasResultContainer && lines.size <= 13
+    }
+
     /** Result of an action plus the screen it led to, so the model can carry on without another call. */
-    private fun after(done: String, ok: Boolean = true): Map<String, Any?> {
+    private fun after(
+        done: String,
+        ok: Boolean = true,
+        beforePkg: String? = null,
+        beforeLines: List<String>? = null,
+        waitForResults: Boolean = false
+    ): Map<String, Any?> {
         Thread.sleep(SETTLE_MS)
+        var screen = readScreen()
+        if (waitForResults) {
+            val deadline = System.currentTimeMillis() + 1200L
+            while (System.currentTimeMillis() < deadline && screenNeedsResultsWait(screen)) {
+                Thread.sleep(120)
+                screen = readScreenOnce()
+            }
+            if ((screen["elements"] as? List<*>).isNullOrEmpty()) screen = readScreen()
+        } else if (beforeLines != null && screen["elements"] == beforeLines && screen["app"] == beforePkg) {
+            // Subpage navigation animations can take >220ms; wait briefly so we don't return the stale screen
+            val deadline = System.currentTimeMillis() + 450L
+            while (System.currentTimeMillis() < deadline) {
+                Thread.sleep(110)
+                val next = readScreenOnce()
+                if (next["elements"] != beforeLines || next["app"] != beforePkg) {
+                    screen = next
+                    break
+                }
+            }
+        }
         val shown = messagesSinceAction()
         return buildMap {
             put("success", ok)
             put("done", done)
             // What the app said back (e.g. "You are now a developer!", "No need, you are already a developer")
             if (shown.isNotEmpty()) put("messages", shown)
-            put("screen", readScreen())
+            put("screen", screen)
         }
     }
 
@@ -367,6 +413,8 @@ class PhoneAgentService : AccessibilityService() {
      */
     fun tap(elementId: Int?, text: String?, longPress: Boolean, times: Int = 1): Map<String, Any?> {
         val node = find(elementId, text) ?: return notFound(elementId, text)
+        val beforePkg = lastAppPkg ?: rootInActiveWindow?.packageName?.toString()
+        val beforeLines = lastLines
         markAction()
         val action = if (longPress) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
         // Labels are often on a child of the clickable view
@@ -383,7 +431,14 @@ class PhoneAgentService : AccessibilityService() {
         }
         // Toasts from the last taps can take a moment
         if (count > 1) Thread.sleep(400)
-        return after("${if (longPress) "long-pressed" else "tapped"} ${label(target ?: node)}${if (count > 1) " $count times" else ""}", ok)
+        val tappedSuggestion = label(target ?: node).contains("suggestion", ignoreCase = true)
+        return after(
+            done = "${if (longPress) "long-pressed" else "tapped"} ${label(target ?: node)}${if (count > 1) " $count times" else ""}",
+            ok = ok,
+            beforePkg = beforePkg,
+            beforeLines = beforeLines,
+            waitForResults = tappedSuggestion
+        )
     }
 
     /**
@@ -414,6 +469,8 @@ class PhoneAgentService : AccessibilityService() {
                 fields.firstOrNull()
             }
             ?: return mapOf("error" to "No text field found; tap the field first or pass its element_id")
+        val beforePkg = lastAppPkg ?: rootInActiveWindow?.packageName?.toString()
+        val beforeLines = lastLines
         if (!node.isFocused) node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
@@ -424,7 +481,13 @@ class PhoneAgentService : AccessibilityService() {
         if (ok && press && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             submitted = node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
-        return after("typed ${if (secret) "the password" else "\"$text\""} into $field${if (submitted) " and pressed enter" else ""}", ok) +
+        return after(
+            done = "typed ${if (secret) "the password" else "\"$text\""} into $field${if (submitted) " and pressed enter" else ""}",
+            ok = ok,
+            beforePkg = beforePkg,
+            beforeLines = beforeLines,
+            waitForResults = submitted && looksLikeSearch(node)
+        ) +
             buildMap {
                 put("field", field)
                 // Its text must not be kept in logs, history or automations
@@ -958,8 +1021,25 @@ class PhoneAgentService : AccessibilityService() {
     }
 
     /** The screen after something outside this service changed it (an app or intent launch). */
-    fun screenAfterLaunch(): Map<String, Any?> {
-        Thread.sleep(SETTLE_MS + 250)
+    fun screenAfterLaunch(previousPkg: String? = null, previousSig: Int? = null): Map<String, Any?> {
+        val started = System.currentTimeMillis()
+        val maxWaitMs = 2000L
+        Thread.sleep(300)
+        var screen = readScreenOnce()
+        while (System.currentTimeMillis() - started < maxWaitMs) {
+            val pkg = screen["app"] as? String
+            val els = screen["elements"] as? List<*>
+            val switchedApp = previousPkg != null && pkg != null && pkg != previousPkg
+            val sameAppChanged = (previousPkg == null || pkg == previousPkg) &&
+                (System.currentTimeMillis() - started >= 550L) &&
+                (previousSig == null || elementSignatures.hashCode() != previousSig)
+            if (!els.isNullOrEmpty() && (switchedApp || sameAppChanged)) {
+                Thread.sleep(150)
+                return readScreen()
+            }
+            Thread.sleep(100)
+            screen = readScreenOnce()
+        }
         return readScreen()
     }
 

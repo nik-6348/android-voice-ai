@@ -726,8 +726,9 @@ class DeviceToolExecutor(
 
                 "open_app" -> {
                     val name = str("app_name") ?: str("name") ?: ""
+                    val before = PhoneAgentService.instance?.activeSnapshot()
                     when (val match = findApp(name)) {
-                        is AppMatch.One -> if (launchPackage(match.app.pkg)) withScreen(mapOf("success" to true, "opened" to "${match.app.label} (${match.app.pkg})"))
+                        is AppMatch.One -> if (launchPackage(match.app.pkg)) withScreen(mapOf("success" to true, "opened" to "${match.app.label} (${match.app.pkg})"), before)
                             else mapOf("success" to false, "error" to "${match.app.label} can't be opened from the launcher")
                         is AppMatch.Several -> mapOf(
                             "success" to false,
@@ -1425,9 +1426,9 @@ class DeviceToolExecutor(
     }
 
     /** Adds the screen an app or intent launch led to, when screen control is on. */
-    private fun withScreen(result: Map<String, Any?>): Map<String, Any?> {
+    private fun withScreen(result: Map<String, Any?>, before: Pair<String?, Int>? = null): Map<String, Any?> {
         val agent = PhoneAgentService.instance ?: return result
-        return result + ("screen" to agent.screenAfterLaunch())
+        return result + ("screen" to agent.screenAfterLaunch(before?.first, before?.second))
     }
 
     // ---- Apps ----
@@ -1594,6 +1595,7 @@ class DeviceToolExecutor(
         app?.let { intent.setPackage(it) }
         // Started directly (not checked with resolveActivity first): without QUERY_ALL_PACKAGES most
         // apps are invisible to that check, but starting them still works
+        val before = PhoneAgentService.instance?.activeSnapshot()
         try {
             context.startActivity(intent)
         } catch (e: android.content.ActivityNotFoundException) {
@@ -1605,7 +1607,7 @@ class DeviceToolExecutor(
             put("success", true)
             put("launched", listOfNotNull(action, uri, pkg).joinToString(" "))
             app?.let { put("opened_in", it) }
-        })
+        }, before)
     }
 
     /**
@@ -1626,13 +1628,18 @@ class DeviceToolExecutor(
         agent.screenAfterLaunch()
         val typed = agent.typeText(query, null, submit = true)
         if (typed["error"] != null) return typed + ("note" to "Settings search didn't take the text; tap its search box (read_screen) and use type_text")
-        // Results come in as you type; give them a moment
-        Thread.sleep(400)
+        // Results come in as you type; poll briefly until Settings intelligence populates results
+        val deadline = System.currentTimeMillis() + 1200L
+        var screen = agent.readScreen()
+        while (System.currentTimeMillis() < deadline && ((screen["elements"] as? List<*>)?.size ?: 0) <= 5) {
+            Thread.sleep(120)
+            screen = agent.readScreen()
+        }
         return mapOf(
             "success" to true,
             "done" to "searched Settings for \"$query\"",
             "next" to "Tap the result that matches best (its path is shown under it). If nothing matches, research the setting's name on this phone.",
-            "screen" to agent.readScreen()
+            "screen" to screen
         )
     }
 
@@ -1655,12 +1662,13 @@ class DeviceToolExecutor(
         }
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         defaultBrowser()?.let { intent.setPackage(it) }
+        val before = PhoneAgentService.instance?.activeSnapshot()
         try {
             context.startActivity(intent)
         } catch (e: android.content.ActivityNotFoundException) {
             return mapOf("success" to false, "error" to "No browser found")
         }
-        return withScreen(mapOf("success" to true, "opened" to url, "browser" to intent.`package`))
+        return withScreen(mapOf("success" to true, "opened" to url, "browser" to intent.`package`), before)
     }
 
     /** The user's default browser, or any installed one if no default is set. */
@@ -1695,7 +1703,19 @@ class DeviceToolExecutor(
         val elements = (screen["elements"] as? List<String>).orEmpty()
         val appPkg = screen["app"] as? String ?: ""
 
-        // Prefer ScreenVerifier (tier-2 vision) when available
+        // In Direct mode with Live vision active, send screenshot straight to the Live model (~100ms)
+        // instead of stalling up to 16s on the remote /v1/screen/verify endpoint.
+        if (screenVerifier?.isLiveVisionActive() == true && describeImage != null) {
+            val jpeg = agent.appWindowJpeg()
+            if (jpeg != null) {
+                val prompt = "Describe what is on this Android phone screen." + (question?.let { " Question: $it" } ?: "")
+                describeImage.invoke(jpeg, prompt)?.let { seen ->
+                    return mapOf("description" to seen, "screen" to screen, "via" to "live_vision")
+                }
+            }
+        }
+
+        // Prefer ScreenVerifier (tier-2 vision) when live vision isn't active
         if (screenVerifier != null) {
             val vr = kotlinx.coroutines.runBlocking {
                 screenVerifier.verify(
