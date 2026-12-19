@@ -85,6 +85,8 @@ class CallAudio(
             }
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't set up audio: ${e.message}")
+            if (callMode) exit()
+            return false
         }
         return true
     }

@@ -255,7 +255,23 @@ class VoiceAssistantService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // User swiped the app away from Recents: end active conversation so call audio/mic release cleanly.
+        if (::session.isInitialized && session.isActive) {
+            session.stop()
+        }
+        if (::session.isInitialized && !session.isWakeWordEnabled.value) {
+            foreground = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        if (::session.isInitialized && session.isActive) {
+            session.stop()
+        }
         // Also frees the native wake word model; a restarted service loads it again
         detector.release()
         foreground = false

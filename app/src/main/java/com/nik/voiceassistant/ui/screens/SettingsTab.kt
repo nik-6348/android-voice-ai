@@ -345,7 +345,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     )
                     SwitchRow(
                         "Voice call audio mode", callAudioMode, { viewModel.setCallAudioMode(it) },
-                        description = "Off (recommended): uses normal stereo speaker/media audio so the phone never enters call/earpiece mode. Turn on only if you want hands-free barge-in over speaker via hardware AEC."
+                        description = "On (recommended): uses hardware echo cancellation so you can speak or interrupt anytime without Shiv hearing itself, and automatically restores stereo speaker mode on close. Turn off to use stereo speakers with wait-your-turn listening."
                     )
                     SwitchRow(
                         "Silent Automations", silentAutomations, { viewModel.setSilentAutomations(it) },
