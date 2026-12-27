@@ -1,7 +1,10 @@
 package com.nik.voiceassistant.service
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.os.Build
@@ -31,8 +34,10 @@ object CallTriggerMonitor {
     @Volatile private var appContext: Context? = null
     @Volatile private var telephonyManager: TelephonyManager? = null
     @Volatile private var callback: Any? = null // TelephonyCallback or PhoneStateListener, kept to unregister
+    @Volatile private var phoneStateReceiver: BroadcastReceiver? = null
     @Volatile private var callLogObserver: ContentObserver? = null
     @Volatile private var lastMissedCallLogId: Long = -1
+    @Volatile var onCallStateChanged: ((state: Int, number: String?, contactName: String?) -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
 
     fun start(context: Context) {
@@ -43,6 +48,11 @@ object CallTriggerMonitor {
             registerCallState(app)
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't watch call state: ${e.javaClass.simpleName}")
+        }
+        try {
+            registerPhoneStateReceiver(app)
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't watch phone state broadcast: ${e.javaClass.simpleName}")
         }
         try {
             registerCallLogWatch(app)
@@ -60,9 +70,11 @@ object CallTriggerMonitor {
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't stop watching calls: ${e.javaClass.simpleName}")
         }
+        phoneStateReceiver?.let { runCatching { app.unregisterReceiver(it) } }
         callLogObserver?.let { runCatching { app.contentResolver.unregisterContentObserver(it) } }
         telephonyManager = null
         callback = null
+        phoneStateReceiver = null
         callLogObserver = null
         appContext = null
     }
@@ -101,20 +113,53 @@ object CallTriggerMonitor {
     }
 
     private fun onState(context: Context, state: Int, phoneNumber: String?) {
-        // API 29+ doesn't hand the number to this callback without READ_CALL_LOG / being the default
-        // dialer; a blank number still matches a trigger with no number filter ("any call")
-        if (state != TelephonyManager.CALL_STATE_RINGING) return
+        val cleanNum = phoneNumber?.takeIf { it.isNotBlank() }
         main.post {
-            try {
-                matchIncoming(context, phoneNumber?.takeIf { it.isNotBlank() })
-            } catch (e: Exception) {
-                Log.w(TAG, "Couldn't match the incoming call: ${e.javaClass.simpleName}")
+            val contactName = cleanNum?.let { lookupContact(context, it) }
+            runCatching { onCallStateChanged?.invoke(state, cleanNum, contactName) }
+            // API 29+ doesn't hand the number to this callback without READ_CALL_LOG / being the default
+            // dialer; a blank number still matches a trigger with no number filter ("any call")
+            if (state == TelephonyManager.CALL_STATE_RINGING) {
+                try {
+                    matchIncoming(context, cleanNum, contactName)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Couldn't match the incoming call: ${e.javaClass.simpleName}")
+                }
             }
         }
     }
 
-    fun matchIncoming(context: Context, number: String?) {
-        val contactName = number?.let { lookupContact(context, it) }
+    @Suppress("DEPRECATION")
+    private fun registerPhoneStateReceiver(context: Context) {
+        if (!granted(context, Manifest.permission.READ_PHONE_STATE)) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent) {
+                if (intent.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+                val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+                val state = when (stateStr) {
+                    TelephonyManager.EXTRA_STATE_RINGING -> TelephonyManager.CALL_STATE_RINGING
+                    TelephonyManager.EXTRA_STATE_OFFHOOK -> TelephonyManager.CALL_STATE_OFFHOOK
+                    TelephonyManager.EXTRA_STATE_IDLE -> TelephonyManager.CALL_STATE_IDLE
+                    else -> return
+                }
+                val num = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+                if (!num.isNullOrBlank()) {
+                    // Only forward when the broadcast actually carries a caller number (API 31+ TelephonyCallback omits it).
+                    onState(context, state, num)
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED),
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        phoneStateReceiver = receiver
+    }
+
+    fun matchIncoming(context: Context, number: String?, knownContact: String? = null) {
+        val contactName = knownContact ?: number?.let { lookupContact(context, it) }
         val matches = MacroEngine.matching(context) { t -> t is Trigger.IncomingCall && callTriggerMatches(t.contactFilter, number, contactName) }
         if (matches.isEmpty()) return
         val executor = VoiceSession.get(context).getToolExecutor()

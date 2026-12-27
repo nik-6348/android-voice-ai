@@ -47,6 +47,8 @@ interface LiveClient {
 
     /** Whether screen images can be sent to the model on this transport. */
     val supportsVision: Boolean
+    /** True when the server gates echo and detects barge-in words before forwarding mic audio to the model. */
+    val handlesEchoGating: Boolean get() = false
 
     fun connect(config: Config)
     fun disconnect()

@@ -32,8 +32,8 @@ class AudioTrackManager(
         const val CHANNEL_CONFIG = AudioFormat.CHANNEL_OUT_MONO
         const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
 
-        // Short tail after playbackHeadPosition catches chunk gaps without cutting off the user's reply
-        private const val TAIL_MS = 140L
+        // Short tail after playbackHeadPosition catches chunk gaps and room echo without delaying turn-taking
+        private const val TAIL_MS = 160L
     }
 
     @Volatile private var audioTrack: AudioTrack? = null
@@ -43,6 +43,20 @@ class AudioTrackManager(
     private val isPlaying = AtomicBoolean(false)
     // When true, incoming audio chunks are silently dropped (silent macro runs)
     @Volatile var mutePlayback: Boolean = false
+    // When true (in-call acoustic coupling), ignore automatic server/echo barge-in flushes so
+    // speakerphone noise doesn't cut the assistant off while talking to a caller.
+    @Volatile var suppressAutoInterrupt: Boolean = false
+    // Optional direct call uplink sink (Shizuku IN_CALL_MUSIC -> TELEPHONY_TX).
+    // When active, Gemini PCM is written straight to the cellular uplink instead of the speaker.
+    @Volatile var externalUplinkActive: Boolean = false
+    @Volatile var externalUplinkWriter: ((ByteArray, Int, Int) -> Int)? = null
+    // When true (user took over the call), keep session alive without injecting AI voice to caller
+    @Volatile var externalUplinkMuted: Boolean = false
+    // When true during direct Shizuku call uplink, mirror AI audio to local speaker/earpiece so user hears Shiv too
+    @Volatile var localMonitorEnabled: Boolean = false
+    // Optional tap invoked with every played 24 kHz PCM16 chunk (used by CallRecorder during calls)
+    @Volatile var onAudioChunkPlayed: ((ByteArray, Int) -> Unit)? = null
+    @Volatile private var lastExternalWriteAt: Long = 0L
 
     // Frames written since the track was last flushed, and whether reply audio is audible now
     private val framesWritten = AtomicLong(0)
@@ -93,6 +107,7 @@ class AudioTrackManager(
     }
 
     fun initialize() {
+        if (externalUplinkActive && externalUplinkWriter != null) return
         synchronized(trackLock) {
             if (audioTrack != null) return
             audioTrack = buildTrack()
@@ -136,7 +151,13 @@ class AudioTrackManager(
         try {
             track.play()
             isPlaying.set(true)
-            Log.i(TAG, "AudioTrack initialized at $SAMPLE_RATE Hz, bufferSize: $bufferSize")
+            val usageLabel = when (usage) {
+                AudioAttributes.USAGE_VOICE_COMMUNICATION -> "USAGE_VOICE_COMMUNICATION"
+                AudioAttributes.USAGE_ASSISTANT -> "USAGE_ASSISTANT"
+                AudioAttributes.USAGE_MEDIA -> "USAGE_MEDIA"
+                else -> "USAGE_$usage"
+            }
+            Log.i(TAG, "AudioTrack initialized at $SAMPLE_RATE Hz, usage=$usageLabel, bufferSize: $bufferSize")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start AudioTrack: ${e.message}", e)
         }
@@ -169,9 +190,19 @@ class AudioTrackManager(
                     // Idle: sleep until the next reply instead of waking up every 50 ms
                     audioQueue.receive()
                 } else {
-                    // Nothing queued: report silence once the speaker has played everything written
-                    val head = audioTrack?.playbackHeadPosition?.toLong() ?: Long.MAX_VALUE
-                    if (head >= framesWritten.get()) {
+                    // Nothing queued: report silence once the speaker/external uplink has played everything written
+                    val isExternal = externalUplinkActive && externalUplinkWriter != null
+                    val drained = if (isExternal) {
+                        val now = System.currentTimeMillis()
+                        if (lastExternalWriteAt == 0L || now - lastExternalWriteAt >= TAIL_MS) {
+                            setAudible(false)
+                        }
+                        false
+                    } else {
+                        val head = audioTrack?.playbackHeadPosition?.toLong() ?: Long.MAX_VALUE
+                        head >= framesWritten.get()
+                    }
+                    if (drained) {
                         val now = System.currentTimeMillis()
                         if (drainedAt == 0L) drainedAt = now
                         if (now - drainedAt >= TAIL_MS) {
@@ -193,6 +224,40 @@ class AudioTrackManager(
                 } ?: continue
                 // Queued before the last flush: part of the interrupted reply
                 if (flushGeneration.get() != generation) continue
+                val extWriter = if (externalUplinkActive) externalUplinkWriter else null
+                if (extWriter != null) {
+                    if (externalUplinkMuted) {
+                        // User took over: drop outgoing AI audio cleanly without cutting session
+                        continue
+                    }
+                    drainedAt = 0L
+                    setAudible(true)
+                    val written = runCatching { extWriter(chunk, 0, chunk.size) }.getOrDefault(-1)
+                    if (written > 0) {
+                        lastExternalWriteAt = System.currentTimeMillis()
+                        val safeLen = minOf(written, chunk.size)
+                        onAudioChunkPlayed?.invoke(chunk, safeLen)
+                        onPlaybackAmplitudeChanged?.let { callback ->
+                            val rms = calculateRms(chunk, safeLen)
+                            callback(rms)
+                        }
+                    } else {
+                        Log.w(TAG, "External uplink write failed ($written)")
+                    }
+                    // Optional local monitor so the user can also hear Shiv speak while caller hears via IN_CALL_MUSIC
+                    if (localMonitorEnabled) {
+                        val monTrack = audioTrack ?: rebuildTrack(null)
+                        if (monTrack != null) {
+                            if (monTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                runCatching { monTrack.play() }
+                            }
+                            runCatching {
+                                monTrack.write(chunk, 0, chunk.size, AudioTrack.WRITE_NON_BLOCKING)
+                            }
+                        }
+                    }
+                    continue
+                }
                 val track = audioTrack ?: rebuildTrack(null) ?: continue
 
                 if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
@@ -223,6 +288,7 @@ class AudioTrackManager(
                 }
                 if (written > 0) {
                     framesWritten.addAndGet(written / 2L)
+                    onAudioChunkPlayed?.invoke(chunk, minOf(written, chunk.size))
                     onPlaybackAmplitudeChanged?.let { callback ->
                         val rms = calculateRms(chunk, written)
                         callback(rms)
@@ -243,8 +309,13 @@ class AudioTrackManager(
     /**
      * Barge-in handler: instantly stops and discards pending audio frames.
      * Called when user starts speaking or server sends {"type": "interrupted"}.
+     * Pass [force] = true for explicit user stop actions.
      */
-    fun stopAndFlush() {
+    fun stopAndFlush(force: Boolean = false) {
+        if (!force && suppressAutoInterrupt) {
+            Log.i(TAG, "Barge-in ignored during in-call coupling")
+            return
+        }
         Log.i(TAG, "Barge-in triggered: flushing audio track queue")
         // Before draining: chunks already queued or taken by the worker are now stale and never play
         flushGeneration.incrementAndGet()
@@ -253,6 +324,9 @@ class AudioTrackManager(
             // drop
         }
 
+        if (externalUplinkActive) {
+            lastExternalWriteAt = 0L
+        }
         flushTrack()
         setAudible(false)
 

@@ -1,0 +1,21 @@
+package com.nik.voiceassistant;
+
+/**
+ * Runs inside Shizuku's UID 2000 (com.android.shell) process so audioserver grants
+ * CALL_AUDIO_INTERCEPTION, MODIFY_AUDIO_ROUTING, and CAPTURE_AUDIO_OUTPUT without root.
+ */
+interface ICallAudioInjectionService {
+    String getStatus();
+    String probeCapabilities();
+    String playTestBeep(int freqHz, int durationMs, int strategy);
+    boolean startUplink(int sampleRate, int strategy);
+    int writeUplinkPcm(in byte[] data, int offset, int length);
+    void stopUplink();
+    boolean startDownlink(int sampleRate, int source);
+    byte[] readDownlinkPcm(int maxBytes);
+    void stopDownlink();
+    boolean acceptRingingCall();
+    boolean endCall();
+    int getCallState();
+    void destroy();
+}

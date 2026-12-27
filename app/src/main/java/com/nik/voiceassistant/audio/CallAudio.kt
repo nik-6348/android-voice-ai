@@ -22,7 +22,7 @@ import android.util.Log
  * phone call temporarily took over the mode stack).
  */
 class CallAudio(
-    context: Context,
+    private val context: Context,
     // Another app took audio focus (an incoming phone call, or media playback like YouTube).
     // Boolean = permanent loss (false = transient loss). Called on the main thread.
     private val onFocusLost: (permanent: Boolean) -> Unit = {}
@@ -35,6 +35,7 @@ class CallAudio(
     private val audio = context.getSystemService(AudioManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private var focus: AudioFocusRequest? = null
+    private var commListener: Any? = null
     @Volatile private var active = false
     @Volatile private var inCallMode = false
 
@@ -83,6 +84,18 @@ class CallAudio(
                 }
                 return false
             }
+            if (callMode) {
+                routeToSpeakerUnlessHeadset(am)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val listener = AudioManager.OnCommunicationDeviceChangedListener { dev ->
+                        if (active && inCallMode && dev?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                            routeToSpeakerUnlessHeadset(am)
+                        }
+                    }
+                    commListener = listener
+                    am.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't set up audio: ${e.message}")
             if (callMode) exit()
@@ -95,8 +108,8 @@ class CallAudio(
     @Synchronized
     fun exit() {
         val am = audio ?: return
-        if (!active && !inCallMode) return
-        val wasCallMode = inCallMode
+        if (!active && !inCallMode && am.mode != AudioManager.MODE_IN_COMMUNICATION) return
+        val wasCallMode = inCallMode || am.mode == AudioManager.MODE_IN_COMMUNICATION
         active = false
         inCallMode = false
         try {
@@ -104,6 +117,10 @@ class CallAudio(
             focus = null
             if (wasCallMode) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (commListener as? AudioManager.OnCommunicationDeviceChangedListener)?.let {
+                        runCatching { am.removeOnCommunicationDeviceChangedListener(it) }
+                    }
+                    commListener = null
                     am.clearCommunicationDevice()
                 } else {
                     @Suppress("DEPRECATION")

@@ -1,0 +1,202 @@
+package com.nik.voiceassistant.data.call
+
+import android.content.Context
+import android.util.Log
+import com.google.gson.Gson
+import com.nik.voiceassistant.TranscriptItem
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.util.UUID
+
+data class CallActionItem(
+    val id: String = UUID.randomUUID().toString(),
+    val text: String,
+    val done: Boolean = false
+)
+
+data class CallSummaryRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val callerLabel: String,
+    val callerNumber: String? = null,
+    val isIncoming: Boolean = true,
+    val startedAt: Long = System.currentTimeMillis(),
+    val endedAt: Long = System.currentTimeMillis(),
+    val durationSec: Int = 0,
+    val category: String = "General",
+    val tags: List<String> = emptyList(),
+    val summary: String = "",
+    val actionItems: List<CallActionItem> = emptyList(),
+    val transcript: List<TranscriptItem> = emptyList(),
+    val recordingPath: String? = null,
+    val isGenerating: Boolean = false
+)
+
+/**
+ * Persists post-call AI summaries, categories, tags, action items, transcripts, and links to local
+ * call recordings under `filesDir/call_summaries/`.
+ */
+object CallSummaryStore {
+    private const val TAG = "CallSummaryStore"
+    private const val DIR_NAME = "call_summaries"
+    private val gson = Gson()
+
+    private val _latestRecord = MutableStateFlow<CallSummaryRecord?>(null)
+    val latestRecord: StateFlow<CallSummaryRecord?> = _latestRecord.asStateFlow()
+
+    private val _recordsVersion = MutableStateFlow(0L)
+    val recordsVersion: StateFlow<Long> = _recordsVersion.asStateFlow()
+
+    private fun dir(context: Context): File {
+        val d = File(context.applicationContext.filesDir, DIR_NAME)
+        if (!d.exists()) d.mkdirs()
+        return d
+    }
+
+    @Synchronized
+    fun save(context: Context, record: CallSummaryRecord) {
+        try {
+            val targetDir = dir(context)
+            val tmp = File(targetDir, "${record.id}.json.tmp")
+            val dest = File(targetDir, "${record.id}.json")
+            tmp.writeText(gson.toJson(record))
+            if (!tmp.renameTo(dest)) {
+                dest.writeText(gson.toJson(record))
+                tmp.delete()
+            }
+            if (_latestRecord.value == null || _latestRecord.value?.id == record.id ||
+                record.endedAt >= (_latestRecord.value?.endedAt ?: 0L)
+            ) {
+                _latestRecord.value = record
+            }
+            _recordsVersion.value = System.currentTimeMillis()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save call summary ${record.id}: ${e.message}")
+        }
+    }
+
+    @Synchronized
+    fun getById(context: Context, id: String): CallSummaryRecord? {
+        if (id.isBlank()) return null
+        val file = File(dir(context), "$id.json")
+        if (!file.exists()) return null
+        return try {
+            gson.fromJson(file.readText(), CallSummaryRecord::class.java)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unreadable call summary ${file.name}: ${e.message}")
+            null
+        }
+    }
+
+    @Synchronized
+    fun getAll(context: Context): List<CallSummaryRecord> {
+        val files = dir(context).listFiles { _, name -> name.endsWith(".json") }.orEmpty()
+        return files.mapNotNull { file ->
+            runCatching { gson.fromJson(file.readText(), CallSummaryRecord::class.java) }.getOrNull()
+        }.sortedByDescending { it.endedAt }
+    }
+
+    @Synchronized
+    fun updateActionItemDone(
+        context: Context,
+        recordId: String,
+        itemId: String,
+        done: Boolean
+    ): CallSummaryRecord? {
+        val cur = getById(context, recordId) ?: return null
+        val updated = cur.copy(
+            actionItems = cur.actionItems.map { item ->
+                if (item.id == itemId) item.copy(done = done) else item
+            }
+        )
+        save(context, updated)
+        return updated
+    }
+
+    @Synchronized
+    fun delete(context: Context, id: String): Boolean {
+        val existing = getById(context, id)
+        existing?.recordingPath?.let { path ->
+            runCatching { File(path).delete() }
+        }
+        val deleted = File(dir(context), "$id.json").delete()
+        if (_latestRecord.value?.id == id) {
+            _latestRecord.value = getAll(context).firstOrNull()
+        }
+        _recordsVersion.value = System.currentTimeMillis()
+        return deleted
+    }
+
+    @Synchronized
+    fun deleteRecordingOnly(context: Context, id: String): CallSummaryRecord? {
+        val cur = getById(context, id) ?: return null
+        cur.recordingPath?.let { path ->
+            runCatching { File(path).delete() }
+        }
+        val updated = cur.copy(recordingPath = null)
+        save(context, updated)
+        return updated
+    }
+
+    @Synchronized
+    fun deleteMany(context: Context, ids: Collection<String>): Int {
+        var count = 0
+        for (id in ids) {
+            if (delete(context, id)) count++
+        }
+        return count
+    }
+
+    @Synchronized
+    fun deleteAll(context: Context): Int {
+        val all = getAll(context)
+        var count = 0
+        for (rec in all) {
+            rec.recordingPath?.let { path -> runCatching { File(path).delete() } }
+            if (File(dir(context), "${rec.id}.json").delete()) count++
+        }
+        // Clean up any orphaned recording files too
+        val recDir = File(context.applicationContext.filesDir, "call_recordings")
+        recDir.listFiles()?.forEach { runCatching { it.delete() } }
+        _latestRecord.value = null
+        _recordsVersion.value = System.currentTimeMillis()
+        return count
+    }
+
+    /** Deletes call summaries & WAV recordings older than [retentionDays] (0 = keep all). */
+    @Synchronized
+    fun pruneOlderThan(context: Context, retentionDays: Int): Int {
+        if (retentionDays <= 0) return 0
+        val cutoff = System.currentTimeMillis() - retentionDays * 24L * 60L * 60L * 1000L
+        val all = getAll(context)
+        var deleted = 0
+        for (rec in all) {
+            if (rec.endedAt < cutoff) {
+                rec.recordingPath?.let { path -> runCatching { File(path).delete() } }
+                if (File(dir(context), "${rec.id}.json").delete()) deleted++
+            }
+        }
+        // Remove orphaned temp/old wav files older than cutoff
+        val recDir = File(context.applicationContext.filesDir, "call_recordings")
+        recDir.listFiles()?.forEach { f ->
+            if (f.lastModified() < cutoff || f.name.startsWith(".tmp_")) {
+                runCatching { f.delete() }
+            }
+        }
+        if (deleted > 0) {
+            _latestRecord.value = getAll(context).firstOrNull()
+            _recordsVersion.value = System.currentTimeMillis()
+            Log.i(TAG, "Pruned $deleted call record(s) older than $retentionDays days")
+        }
+        return deleted
+    }
+
+    @Synchronized
+    fun totalStorageBytes(context: Context): Long {
+        val summaryBytes = dir(context).listFiles()?.sumOf { it.length() } ?: 0L
+        val recDir = File(context.applicationContext.filesDir, "call_recordings")
+        val recBytes = recDir.listFiles()?.sumOf { it.length() } ?: 0L
+        return summaryBytes + recBytes
+    }
+}

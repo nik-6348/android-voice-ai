@@ -87,7 +87,7 @@ object MacroRecorder {
     // ---- Helpers (no hardcoded per-task-type logic: every tool call is recorded the same way) ----
 
     // Pure information gathering: replaying these again on their own achieves nothing
-    private val SKIPPED_TOOLS = setOf("read_screen", "look_at_screen", "show_choices", "update_plan", "research", "list_apps", "find_contact", "wait")
+    private val SKIPPED_TOOLS = setOf("read_screen", "look_at_screen", "show_choices", "update_plan", "research", "web_search", "list_apps", "find_contact", "wait")
 
     private fun titleFrom(instruction: String): String {
         val words = instruction.trim().split(Regex("\\s+"))

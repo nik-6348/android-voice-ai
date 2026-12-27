@@ -69,6 +69,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.11"
@@ -110,6 +111,10 @@ dependencies {
 
     // Encrypted storage for the device PIN (kept on the phone only)
     implementation(libs.androidx.security.crypto)
+
+    // Shizuku: non-root ADB shell (UID 2000) bridge for testing in-call audio injection/capture
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
 
     debugImplementation(libs.androidx.ui.tooling)
 

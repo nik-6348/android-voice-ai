@@ -26,10 +26,10 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
 
     // Live models: the recommended ones, plus whatever Google lists for this key (refreshLiveModels)
     private val knownModels = listOf(
-        ModelOption(VoiceSession.DEFAULT_LIVE_MODEL, "Gemini 3.8 Live", "Recommended • Fastest", "Google's default Live model: low latency voice, tools and Google Search."),
-        ModelOption("gemini-3.8-live-extended-thinking", "Gemini 3.8 Live Thinking", "Smarter • Slower", "Reasons more before answering: better for long multi-step tasks, a little more delay."),
-        ModelOption("gemini-4-live", "Gemini 4 Live", "Latest • Fast & Search", "Gemini 4 Live: configurable thinking, tools, media resolution and Google Search."),
-        ModelOption("gemini-2.5-flash-native-audio-preview-12-2025", "Gemini 2.5 Flash Native Audio", "Older", "Previous native-audio model (only for keys that used 2.5 before).")
+        ModelOption(VoiceSession.DEFAULT_LIVE_MODEL, "Gemini 3.8 Live", "Recommended • Fastest", "Google's default Live model: low latency voice, tools and Web Search."),
+        ModelOption("gemini-3.8-live-extended-thinking", "Gemini 3.8 Live Thinking", "Smarter • Slower", "Reasons more before answering: better for long multi-step tasks, Web Search."),
+        ModelOption("gemini-4-live", "Gemini 4 Live", "Latest • Fast & Search", "Gemini 4 Live: configurable thinking, tools, media resolution and Web Search."),
+        ModelOption("gemini-2.5-flash-native-audio-preview-12-2025", "Gemini 2.5 Flash Native Audio", "Older", "Previous native-audio model with Web Search (for keys that used 2.5 before).")
     )
     private val _availableModels = MutableStateFlow(knownModels)
     val availableModels: StateFlow<List<ModelOption>> = _availableModels.asStateFlow()
@@ -94,6 +94,10 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
     fun setFastActionMode(enabled: Boolean) = session.setFastActionMode(enabled)
     val callAudioMode: StateFlow<Boolean> = session.callAudioMode
     fun setCallAudioMode(enabled: Boolean) = session.setCallAudioMode(enabled)
+    val allowAssistantDuringCalls: StateFlow<Boolean> = session.allowAssistantDuringCalls
+    fun setAllowAssistantDuringCalls(enabled: Boolean) = session.setAllowAssistantDuringCalls(enabled)
+    suspend fun runInCallMicProbe(): com.nik.voiceassistant.audio.InCallMicProbe.ProbeReport =
+        session.runInCallMicProbe()
     val silentAutomations: StateFlow<Boolean> = session.silentAutomations
     fun setSilentAutomations(enabled: Boolean) = session.setSilentAutomations(enabled)
     fun hasCredentials(): Boolean = session.hasCredentials()

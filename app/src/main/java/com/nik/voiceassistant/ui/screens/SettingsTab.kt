@@ -5,6 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -35,11 +37,13 @@ import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Payments
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -49,6 +53,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -62,6 +67,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -89,12 +95,15 @@ import com.nik.voiceassistant.R
 import com.nik.voiceassistant.SecurePrefs
 import com.nik.voiceassistant.VoiceAssistantViewModel
 import com.nik.voiceassistant.VoiceSession
+import com.nik.voiceassistant.audio.VoicePreviewPlayer
 import com.nik.voiceassistant.data.trace.AgentTrace
 import com.nik.voiceassistant.data.trace.Tracer
 import com.nik.voiceassistant.security.AgentPolicy
 import com.nik.voiceassistant.service.MacroNotificationListener
 import com.nik.voiceassistant.service.PaymentGuard
 import com.nik.voiceassistant.service.WebhookServer
+import com.nik.voiceassistant.shizuku.CallAudioInjectionService
+import com.nik.voiceassistant.shizuku.ShizukuCallBridge
 import androidx.compose.material.icons.outlined.Webhook
 import androidx.compose.material.icons.outlined.ContentCopy
 import com.nik.voiceassistant.ui.components.Badge
@@ -146,6 +155,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     val autoMute by viewModel.autoMute.collectAsState()
     val fastActionMode by viewModel.fastActionMode.collectAsState()
     val callAudioMode by viewModel.callAudioMode.collectAsState()
+    val allowAssistantDuringCalls by viewModel.allowAssistantDuringCalls.collectAsState()
     val screenUnderstanding by viewModel.screenUnderstanding.collectAsState()
     val silentAutomations by viewModel.silentAutomations.collectAsState()
     val policy by viewModel.policy.collectAsState()
@@ -171,6 +181,34 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     var apiKey by remember { mutableStateOf("") }
     var showKeys by remember { mutableStateOf(false) }
     var saveError by rememberSaveable { mutableStateOf<VoiceSession.SaveResult?>(null) }
+    var micProbeRunning by remember { mutableStateOf(false) }
+    var micProbeReport by remember { mutableStateOf<com.nik.voiceassistant.audio.InCallMicProbe.ProbeReport?>(null) }
+    val shizukuState by ShizukuCallBridge.state.collectAsState()
+    val handoffState by com.nik.voiceassistant.service.CallHandoffController.state.collectAsState()
+    val previewState by VoicePreviewPlayer.state.collectAsState()
+    var previewLangName by rememberSaveable { mutableStateOf(VoicePreviewPlayer.PreviewLang.EN.name) }
+    val previewLang = remember(previewLangName) {
+        VoicePreviewPlayer.PreviewLang.entries.firstOrNull { it.name == previewLangName } ?: VoicePreviewPlayer.PreviewLang.EN
+    }
+    DisposableEffect(Unit) {
+        onDispose { VoicePreviewPlayer.stop() }
+    }
+    val webhookEnabled by com.nik.voiceassistant.service.WebhookServer.enabled.collectAsState()
+    val webhookRequireSecret by com.nik.voiceassistant.service.WebhookServer.requireSecret.collectAsState()
+    val webhookRunning by com.nik.voiceassistant.service.WebhookServer.running.collectAsState()
+    var greetingNote by rememberSaveable {
+        mutableStateOf(com.nik.voiceassistant.service.CallHandoffController.getCallGreetingNote(context))
+    }
+    var ownerName by rememberSaveable {
+        mutableStateOf(com.nik.voiceassistant.service.CallHandoffController.getOwnerName(context))
+    }
+    var shizukuBusy by remember { mutableStateOf(false) }
+    var selectedBeepStrategy by rememberSaveable { mutableStateOf(CallAudioInjectionService.STRATEGY_CALL_ASSISTANT_REDIRECT) }
+    LaunchedEffect(Unit) {
+        ShizukuCallBridge.init(context)
+        ShizukuCallBridge.refreshState()
+        com.nik.voiceassistant.service.WebhookServer.init(context)
+    }
 
     val dirty = model != currentModel || voice != currentVoice || searchEnabled != currentSearch ||
         thinkingMode != currentThinking || toolsEnabled != currentTools ||
@@ -304,17 +342,134 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         val top = filteredVoices.take(12)
                         if (top.any { it.id == voice }) top else (top.dropLast(1) + filteredVoices.first { it.id == voice })
                     }
-                    visibleVoices.chunked(3).forEach { row ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
-                            row.forEach { v ->
-                                FilterChip(
-                                    selected = voice == v.id,
-                                    onClick = { voice = v.id },
-                                    label = { Text(v.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                                )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                    ) {
+                        Text(
+                            "Preview voice in:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        listOf(
+                            VoicePreviewPlayer.PreviewLang.EN to "English",
+                            VoicePreviewPlayer.PreviewLang.HI to "हिंदी"
+                        ).forEach { (lang, label) ->
+                            FilterChip(
+                                selected = previewLang == lang,
+                                onClick = { previewLangName = lang.name },
+                                label = { Text(label, maxLines = 1) },
+                                modifier = Modifier.heightIn(min = 36.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.size(Spacing.xs))
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                        visibleVoices.forEach { v ->
+                            val selected = voice == v.id
+                            val isLoadingThis = previewState.isLoading(v.id, previewLang)
+                            val isPlayingThis = previewState.isPlaying(v.id, previewLang)
+                            val isLoadingEn = previewState.isLoading(v.id, VoicePreviewPlayer.PreviewLang.EN)
+                            val isPlayingEn = previewState.isPlaying(v.id, VoicePreviewPlayer.PreviewLang.EN)
+                            val isLoadingHi = previewState.isLoading(v.id, VoicePreviewPlayer.PreviewLang.HI)
+                            val isPlayingHi = previewState.isPlaying(v.id, VoicePreviewPlayer.PreviewLang.HI)
+                            Surface(
+                                onClick = { voice = v.id },
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                                tonalElevation = if (selected) 2.dp else 0.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = Spacing.s, end = Spacing.xs, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            v.displayName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (v.meta.isNotBlank()) {
+                                            Text(
+                                                v.meta,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (selected) {
+                                        TextButton(
+                                            onClick = {
+                                                previewLangName = VoicePreviewPlayer.PreviewLang.EN.name
+                                                VoicePreviewPlayer.toggle(
+                                                    context, v.id, VoicePreviewPlayer.PreviewLang.EN, model, assistantName, ownerName
+                                                ) { err -> scope.launch { snackbar.showSnackbar(err) } }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            if (isLoadingEn) {
+                                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                            } else {
+                                                Icon(
+                                                    if (isPlayingEn) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
+                                                    contentDescription = "Preview in English",
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                            Spacer(Modifier.width(2.dp))
+                                            Text("EN", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                previewLangName = VoicePreviewPlayer.PreviewLang.HI.name
+                                                VoicePreviewPlayer.toggle(
+                                                    context, v.id, VoicePreviewPlayer.PreviewLang.HI, model, assistantName, ownerName
+                                                ) { err -> scope.launch { snackbar.showSnackbar(err) } }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            if (isLoadingHi) {
+                                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                            } else {
+                                                Icon(
+                                                    if (isPlayingHi) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
+                                                    contentDescription = "Preview in Hindi",
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                            Spacer(Modifier.width(2.dp))
+                                            Text("HI", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    } else {
+                                        IconButton(
+                                            onClick = {
+                                                VoicePreviewPlayer.toggle(
+                                                    context, v.id, previewLang, model, assistantName, ownerName
+                                                ) { err -> scope.launch { snackbar.showSnackbar(err) } }
+                                            }
+                                        ) {
+                                            if (isLoadingThis) {
+                                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                            } else {
+                                                Icon(
+                                                    if (isPlayingThis) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
+                                                    contentDescription = "Preview ${v.displayName} in ${previewLang.label}",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                         }
                     }
                     if (voiceQuery.isBlank() && filteredVoices.size > 12) {
@@ -346,11 +501,474 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     )
                     SwitchRow(
                         "Voice call audio mode", callAudioMode, { viewModel.setCallAudioMode(it) },
-                        description = "On (recommended): uses hardware echo cancellation so you can speak or interrupt anytime without Shiv hearing itself, and automatically restores stereo speaker mode on close. Turn off to use stereo speakers with wait-your-turn listening."
+                        description = "On (recommended): uses hardware echo cancellation so you can talk and interrupt anytime in real time, and routes to the main speaker."
                     )
+                    SwitchRow(
+                        "Allow assistant during phone calls (Beta)",
+                        allowAssistantDuringCalls,
+                        { viewModel.setAllowAssistantDuringCalls(it) },
+                        description = "Experimental: keeps assistant active during a cellular call (uses Shizuku IN_CALL_MUSIC uplink when connected)."
+                    )
+                    SwitchRow(
+                        "Away Mode (auto-answer ringing calls)",
+                        handoffState.awayMode,
+                        { com.nik.voiceassistant.service.CallHandoffController.setAwayMode(it) },
+                        description = "When you don't pick up, Shiv answers incoming calls automatically after the delay below and sends you a summary."
+                    )
+                    if (handoffState.awayMode) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                        ) {
+                            Text(
+                                "Auto-answer delay: ${handoffState.autoAnswerDelaySec}s",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            listOf(5, 10, 12, 20, 30).forEach { sec ->
+                                FilterChip(
+                                    selected = handoffState.autoAnswerDelaySec == sec,
+                                    onClick = { com.nik.voiceassistant.service.CallHandoffController.setAutoAnswerDelaySec(sec) },
+                                    label = { Text("${sec}s") }
+                                )
+                            }
+                        }
+                    }
+                    SwitchRow(
+                        "Auto-mute my mic when Shiv talks",
+                        handoffState.muteUserMic,
+                        { com.nik.voiceassistant.service.CallHandoffController.setMuteUserMic(it) },
+                        description = "Recommended: mutes your phone mic while Shiv handles the call so room noise doesn't leak to the caller. Auto-unmutes when you tap Take Over."
+                    )
+                    Text(
+                        "Initial call language",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Language Shiv uses to greet the caller first.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                    ) {
+                        com.nik.voiceassistant.service.CallHandoffController.CallLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = handoffState.initialLanguage == lang,
+                                onClick = { com.nik.voiceassistant.service.CallHandoffController.setInitialLanguage(lang) },
+                                label = { Text(lang.label) }
+                            )
+                        }
+                    }
+                    SwitchRow(
+                        "Auto-match caller's language",
+                        handoffState.autoMatchLanguage,
+                        { com.nik.voiceassistant.service.CallHandoffController.setAutoMatchLanguage(it) },
+                        description = "Starts in ${handoffState.initialLanguage.label}, then smoothly switches between English, Hindi, and Hinglish to match whichever language the caller speaks."
+                    )
+                    SwitchRow(
+                        "Say \"Hello?\" first & wait for caller",
+                        handoffState.waitForCallerHello,
+                        { com.nik.voiceassistant.service.CallHandoffController.setWaitForCallerHello(it) },
+                        description = "On pickup, Shiv says only \"Hello?\" and waits for a reply (asks \"Can you hear me?\" once if silent) before introducing itself."
+                    )
+                    SwitchRow(
+                        "Never share my phone number",
+                        handoffState.neverShareNumber,
+                        { com.nik.voiceassistant.service.CallHandoffController.setNeverShareNumber(it) },
+                        description = "Hard privacy rule: Shiv never reveals, confirms, or repeats your phone number to any caller."
+                    )
+                    SwitchRow(
+                        "Block bank / OTP / verification calls",
+                        handoffState.blockSensitiveCalls,
+                        { com.nik.voiceassistant.service.CallHandoffController.setBlockSensitiveCalls(it) },
+                        description = "Recommended: auto-pauses Shiv and shows a warning alert if a caller mentions OTP, bank account, card, UPI PIN, KYC, or verification codes."
+                    )
+                    SwitchRow(
+                        "Auto-disconnect when done or too long",
+                        handoffState.autoDisconnect,
+                        { com.nik.voiceassistant.service.CallHandoffController.setAutoDisconnect(it) },
+                        description = "Shiv says a polite goodbye and hangs up automatically once the conversation ends (or when the max duration below is reached)."
+                    )
+                    if (handoffState.autoDisconnect) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                        ) {
+                            Text(
+                                "Max call time: ${handoffState.maxCallDurationMin} min",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            listOf(2, 3, 5, 10).forEach { min ->
+                                FilterChip(
+                                    selected = handoffState.maxCallDurationMin == min,
+                                    onClick = { com.nik.voiceassistant.service.CallHandoffController.setMaxCallDurationMin(min) },
+                                    label = { Text("${min}m") }
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = ownerName,
+                        onValueChange = {
+                            ownerName = it.take(32)
+                            com.nik.voiceassistant.service.CallHandoffController.setOwnerName(ownerName)
+                        },
+                        label = { Text("Your name (for Shiv's call greeting)") },
+                        placeholder = { Text("Nikhil") },
+                        supportingText = { Text("Shiv tells callers it is ${ownerName.ifBlank { "Nikhil" }}'s assistant.") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = greetingNote,
+                        onValueChange = {
+                            greetingNote = it
+                            com.nik.voiceassistant.service.CallHandoffController.setCallGreetingNote(it)
+                        },
+                        label = { Text("Shiv call greeting note (optional)") },
+                        placeholder = { Text("e.g. I'm in a meeting until 5 PM") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                    Text("Call Recordings & AI Rules", style = MaterialTheme.typography.labelLarge)
+                    val recordsVersion by com.nik.voiceassistant.data.call.CallSummaryStore.recordsVersion.collectAsState()
+                    val callCount = remember(recordsVersion) {
+                        com.nik.voiceassistant.data.call.CallSummaryStore.getAll(context).size
+                    }
+                    val storageBytes = remember(recordsVersion) {
+                        com.nik.voiceassistant.data.call.CallSummaryStore.totalStorageBytes(context)
+                    }
+                    val storageLabel = remember(storageBytes) {
+                        when {
+                            storageBytes < 1024L -> "$storageBytes B"
+                            storageBytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", storageBytes / 1024.0)
+                            else -> String.format(java.util.Locale.US, "%.1f MB", storageBytes / (1024.0 * 1024.0))
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            context.startActivity(
+                                Intent(context, com.nik.voiceassistant.ui.CallHistoryActivity::class.java)
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Manage All Call Recordings ($callCount • $storageLabel)")
+                    }
+                    Text(
+                        "Recording retention",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Automatically delete call recordings and AI summaries older than this.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                    ) {
+                        listOf(7 to "7d", 30 to "30d", 90 to "90d", 0 to "Keep all").forEach { (days, label) ->
+                            FilterChip(
+                                selected = handoffState.recordingRetentionDays == days,
+                                onClick = {
+                                    com.nik.voiceassistant.service.CallHandoffController.setRecordingRetentionDays(days)
+                                },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    var showContactPicker by remember { mutableStateOf(false) }
+                    val contactsPermLauncher = rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestPermission()
+                    ) { granted ->
+                        if (granted) {
+                            showContactPicker = true
+                        } else {
+                            scope.launch { snackbar.showSnackbar("Allow Contacts permission to pick contacts") }
+                        }
+                    }
+                    Text(
+                        "Exclude contacts from AI auto-answer",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Away Mode will skip ringing calls from selected contacts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context, Manifest.permission.READ_CONTACTS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) showContactPicker = true
+                            else contactsPermLauncher.launch(Manifest.permission.READ_CONTACTS)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (handoffState.excludedNumbers.isEmpty()) "Select Contacts to Exclude"
+                            else "Edit Excluded Contacts (${handoffState.excludedNumbers.size})"
+                        )
+                    }
+                    if (handoffState.excludedNumbers.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                            handoffState.excludedNumbers.sortedBy {
+                                com.nik.voiceassistant.service.CallHandoffController.getExcludedDisplayLabel(it).lowercase()
+                            }.forEach { num ->
+                                val label = com.nik.voiceassistant.service.CallHandoffController.getExcludedDisplayLabel(num)
+                                FilterChip(
+                                    selected = true,
+                                    onClick = {
+                                        com.nik.voiceassistant.service.CallHandoffController.removeExcludedNumber(num)
+                                    },
+                                    label = { Text("$label  ×") }
+                                )
+                            }
+                        }
+                    }
+                    if (showContactPicker) {
+                        com.nik.voiceassistant.ui.components.ContactMultiSelectDialog(
+                            initialExcludedNumbers = handoffState.excludedNumbers,
+                            initialExcludedLabels = handoffState.excludedLabels,
+                            onDismiss = { showContactPicker = false },
+                            onConfirm = { picked ->
+                                com.nik.voiceassistant.service.CallHandoffController.setExcludedContacts(picked)
+                                showContactPicker = false
+                            }
+                        )
+                    }
+                    Spacer(Modifier.size(Spacing.xs))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                if (micProbeRunning) return@OutlinedButton
+                                micProbeRunning = true
+                                scope.launch {
+                                    micProbeReport = viewModel.runInCallMicProbe()
+                                    micProbeRunning = false
+                                }
+                            },
+                            enabled = !micProbeRunning,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (micProbeRunning) {
+                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(Spacing.s))
+                                Text("Testing mic sources…")
+                            } else {
+                                Text("Test In-Call Mic (Moto / Device Check)")
+                            }
+                        }
+                    }
+                    Text(
+                        "Tip: Place or answer a phone call first, then tap this button during the call to verify if your device lets the app capture mic audio.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    micProbeReport?.let { report ->
+                        Spacer(Modifier.size(Spacing.xs))
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(Spacing.m), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        report.summary,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("InCallMicProbe", report.rawReport))
+                                        scope.launch { snackbar.showSnackbar("Probe report copied") }
+                                    }) {
+                                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy report")
+                                    }
+                                }
+                                SelectionContainer {
+                                    Text(
+                                        report.rawReport,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                    Text("Shizuku Direct Call Audio (Non-Root Test)", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        "Uses UID 2000 (com.android.shell) via Shizuku to test MODE_CALL_REDIRECT / USAGE_CALL_ASSISTANT uplink injection and bypass hardware AEC.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    val shizukuStatusText = buildString {
+                        append(if (shizukuState.installed) "App: Installed" else "App: Not installed")
+                        append("  •  ")
+                        append(if (shizukuState.binderAlive) "Running" else "Stopped")
+                        append("  •  ")
+                        append(if (shizukuState.permissionGranted) "Permitted" else "No perm")
+                        append("  •  ")
+                        append(if (shizukuState.serviceBound) "Shell Connected" else "Disconnected")
+                    }
+                    Text(
+                        shizukuStatusText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (shizukuState.serviceBound) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                        OutlinedButton(
+                            onClick = {
+                                ShizukuCallBridge.refreshState()
+                                if (!shizukuState.binderAlive) {
+                                    context.packageManager.getLaunchIntentForPackage(ShizukuCallBridge.SHIZUKU_PKG)?.let {
+                                        context.startActivity(it)
+                                    } ?: scope.launch { snackbar.showSnackbar("Shizuku app is not installed") }
+                                } else {
+                                    ShizukuCallBridge.bindService()
+                                }
+                            },
+                            enabled = !shizukuBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                when {
+                                    !shizukuState.binderAlive -> "Open Shizuku"
+                                    !shizukuState.permissionGranted -> "Grant & Connect"
+                                    !shizukuState.serviceBound -> "Connect Shell"
+                                    else -> "Reconnect"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (shizukuBusy) return@OutlinedButton
+                                shizukuBusy = true
+                                scope.launch {
+                                    ShizukuCallBridge.runProbe()
+                                    shizukuBusy = false
+                                }
+                            },
+                            enabled = shizukuState.serviceBound && !shizukuBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Probe HAL", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Spacer(Modifier.size(Spacing.xs))
+                    val beepStrategies = listOf(
+                        CallAudioInjectionService.STRATEGY_CALL_ASSISTANT_REDIRECT to "Redirect+Asst",
+                        CallAudioInjectionService.STRATEGY_CALL_ASSISTANT_DIRECT to "Direct Asst",
+                        CallAudioInjectionService.STRATEGY_TELEPHONY_TX_COMM to "Voice→TX",
+                        CallAudioInjectionService.STRATEGY_TELEPHONY_TX_ASSISTANT to "Asst→TX",
+                        CallAudioInjectionService.STRATEGY_CALL_ASSISTANT_WITH_TX to "Redir+TX"
+                    )
+                    beepStrategies.chunked(3).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                            row.forEach { (id, label) ->
+                                FilterChip(
+                                    selected = selectedBeepStrategy == id,
+                                    onClick = { selectedBeepStrategy = id },
+                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 40.dp)
+                                )
+                            }
+                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                    Spacer(Modifier.size(Spacing.xs))
+                    Button(
+                        onClick = {
+                            if (shizukuBusy) return@Button
+                            shizukuBusy = true
+                            scope.launch {
+                                val res = ShizukuCallBridge.playTestBeep(selectedBeepStrategy, freqHz = 660, durationMs = 3000)
+                                shizukuBusy = false
+                                snackbar.showSnackbar(res.take(120))
+                            }
+                        },
+                        enabled = shizukuState.serviceBound && !shizukuBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (shizukuBusy) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(Spacing.s))
+                            Text("Running Shizuku audio test…")
+                        } else {
+                            Text("Play 3s Test Beep to Caller")
+                        }
+                    }
+                    if (shizukuState.lastOutput.isNotBlank()) {
+                        Spacer(Modifier.size(Spacing.xs))
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(Spacing.m), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Shizuku Audio Output", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                                    IconButton(onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("ShizukuCallAudio", shizukuState.lastOutput))
+                                        scope.launch { snackbar.showSnackbar("Shizuku output copied") }
+                                    }) {
+                                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy output")
+                                    }
+                                }
+                                SelectionContainer {
+                                    Text(shizukuState.lastOutput, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
                     SwitchRow(
                         "Silent Automations", silentAutomations, { viewModel.setSilentAutomations(it) },
                         description = "Background automations (notifications, broadcasts, conditions) run without activating the mic or speaking a reply — they just act and finish quietly."
+                    )
+                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                    Text("Local Webhook Server (Port ${com.nik.voiceassistant.service.WebhookServer.PORT})", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        when {
+                            webhookRunning -> {
+                                val ip = com.nik.voiceassistant.service.WebhookServer.localAddress(context)
+                                if (ip != null) "Running on http://$ip:${com.nik.voiceassistant.service.WebhookServer.PORT}/webhook/<path>"
+                                else "Running on port ${com.nik.voiceassistant.service.WebhookServer.PORT}"
+                            }
+                            webhookEnabled -> "Enabled — waiting for service start"
+                            else -> "Disabled (recommended for security when not using LAN webhooks)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    SwitchRow(
+                        "Enable Webhook Server",
+                        webhookEnabled,
+                        { com.nik.voiceassistant.service.WebhookServer.setEnabled(context, it) },
+                        description = "Allows devices on the same Wi-Fi/Tailscale network to trigger Webhook macros over local HTTP."
+                    )
+                    SwitchRow(
+                        "Require secret token",
+                        webhookRequireSecret,
+                        { com.nik.voiceassistant.service.WebhookServer.setRequireSecret(context, it) },
+                        description = "Rejects any webhook macro with a blank secret (403 Forbidden) to prevent unauthorized LAN triggers."
                     )
                 }
             }

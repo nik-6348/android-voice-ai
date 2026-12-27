@@ -48,6 +48,8 @@ class DeviceToolExecutor(
     private val userText: () -> String = { "" },
     // research: a question -> an answer found on the web, or null on failure (blocking)
     private val research: ((String) -> String?)? = null,
+    // webSearch: a search query -> structured { query, answer?, results } map (blocking)
+    private val webSearch: ((String) -> Map<String, Any?>)? = null,
     // planEngine: drives PlanStep state transitions for the current goal
     val planEngine: PlanEngine = PlanEngine(),
     private val onReviewApproved: (String) -> Unit = {}
@@ -489,20 +491,14 @@ class DeviceToolExecutor(
     private val passiveTools = setOf(
         "update_plan", "complete_step", "read_screen", "look_at_screen", "list_apps",
         "find_contact", "list_recent_messages", "list_automations",
+        "web_search", "research", "get_time", "show_choices",
+        "create_automation", "edit_automation", "delete_automation",
         "end_conversation", "wait"
     )
 
     override fun execute(toolName: String, arguments: Map<String, Any?>?, trusted: Boolean): Map<String, Any?> = actionLock.withLock {
         // Arguments can hold message text and numbers: only the tool name is logged
         Log.i(TAG, "Executing tool: $toolName")
-        // Auto-start a 1-step plan when acting without an existing plan
-        if (toolName !in passiveTools) {
-            val current = planEngine.plan.value
-            if (current == null || current.status in setOf("done", "failed")) {
-                val userGoal = userText().lines().lastOrNull { it.isNotBlank() }?.trim() ?: toolName
-                planEngine.start(userGoal, listOf(PlanStep("s1", userGoal)))
-            }
-        }
         val result = run(toolName, arguments.orEmpty(), trusted)
         val checked = withProgressCheck(toolName, arguments.orEmpty(), result)
 
@@ -727,6 +723,8 @@ class DeviceToolExecutor(
                 }
 
                 "research" -> research(str("question") ?: "")
+
+                "web_search" -> webSearch?.invoke(str("query") ?: "") ?: mapOf("error" to "Web search isn't available")
 
                 "search_settings" -> if (agent == null) mapOf("error" to AGENT_OFF) else searchSettings(agent, str("query") ?: "")
 

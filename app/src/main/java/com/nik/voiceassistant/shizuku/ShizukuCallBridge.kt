@@ -1,0 +1,374 @@
+package com.nik.voiceassistant.shizuku
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.IBinder
+import android.util.Log
+import com.nik.voiceassistant.BuildConfig
+import com.nik.voiceassistant.ICallAudioInjectionService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
+
+/**
+ * Client-side manager for Shizuku's UID 2000 CallAudioInjectionService.
+ * Lets Settings (and later VoiceSession) probe and test non-root direct call audio injection
+ * on devices where hardware AEC blocks speakerphone acoustic coupling (e.g., Moto Edge 50 Fusion).
+ */
+object ShizukuCallBridge {
+    private const val TAG = "ShizukuCallBridge"
+    private const val REQ_CODE = 4201
+    const val SHIZUKU_PKG = "moe.shizuku.privileged.api"
+    /** Verified working non-root uplink strategy on Moto Edge 50 Fusion (opens IN_CALL_MUSIC / PAL_STREAM_VOICE_CALL_MUSIC). */
+    const val STRATEGY_IN_CALL_MUSIC = CallAudioInjectionService.STRATEGY_TELEPHONY_TX_COMM
+    const val SOURCE_VOICE_DOWNLINK = 3
+    const val SOURCE_VOICE_CALL = 4
+    private const val GEMINI_OUT_RATE = 24000
+    private const val DOWNLINK_RATE = 16000
+
+    data class BridgeState(
+        val installed: Boolean = false,
+        val binderAlive: Boolean = false,
+        val permissionGranted: Boolean = false,
+        val serviceBound: Boolean = false,
+        val lastOutput: String = ""
+    )
+
+    private val _state = MutableStateFlow(BridgeState())
+    val state: StateFlow<BridgeState> = _state.asStateFlow()
+
+    @Volatile private var service: ICallAudioInjectionService? = null
+    private var appContext: Context? = null
+    private var listenersRegistered = false
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        Log.i(TAG, "Shizuku binder received")
+        refreshState()
+        if (_state.value.binderAlive && _state.value.permissionGranted && !_state.value.serviceBound) {
+            bindService()
+        }
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        Log.w(TAG, "Shizuku binder dead")
+        service = null
+        refreshState()
+    }
+
+    private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == REQ_CODE) {
+            val granted = grantResult == PackageManager.PERMISSION_GRANTED
+            Log.i(TAG, "Shizuku permission result: granted=$granted")
+            refreshState()
+            if (granted) bindService()
+        }
+    }
+
+    private val serviceArgs by lazy {
+        val ctx = appContext ?: error("ShizukuCallBridge not initialized")
+        Shizuku.UserServiceArgs(ComponentName(ctx.packageName, CallAudioInjectionService::class.java.name))
+            .daemon(false)
+            .processNameSuffix("call_audio_svc")
+            .debuggable(BuildConfig.DEBUG)
+            .version(BuildConfig.VERSION_CODE)
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            if (binder != null && binder.pingBinder()) {
+                service = ICallAudioInjectionService.Stub.asInterface(binder)
+                Log.i(TAG, "CallAudioInjectionService connected")
+                val status = runCatching { service?.status }.getOrNull().orEmpty()
+                _state.value = _state.value.copy(serviceBound = true, lastOutput = status)
+            }
+            refreshState()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            Log.w(TAG, "CallAudioInjectionService disconnected")
+            service = null
+            refreshState()
+        }
+    }
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        if (!listenersRegistered) {
+            listenersRegistered = true
+            runCatching {
+                Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+                Shizuku.addBinderDeadListener(binderDeadListener)
+                Shizuku.addRequestPermissionResultListener(permissionListener)
+            }.onFailure {
+                Log.w(TAG, "Failed registering Shizuku listeners: ${it.message}")
+            }
+        }
+        refreshState()
+    }
+
+    fun refreshState() {
+        val ctx = appContext
+        val installed = if (ctx != null) {
+            runCatching {
+                ctx.packageManager.getPackageInfo(SHIZUKU_PKG, 0)
+                true
+            }.getOrDefault(false)
+        } else false
+
+        val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val granted = if (alive) {
+            runCatching {
+                !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+        } else false
+
+        val bound = service?.asBinder()?.pingBinder() == true
+        if (!bound) service = null
+
+        _state.value = _state.value.copy(
+            installed = installed,
+            binderAlive = alive,
+            permissionGranted = granted,
+            serviceBound = bound
+        )
+    }
+
+    fun requestPermission() {
+        refreshState()
+        if (!_state.value.binderAlive) {
+            _state.value = _state.value.copy(lastOutput = "Shizuku is not running. Start Shizuku via Wireless Debugging (or ADB) first.")
+            return
+        }
+        runCatching {
+            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                refreshState()
+                bindService()
+            } else {
+                Shizuku.requestPermission(REQ_CODE)
+            }
+        }.onFailure {
+            _state.value = _state.value.copy(lastOutput = "Permission request failed: ${it.message}")
+        }
+    }
+
+    fun bindService() {
+        refreshState()
+        val s = _state.value
+        if (!s.binderAlive) {
+            _state.value = s.copy(lastOutput = "Shizuku binder not alive. Open Shizuku and start it.")
+            return
+        }
+        if (!s.permissionGranted) {
+            requestPermission()
+            return
+        }
+        runCatching {
+            Shizuku.bindUserService(serviceArgs, serviceConnection)
+            _state.value = _state.value.copy(lastOutput = "Binding shell audio service…")
+        }.onFailure {
+            _state.value = _state.value.copy(lastOutput = "bindUserService failed: ${it.message}")
+        }
+    }
+
+    fun unbindService() {
+        runCatching {
+            Shizuku.unbindUserService(serviceArgs, serviceConnection, true)
+        }
+        service = null
+        refreshState()
+    }
+
+    suspend fun runProbe(): String = withContext(Dispatchers.IO) {
+        val svc = service ?: return@withContext "Service not bound. Tap 'Connect Shell Service' first."
+        val out = runCatching { svc.probeCapabilities() }
+            .getOrElse { "Probe error: ${it.javaClass.simpleName}: ${it.message}" }
+        Log.i(TAG, "\n$out")
+        _state.value = _state.value.copy(lastOutput = out)
+        out
+    }
+
+    suspend fun playTestBeep(strategy: Int, freqHz: Int = 660, durationMs: Int = 2500): String =
+        withContext(Dispatchers.IO) {
+            val svc = service ?: return@withContext "Service not bound. Tap 'Connect Shell Service' first."
+            val out = runCatching { svc.playTestBeep(freqHz, durationMs, strategy) }
+                .getOrElse { "Beep error: ${it.javaClass.simpleName}: ${it.message}" }
+            Log.i(TAG, out)
+            _state.value = _state.value.copy(lastOutput = out)
+            out
+        }
+
+    @Volatile private var activeUplinkRate: Int = GEMINI_OUT_RATE
+    @Volatile private var activeDownlinkSource: Int = -1
+    @Volatile private var uplinkActive: Boolean = false
+    @Volatile private var downlinkActive: Boolean = false
+
+    fun getBoundService(): ICallAudioInjectionService? =
+        service?.takeIf { runCatching { it.asBinder().pingBinder() }.getOrDefault(false) }
+
+    fun isReady(): Boolean = getBoundService() != null
+
+    /**
+     * Ensures the Shizuku shell UserService is bound (useful after app reinstall / process restart
+     * when a call arrives before MainActivity is opened).
+     */
+    suspend fun ensureBound(timeoutMs: Long = 3000L): Boolean {
+        if (isReady()) return true
+        refreshState()
+        val s = _state.value
+        if (!s.binderAlive || !s.permissionGranted) return false
+        bindService()
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isReady()) return true
+            kotlinx.coroutines.delay(100L)
+        }
+        return isReady()
+    }
+
+    /**
+     * Starts Shizuku IN_CALL_MUSIC uplink (USAGE_VOICE_COMMUNICATION -> TELEPHONY_TX)
+     * in MODE_IN_CALL. Tries Gemini's native 24kHz first, then falls back to 16kHz with resampling.
+     */
+    fun startCallUplink(strategy: Int = STRATEGY_IN_CALL_MUSIC): Boolean {
+        val svc = getBoundService() ?: return false
+        for (rate in listOf(GEMINI_OUT_RATE, DOWNLINK_RATE)) {
+            val ok = runCatching { svc.startUplink(rate, strategy) }.getOrDefault(false)
+            if (ok) {
+                activeUplinkRate = rate
+                uplinkActive = true
+                Log.i(TAG, "Direct call uplink started (strategy=$strategy, rate=$rate)")
+                return true
+            }
+        }
+        uplinkActive = false
+        Log.w(TAG, "Failed to start direct call uplink (strategy=$strategy)")
+        return false
+    }
+
+    /** Writes 24kHz 16-bit mono PCM from Gemini into the active Shizuku IN_CALL_MUSIC uplink. */
+    fun writeCallUplinkPcm24k(data: ByteArray, offset: Int, length: Int): Int {
+        val svc = getBoundService() ?: return -1
+        if (!uplinkActive || length <= 0) return -1
+        return runCatching {
+            val payload = if (activeUplinkRate == GEMINI_OUT_RATE) {
+                if (offset == 0 && length == data.size) data else data.copyOfRange(offset, offset + length)
+            } else {
+                resamplePcm16Mono(data, offset, length, GEMINI_OUT_RATE, activeUplinkRate)
+            }
+            if (payload.isEmpty()) return@runCatching 0
+            // Keep Binder transactions modest for low latency and stability
+            val chunkMax = 4096
+            var pos = 0
+            var totalWritten = 0
+            while (pos < payload.size) {
+                val len = minOf(chunkMax, payload.size - pos)
+                val slice = if (pos == 0 && len == payload.size) payload else payload.copyOfRange(pos, pos + len)
+                val w = svc.writeUplinkPcm(slice, 0, slice.size)
+                if (w < 0) return@runCatching w
+                totalWritten += w
+                pos += len
+            }
+            if (activeUplinkRate == GEMINI_OUT_RATE) totalWritten else length
+        }.getOrElse {
+            Log.w(TAG, "writeCallUplinkPcm24k error: ${it.message}")
+            -1
+        }
+    }
+
+    /**
+     * Starts caller downlink capture at 16kHz mono PCM.
+     * Prefers VOICE_DOWNLINK (caller-only, enables clean full-duplex barge-in);
+     * falls back to VOICE_CALL (mixed TX+RX) if downlink is unavailable.
+     * Returns the chosen source (3 or 4), or -1 on failure.
+     */
+    fun startCallDownlink(sampleRate: Int = DOWNLINK_RATE): Int {
+        val svc = getBoundService() ?: return -1
+        for (src in listOf(SOURCE_VOICE_DOWNLINK, SOURCE_VOICE_CALL)) {
+            val ok = runCatching { svc.startDownlink(sampleRate, src) }.getOrDefault(false)
+            if (ok) {
+                activeDownlinkSource = src
+                downlinkActive = true
+                Log.i(TAG, "Direct call downlink started (source=$src, rate=$sampleRate)")
+                return src
+            }
+        }
+        activeDownlinkSource = -1
+        downlinkActive = false
+        Log.w(TAG, "Failed to start direct call downlink")
+        return -1
+    }
+
+    fun readCallDownlinkPcm(maxBytes: Int = 1024): ByteArray {
+        val svc = getBoundService() ?: return ByteArray(0)
+        if (!downlinkActive) return ByteArray(0)
+        return runCatching { svc.readDownlinkPcm(maxBytes) }.getOrDefault(ByteArray(0))
+    }
+
+    fun activeDownlinkSource(): Int = activeDownlinkSource
+
+    fun stopCallStreams() {
+        val svc = getBoundService()
+        if (uplinkActive || downlinkActive) {
+            Log.i(TAG, "Stopping direct call streams (uplink=$uplinkActive, downlink=$downlinkActive)")
+        }
+        uplinkActive = false
+        downlinkActive = false
+        activeDownlinkSource = -1
+        if (svc != null) {
+            runCatching { svc.stopUplink() }
+            runCatching { svc.stopDownlink() }
+        }
+    }
+
+    fun acceptRingingCall(): Boolean {
+        val svc = getBoundService() ?: return false
+        return runCatching { svc.acceptRingingCall() }
+            .onFailure { Log.w(TAG, "acceptRingingCall error: ${it.message}") }
+            .getOrDefault(false)
+    }
+
+    fun endCall(): Boolean {
+        val svc = getBoundService() ?: return false
+        return runCatching { svc.endCall() }
+            .onFailure { Log.w(TAG, "endCall error: ${it.message}") }
+            .getOrDefault(false)
+    }
+
+    fun getCallState(): Int {
+        val svc = getBoundService() ?: return 0
+        return runCatching { svc.callState }.getOrDefault(0)
+    }
+
+    /** Simple linear resampler for 16-bit signed mono PCM (used only if 24kHz uplink fails). */
+    private fun resamplePcm16Mono(
+        src: ByteArray,
+        offset: Int,
+        length: Int,
+        inRate: Int,
+        outRate: Int
+    ): ByteArray {
+        val inSamples = length / 2
+        if (inSamples <= 0 || inRate <= 0 || outRate <= 0) return ByteArray(0)
+        if (inRate == outRate) return src.copyOfRange(offset, offset + inSamples * 2)
+        val outSamples = maxOf(1, ((inSamples.toLong() * outRate) / inRate).toInt())
+        val out = ByteArray(outSamples * 2)
+        val ratio = inRate.toDouble() / outRate.toDouble()
+        for (i in 0 until outSamples) {
+            val pos = i * ratio
+            val idx = pos.toInt().coerceIn(0, inSamples - 1)
+            val next = minOf(idx + 1, inSamples - 1)
+            val frac = pos - idx
+            val s0 = ((src[offset + idx * 2].toInt() and 0xFF) or (src[offset + idx * 2 + 1].toInt() shl 8)).toShort().toDouble()
+            val s1 = ((src[offset + next * 2].toInt() and 0xFF) or (src[offset + next * 2 + 1].toInt() shl 8)).toShort().toDouble()
+            val sample = (s0 + (s1 - s0) * frac).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            out[i * 2] = (sample and 0xFF).toByte()
+            out[i * 2 + 1] = ((sample shr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+}

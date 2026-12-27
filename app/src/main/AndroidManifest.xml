@@ -35,6 +35,8 @@
 
     <!-- "Call X": place the call directly (make_call tool), not just open the dialer -->
     <uses-permission android:name="android.permission.CALL_PHONE" />
+    <!-- Optional fallback to answer ringing calls if Shizuku binder is disconnected -->
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
     <!-- Headless SMS sending & reading: send/read SMS messages and react to incoming SMS triggers -->
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
@@ -91,10 +93,13 @@
         <intent>
             <action android:name="com.android.settings.action.SETTINGS_SEARCH" />
         </intent>
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <!-- Screen Overlay / Draw over other apps (floating assistant UI & status) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Shizuku non-root privileged API (UID 2000 shell) for call audio routing tests -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <application
         android:allowBackup="false"
@@ -133,6 +138,22 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- Clean full-screen live call & post-call AI summary / recording player -->
+        <activity
+            android:name=".ui.PostCallSummaryActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.NikVoiceAssistant" />
+
+        <!-- Browse, filter, and delete all call recordings & AI summaries -->
+        <activity
+            android:name=".ui.CallHistoryActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.NikVoiceAssistant" />
 
         <service
             android:name=".service.VoiceAssistantService"
@@ -176,6 +197,11 @@
             android:name=".service.ScheduledMacroReceiver"
             android:exported="false" />
 
+        <!-- Notification actions for Send to Shiv / Take Over / Resume / End Call -->
+        <receiver
+            android:name=".service.CallHandoffActionReceiver"
+            android:exported="false" />
+
         <!-- Fires a Condition-trigger macro's periodic check at its polled interval -->
         <receiver
             android:name=".service.ConditionPollingReceiver"
@@ -196,6 +222,15 @@
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
+
+        <!-- Required by Shizuku SDK to receive binder from Shizuku manager -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
     </application>
 

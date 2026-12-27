@@ -1,0 +1,766 @@
+package com.nik.voiceassistant.service
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.nik.voiceassistant.MainActivity
+import com.nik.voiceassistant.R
+import com.nik.voiceassistant.VoiceSession
+import com.nik.voiceassistant.data.call.CallSummaryRecord
+import com.nik.voiceassistant.shizuku.ShizukuCallBridge
+import com.nik.voiceassistant.ui.PostCallSummaryActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Coordinates the "Send to Shiv" call handoff lifecycle:
+ * - Watches incoming/outgoing phone calls (RINGING / OFFHOOK / IDLE)
+ * - Offers a floating "Send to Shiv" pill + notification actions
+ * - Supports Away Mode (auto-answer ringing calls after N seconds)
+ * - Supports Live Watch, Take Over, Resume, Whisper, and End Call
+ * - Records call audio locally, generates AI Post-Call Summary (category, tags, action items),
+ *   and opens PostCallSummaryActivity when a Shiv-handled call ends
+ */
+object CallHandoffController {
+    private const val TAG = "CallHandoffCtrl"
+    private const val PREFS_NAME = "voice_assistant_settings"
+    private const val PREF_AWAY_MODE = "call_away_mode"
+    private const val PREF_AUTO_ANSWER_SEC = "call_auto_answer_sec"
+    private const val PREF_CALL_GREETING = "call_greeting_note"
+    private const val PREF_OWNER_NAME = "call_owner_name"
+    private const val PREF_MUTE_USER_MIC = "call_mute_user_mic"
+    private const val PREF_CALL_INITIAL_LANG = "call_initial_language"
+    private const val PREF_CALL_AUTO_MATCH_LANG = "call_auto_match_language"
+    private const val PREF_WAIT_FOR_HELLO = "call_wait_for_hello"
+    private const val PREF_NEVER_SHARE_NUMBER = "call_never_share_number"
+    private const val PREF_BLOCK_SENSITIVE_CALLS = "call_block_sensitive_calls"
+    private const val PREF_AUTO_DISCONNECT = "call_auto_disconnect"
+    private const val PREF_MAX_DURATION_MIN = "call_max_duration_min"
+    private const val PREF_EXCLUDED_NUMBERS = "call_excluded_numbers"
+    private const val PREF_EXCLUDED_LABELS = "call_excluded_labels"
+    private const val PREF_RECORDING_RETENTION_DAYS = "call_recording_retention_days"
+    private const val DEFAULT_OWNER_NAME = "Nikhil"
+
+    private const val CHANNEL_CALL_HANDOFF = "call_handoff_channel"
+    private const val NOTIF_CALL_ACTIVE = 4301
+    private const val NOTIF_CALL_SUMMARY = 4302
+
+    const val ACTION_SEND_TO_SHIV = "com.nik.voiceassistant.call.SEND_TO_SHIV"
+    const val ACTION_TAKE_OVER = "com.nik.voiceassistant.call.TAKE_OVER"
+    const val ACTION_RESUME_SHIV = "com.nik.voiceassistant.call.RESUME_SHIV"
+    const val ACTION_END_CALL = "com.nik.voiceassistant.call.END_CALL"
+
+    enum class Phase {
+        IDLE,
+        RINGING,
+        USER_CALL,
+        SHIV_ACTIVE,
+        SHIV_PAUSED
+    }
+
+    enum class CallLanguage(val key: String, val label: String) {
+        ENGLISH("english", "English"),
+        HINDI("hindi", "Hindi"),
+        HINGLISH("hinglish", "Hinglish");
+
+        companion object {
+            fun fromKey(key: String?): CallLanguage =
+                entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: ENGLISH
+        }
+    }
+
+    data class HandoffState(
+        val phase: Phase = Phase.IDLE,
+        val callerNumber: String? = null,
+        val callerName: String? = null,
+        val isIncoming: Boolean = false,
+        val callStartedAtMs: Long = 0L,
+        val autoAnswerRemainingSec: Int = 0,
+        val muteUserMic: Boolean = true,
+        val awayMode: Boolean = false,
+        val autoAnswerDelaySec: Int = 12,
+        val ownerName: String = DEFAULT_OWNER_NAME,
+        val initialLanguage: CallLanguage = CallLanguage.ENGLISH,
+        val autoMatchLanguage: Boolean = true,
+        val waitForCallerHello: Boolean = true,
+        val neverShareNumber: Boolean = true,
+        val blockSensitiveCalls: Boolean = true,
+        val autoDisconnect: Boolean = true,
+        val maxCallDurationMin: Int = 5,
+        val excludedNumbers: Set<String> = emptySet(),
+        val excludedLabels: Map<String, String> = emptyMap(),
+        val recordingRetentionDays: Int = 30,
+        val sensitiveWarning: String = "",
+        val statusNote: String = ""
+    ) {
+        val callerLabel: String
+            get() = when {
+                !callerName.isNullOrBlank() -> callerName
+                !callerNumber.isNullOrBlank() -> callerNumber
+                isIncoming -> "Incoming call"
+                else -> "Active call"
+            }
+
+        val inCall: Boolean get() = phase != Phase.IDLE
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val _state = MutableStateFlow(HandoffState())
+    val state: StateFlow<HandoffState> = _state.asStateFlow()
+
+    private val _fullScreenVisible = MutableStateFlow(false)
+    val fullScreenVisible: StateFlow<Boolean> = _fullScreenVisible.asStateFlow()
+
+    fun setFullScreenVisible(visible: Boolean) {
+        _fullScreenVisible.value = visible
+    }
+
+    @Volatile private var appContext: Context? = null
+    @Volatile private var initialized = false
+    @Volatile private var shivHandledThisCall = false
+    @Volatile private var answeringNow = false
+    private var autoAnswerJob: Job? = null
+
+    fun init(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        if (initialized) return
+        initialized = true
+        createNotificationChannel(app)
+        ShizukuCallBridge.init(app)
+
+        val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        _state.value = _state.value.copy(
+            awayMode = prefs.getBoolean(PREF_AWAY_MODE, false),
+            autoAnswerDelaySec = prefs.getInt(PREF_AUTO_ANSWER_SEC, 12).coerceIn(3, 45),
+            muteUserMic = prefs.getBoolean(PREF_MUTE_USER_MIC, true),
+            ownerName = prefs.getString(PREF_OWNER_NAME, DEFAULT_OWNER_NAME)?.ifBlank { DEFAULT_OWNER_NAME } ?: DEFAULT_OWNER_NAME,
+            initialLanguage = CallLanguage.fromKey(prefs.getString(PREF_CALL_INITIAL_LANG, CallLanguage.ENGLISH.key)),
+            autoMatchLanguage = prefs.getBoolean(PREF_CALL_AUTO_MATCH_LANG, true),
+            waitForCallerHello = prefs.getBoolean(PREF_WAIT_FOR_HELLO, true),
+            neverShareNumber = prefs.getBoolean(PREF_NEVER_SHARE_NUMBER, true),
+            blockSensitiveCalls = prefs.getBoolean(PREF_BLOCK_SENSITIVE_CALLS, true),
+            autoDisconnect = prefs.getBoolean(PREF_AUTO_DISCONNECT, true),
+            maxCallDurationMin = prefs.getInt(PREF_MAX_DURATION_MIN, 5).coerceIn(1, 30),
+            excludedNumbers = prefs.getStringSet(PREF_EXCLUDED_NUMBERS, emptySet())?.toSet() ?: emptySet(),
+            excludedLabels = loadExcludedLabels(prefs),
+            recordingRetentionDays = prefs.getInt(PREF_RECORDING_RETENTION_DAYS, 30).coerceAtLeast(0)
+        )
+
+        val retention = _state.value.recordingRetentionDays
+        if (retention > 0) {
+            scope.launch(Dispatchers.IO) {
+                com.nik.voiceassistant.data.call.CallSummaryStore.pruneOlderThan(app, retention)
+            }
+        }
+
+        CallTriggerMonitor.onCallStateChanged = { callState, number, contactName ->
+            onTelephonyStateChanged(app, callState, number, contactName)
+        }
+        CallTriggerMonitor.start(app)
+        Log.i(TAG, "CallHandoffController initialized (awayMode=${_state.value.awayMode})")
+    }
+
+    fun setAwayMode(enabled: Boolean) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_AWAY_MODE, enabled).apply()
+        _state.value = _state.value.copy(awayMode = enabled)
+        if (!enabled) cancelAutoAnswer()
+    }
+
+    fun setAutoAnswerDelaySec(seconds: Int) {
+        val ctx = appContext ?: return
+        val clamped = seconds.coerceIn(3, 45)
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(PREF_AUTO_ANSWER_SEC, clamped).apply()
+        _state.value = _state.value.copy(autoAnswerDelaySec = clamped)
+    }
+
+    fun setCallGreetingNote(note: String) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(PREF_CALL_GREETING, note.trim()).apply()
+    }
+
+    fun getCallGreetingNote(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(PREF_CALL_GREETING, "").orEmpty()
+    }
+
+    fun setOwnerName(name: String) {
+        val ctx = appContext ?: return
+        val clean = name.trim().take(32)
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(PREF_OWNER_NAME, clean).apply()
+        _state.value = _state.value.copy(ownerName = clean.ifBlank { DEFAULT_OWNER_NAME })
+    }
+
+    fun getOwnerName(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(PREF_OWNER_NAME, DEFAULT_OWNER_NAME)?.ifBlank { DEFAULT_OWNER_NAME } ?: DEFAULT_OWNER_NAME
+    }
+
+    fun setMuteUserMic(enabled: Boolean) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_MUTE_USER_MIC, enabled).apply()
+        _state.value = _state.value.copy(muteUserMic = enabled)
+        if (_state.value.phase == Phase.SHIV_ACTIVE) {
+            VoiceSession.get(ctx).setCallUserMicMuted(enabled)
+        }
+    }
+
+    fun toggleMuteUserMic() = setMuteUserMic(!_state.value.muteUserMic)
+
+    fun setInitialLanguage(language: CallLanguage) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(PREF_CALL_INITIAL_LANG, language.key).apply()
+        _state.value = _state.value.copy(initialLanguage = language)
+    }
+
+    fun setAutoMatchLanguage(enabled: Boolean) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_CALL_AUTO_MATCH_LANG, enabled).apply()
+        _state.value = _state.value.copy(autoMatchLanguage = enabled)
+    }
+
+    fun setWaitForCallerHello(enabled: Boolean) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_WAIT_FOR_HELLO, enabled).apply()
+        _state.value = _state.value.copy(waitForCallerHello = enabled)
+    }
+
+    fun setNeverShareNumber(enabled: Boolean) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_NEVER_SHARE_NUMBER, enabled).apply()
+        _state.value = _state.value.copy(neverShareNumber = enabled)
+    }
+
+    fun setBlockSensitiveCalls(enabled: Boolean) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_BLOCK_SENSITIVE_CALLS, enabled).apply()
+        _state.value = _state.value.copy(blockSensitiveCalls = enabled)
+    }
+
+    fun setAutoDisconnect(enabled: Boolean) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_AUTO_DISCONNECT, enabled).apply()
+        _state.value = _state.value.copy(autoDisconnect = enabled)
+    }
+
+    fun setMaxCallDurationMin(minutes: Int) {
+        val ctx = appContext ?: return
+        val clamped = minutes.coerceIn(1, 30)
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(PREF_MAX_DURATION_MIN, clamped).apply()
+        _state.value = _state.value.copy(maxCallDurationMin = clamped)
+    }
+
+    fun normalizePhoneKey(raw: String): String {
+        val digits = raw.filter { it.isDigit() }
+        return if (digits.length > 10) digits.takeLast(10) else digits
+    }
+
+    fun isNumberExcluded(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        val key = normalizePhoneKey(raw)
+        if (key.isEmpty()) return false
+        return _state.value.excludedNumbers.any { saved ->
+            val savedKey = normalizePhoneKey(saved)
+            savedKey.isNotEmpty() && (savedKey == key || key.endsWith(savedKey) || savedKey.endsWith(key))
+        }
+    }
+
+    private fun loadExcludedLabels(prefs: android.content.SharedPreferences): Map<String, String> {
+        val raw = prefs.getString(PREF_EXCLUDED_LABELS, null).orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = org.json.JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k ->
+                    val v = obj.optString(k).trim()
+                    if (v.isNotEmpty()) put(k, v)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveExcludedLabels(prefs: android.content.SharedPreferences, labels: Map<String, String>) {
+        val obj = org.json.JSONObject()
+        labels.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString(PREF_EXCLUDED_LABELS, obj.toString()).apply()
+    }
+
+    fun getExcludedDisplayLabel(rawNumber: String): String {
+        val key = normalizePhoneKey(rawNumber)
+        return _state.value.excludedLabels[key]?.takeIf { it.isNotBlank() } ?: rawNumber
+    }
+
+    /** Replaces/updates excluded list from multi-select contacts (list of phoneNumber to displayName). */
+    fun setExcludedContacts(entries: List<Pair<String, String>>) {
+        val ctx = appContext ?: return
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val nums = mutableSetOf<String>()
+        val labels = mutableMapOf<String, String>()
+        for ((num, name) in entries) {
+            val cleanNum = num.trim()
+            val key = normalizePhoneKey(cleanNum)
+            if (key.length < 3) continue
+            if (nums.none { normalizePhoneKey(it) == key }) {
+                nums.add(cleanNum)
+            }
+            if (name.isNotBlank()) {
+                labels[key] = name.trim()
+            }
+        }
+        prefs.edit().putStringSet(PREF_EXCLUDED_NUMBERS, nums).apply()
+        saveExcludedLabels(prefs, labels)
+        _state.value = _state.value.copy(excludedNumbers = nums, excludedLabels = labels)
+    }
+
+    fun addExcludedNumber(raw: String, label: String = ""): Boolean {
+        val ctx = appContext ?: return false
+        val cleaned = raw.trim()
+        val key = normalizePhoneKey(cleaned)
+        if (key.length < 3) return false
+        val current = _state.value.excludedNumbers
+        val nextNums = if (current.any { normalizePhoneKey(it) == key }) current else current + cleaned
+        val nextLabels = if (label.isNotBlank()) {
+            _state.value.excludedLabels + (key to label.trim())
+        } else {
+            _state.value.excludedLabels
+        }
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putStringSet(PREF_EXCLUDED_NUMBERS, nextNums).apply()
+        saveExcludedLabels(prefs, nextLabels)
+        _state.value = _state.value.copy(excludedNumbers = nextNums, excludedLabels = nextLabels)
+        return true
+    }
+
+    fun removeExcludedNumber(raw: String) {
+        val ctx = appContext ?: return
+        val targetKey = normalizePhoneKey(raw)
+        val updated = _state.value.excludedNumbers.filterNot {
+            it == raw || (targetKey.isNotEmpty() && normalizePhoneKey(it) == targetKey)
+        }.toSet()
+        val updatedLabels = _state.value.excludedLabels.filterKeys { it != targetKey }
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putStringSet(PREF_EXCLUDED_NUMBERS, updated).apply()
+        saveExcludedLabels(prefs, updatedLabels)
+        _state.value = _state.value.copy(excludedNumbers = updated, excludedLabels = updatedLabels)
+    }
+
+    fun setRecordingRetentionDays(days: Int) {
+        val ctx = appContext ?: return
+        val safe = days.coerceAtLeast(0)
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(PREF_RECORDING_RETENTION_DAYS, safe).apply()
+        _state.value = _state.value.copy(recordingRetentionDays = safe)
+        if (safe > 0) {
+            scope.launch(Dispatchers.IO) {
+                com.nik.voiceassistant.data.call.CallSummaryStore.pruneOlderThan(ctx, safe)
+            }
+        }
+    }
+
+    fun updateStatusNote(note: String) {
+        val cur = _state.value
+        if (!cur.inCall) return
+        _state.value = cur.copy(statusNote = note)
+        appContext?.let { updateNotification(it) }
+    }
+
+    fun reportSensitiveCallWarning(message: String) {
+        val cur = _state.value
+        if (!cur.inCall) return
+        val nextPhase = if (cur.phase == Phase.SHIV_ACTIVE) Phase.SHIV_PAUSED else cur.phase
+        _state.value = cur.copy(
+            phase = nextPhase,
+            sensitiveWarning = message,
+            statusNote = "Sensitive call — Shiv paused"
+        )
+        appContext?.let { updateNotification(it) }
+    }
+
+    fun openLiveFullScreen(context: Context) {
+        runCatching {
+            context.startActivity(
+                Intent(context, PostCallSummaryActivity::class.java)
+                    .putExtra(PostCallSummaryActivity.EXTRA_LIVE_MODE, true)
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+            )
+        }.onFailure { Log.w(TAG, "Failed to open live full-screen call view: ${it.message}") }
+    }
+
+    fun openSummary(context: Context, summaryId: String) {
+        runCatching {
+            context.startActivity(
+                Intent(context, PostCallSummaryActivity::class.java)
+                    .putExtra(PostCallSummaryActivity.EXTRA_SUMMARY_ID, summaryId)
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+            )
+        }.onFailure { Log.w(TAG, "Failed to open post-call summary: ${it.message}") }
+    }
+
+    fun handleNotificationAction(context: Context, action: String) {
+        init(context)
+        when (action) {
+            ACTION_SEND_TO_SHIV -> sendToShiv()
+            ACTION_TAKE_OVER -> takeOver()
+            ACTION_RESUME_SHIV -> resumeShiv()
+            ACTION_END_CALL -> endCall()
+        }
+    }
+
+    private fun onTelephonyStateChanged(
+        context: Context,
+        callState: Int,
+        number: String?,
+        contactName: String?
+    ) {
+        when (callState) {
+            TelephonyManager.CALL_STATE_RINGING -> {
+                val cur = _state.value
+                val alreadyRinging = cur.phase == Phase.RINGING
+                if (!alreadyRinging) shivHandledThisCall = false
+                val effectiveNumber = number ?: cur.callerNumber
+                val excluded = isNumberExcluded(effectiveNumber)
+                _state.value = cur.copy(
+                    phase = Phase.RINGING,
+                    callerNumber = effectiveNumber,
+                    callerName = contactName ?: cur.callerName,
+                    isIncoming = true,
+                    statusNote = when {
+                        excluded -> "Excluded from AI"
+                        alreadyRinging -> cur.statusNote
+                        cur.awayMode -> "Auto-answer in ${cur.autoAnswerDelaySec}s"
+                        else -> "Tap Send to Shiv"
+                    }
+                )
+                Log.i(TAG, "CALL_STATE_RINGING (${_state.value.callerLabel}, away=${cur.awayMode}, excluded=$excluded, repeat=$alreadyRinging)")
+                updateNotification(context)
+                if (excluded) {
+                    cancelAutoAnswer()
+                } else if (cur.awayMode && !alreadyRinging) {
+                    startAutoAnswerCountdown()
+                }
+            }
+
+            TelephonyManager.CALL_STATE_OFFHOOK -> {
+                cancelAutoAnswer()
+                val cur = _state.value
+                val nextPhase = when {
+                    answeringNow || cur.phase == Phase.SHIV_ACTIVE -> Phase.SHIV_ACTIVE
+                    cur.phase == Phase.SHIV_PAUSED -> Phase.SHIV_PAUSED
+                    else -> Phase.USER_CALL
+                }
+                _state.value = cur.copy(
+                    phase = nextPhase,
+                    callerNumber = number ?: cur.callerNumber,
+                    callerName = contactName ?: cur.callerName,
+                    autoAnswerRemainingSec = 0,
+                    statusNote = if (nextPhase == Phase.SHIV_ACTIVE) "Shiv is handling the call" else "Ready to send to Shiv"
+                )
+                Log.i(TAG, "CALL_STATE_OFFHOOK -> $nextPhase")
+                updateNotification(context)
+            }
+
+            TelephonyManager.CALL_STATE_IDLE -> {
+                cancelAutoAnswer()
+                val prev = _state.value
+                answeringNow = false
+                val wasShiv = shivHandledThisCall || prev.phase == Phase.SHIV_ACTIVE || prev.phase == Phase.SHIV_PAUSED
+                val session = VoiceSession.get(context)
+                if (wasShiv) {
+                    val record = session.finishCallHandoffAndSummarize(
+                        callerLabel = prev.callerLabel,
+                        callerNumber = prev.callerNumber,
+                        isIncoming = prev.isIncoming,
+                        onSummaryReady = { updated ->
+                            postSummaryNotification(context, updated)
+                        }
+                    )
+                    postSummaryNotification(context, record)
+                    openSummary(context, record.id)
+                }
+                shivHandledThisCall = false
+                _state.value = prev.copy(
+                    phase = Phase.IDLE,
+                    callerNumber = null,
+                    callerName = null,
+                    isIncoming = false,
+                    callStartedAtMs = 0L,
+                    autoAnswerRemainingSec = 0,
+                    sensitiveWarning = "",
+                    statusNote = ""
+                )
+                cancelCallNotification(context)
+                Log.i(TAG, "CALL_STATE_IDLE (wasShiv=$wasShiv)")
+            }
+        }
+    }
+
+    private fun startAutoAnswerCountdown() {
+        cancelAutoAnswer()
+        val total = _state.value.autoAnswerDelaySec
+        autoAnswerJob = scope.launch {
+            for (rem in total downTo 1) {
+                if (!isActive || _state.value.phase != Phase.RINGING || !_state.value.awayMode) return@launch
+                _state.value = _state.value.copy(
+                    autoAnswerRemainingSec = rem,
+                    statusNote = "Shiv answers in ${rem}s"
+                )
+                delay(1000L)
+            }
+            if (_state.value.phase == Phase.RINGING && _state.value.awayMode) {
+                Log.i(TAG, "Away mode countdown reached 0 — sending ringing call to Shiv")
+                sendToShiv()
+            }
+        }
+    }
+
+    private fun cancelAutoAnswer() {
+        autoAnswerJob?.cancel()
+        autoAnswerJob = null
+    }
+
+    /** Sends the ringing or active call straight to Shiv (answers first if ringing). */
+    fun sendToShiv() {
+        val ctx = appContext ?: return
+        cancelAutoAnswer()
+        val cur = _state.value
+        if (cur.phase == Phase.SHIV_PAUSED) {
+            resumeShiv()
+            return
+        }
+        val session = VoiceSession.get(ctx)
+        if (!session.allowAssistantDuringCalls.value) {
+            session.setAllowAssistantDuringCalls(true)
+        }
+        scope.launch {
+            shivHandledThisCall = true
+            if (cur.phase == Phase.RINGING) {
+                answeringNow = true
+                _state.value = cur.copy(
+                    phase = Phase.SHIV_ACTIVE,
+                    autoAnswerRemainingSec = 0,
+                    statusNote = "Answering for you…"
+                )
+                updateNotification(ctx)
+                ShizukuCallBridge.ensureBound(2000L)
+                val answered = answerCallBestEffort(ctx)
+                Log.i(TAG, "sendToShiv answerCallBestEffort -> $answered")
+                // Give telephony audio path a short window to enter MODE_IN_CALL before opening IN_CALL_MUSIC
+                delay(if (answered) 1100L else 500L)
+            } else {
+                _state.value = cur.copy(
+                    phase = Phase.SHIV_ACTIVE,
+                    autoAnswerRemainingSec = 0,
+                    statusNote = "Connecting Shiv…"
+                )
+                updateNotification(ctx)
+            }
+
+            session.setCallLocalMonitor(false)
+            _state.value = _state.value.copy(callStartedAtMs = System.currentTimeMillis())
+            openLiveFullScreen(ctx)
+            session.startCallHandoffSession(
+                callerLabel = _state.value.callerLabel,
+                callerNumber = _state.value.callerNumber,
+                isIncoming = _state.value.isIncoming,
+                ownerName = getOwnerName(ctx),
+                ownerNote = getCallGreetingNote(ctx),
+                muteUserMic = _state.value.muteUserMic,
+                initialLanguage = _state.value.initialLanguage,
+                autoMatchLanguage = _state.value.autoMatchLanguage,
+                waitForCallerHello = _state.value.waitForCallerHello,
+                neverShareNumber = _state.value.neverShareNumber,
+                blockSensitiveCalls = _state.value.blockSensitiveCalls,
+                autoDisconnect = _state.value.autoDisconnect,
+                maxCallDurationMin = _state.value.maxCallDurationMin
+            )
+            _state.value = _state.value.copy(statusNote = "Shiv is talking")
+            updateNotification(ctx)
+        }
+    }
+
+    /** Pauses Shiv's voice so you can talk directly with the caller while keeping the live session ready. */
+    fun takeOver() {
+        val ctx = appContext ?: return
+        if (_state.value.phase != Phase.SHIV_ACTIVE) return
+        VoiceSession.get(ctx).pauseCallHandoff()
+        _state.value = _state.value.copy(
+            phase = Phase.SHIV_PAUSED,
+            statusNote = "You are live on the call"
+        )
+        updateNotification(ctx)
+    }
+
+    /** Hands the active call back to Shiv after Take Over. */
+    fun resumeShiv() {
+        val ctx = appContext ?: return
+        if (_state.value.phase != Phase.SHIV_PAUSED) return
+        VoiceSession.get(ctx).resumeCallHandoff(_state.value.muteUserMic)
+        _state.value = _state.value.copy(
+            phase = Phase.SHIV_ACTIVE,
+            sensitiveWarning = "",
+            statusNote = "Shiv is talking again"
+        )
+        updateNotification(ctx)
+    }
+
+    /** Send a silent instruction to Shiv (caller doesn't see this; Shiv speaks what you ask). */
+    fun whisperToShiv(instruction: String) {
+        val ctx = appContext ?: return
+        val clean = instruction.trim()
+        if (clean.isEmpty()) return
+        if (_state.value.phase == Phase.SHIV_PAUSED) resumeShiv()
+        VoiceSession.get(ctx).whisperInCall(clean)
+    }
+
+    /** Ends the active/ringing cellular call via Shizuku (fallback: TelecomManager). */
+    fun endCall() {
+        val ctx = appContext ?: return
+        cancelAutoAnswer()
+        scope.launch(Dispatchers.IO) {
+            val ok = ShizukuCallBridge.endCall() || endCallViaTelecom(ctx)
+            Log.i(TAG, "endCall -> $ok")
+            if (!ok) {
+                VoiceSession.get(ctx).finishCallHandoffSession()
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun answerCallBestEffort(context: Context): Boolean =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            if (ShizukuCallBridge.isReady() && ShizukuCallBridge.acceptRingingCall()) {
+                return@withContext true
+            }
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED) {
+                return@withContext runCatching {
+                    val tm = context.getSystemService(TelecomManager::class.java)
+                    @Suppress("DEPRECATION")
+                    tm?.acceptRingingCall()
+                    tm != null
+                }.getOrDefault(false)
+            }
+            false
+        }
+
+    @SuppressLint("MissingPermission")
+    private fun endCallViaTelecom(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+        return runCatching {
+            val tm = context.getSystemService(TelecomManager::class.java)
+            @Suppress("DEPRECATION")
+            tm?.endCall() == true
+        }.getOrDefault(false)
+    }
+
+    // ---- Notifications ----
+
+    private fun createNotificationChannel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_CALL_HANDOFF,
+                    "Call Handoff (Shiv)",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Send to Shiv / Take Over controls during phone calls and post-call summaries."
+                    setShowBadge(false)
+                }
+            )
+        }
+    }
+
+    private fun actionPendingIntent(context: Context, action: String, reqCode: Int): PendingIntent {
+        val intent = Intent(context, CallHandoffActionReceiver::class.java).setAction(action)
+        return PendingIntent.getBroadcast(
+            context, reqCode, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun updateNotification(context: Context) {
+        // Ongoing "Send to Shiv" / active call notification removed to avoid duplicating the floating overlay.
+        cancelCallNotification(context)
+    }
+
+    private fun cancelCallNotification(context: Context) {
+        runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_CALL_ACTIVE) }
+    }
+
+    private fun postSummaryNotification(context: Context, record: CallSummaryRecord) {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        val openSummaryIntent = Intent(context, PostCallSummaryActivity::class.java)
+            .putExtra(PostCallSummaryActivity.EXTRA_SUMMARY_ID, record.id)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        val openPi = PendingIntent.getActivity(
+            context, 4399, openSummaryIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val body = buildString {
+            append(if (record.isGenerating) "Generating AI summary…" else record.summary.ifBlank { "Call completed." })
+            if (record.actionItems.isNotEmpty()) {
+                append("\nAction items: ")
+                append(record.actionItems.joinToString(" • ") { it.text })
+            }
+        }
+        val title = if (record.category.isNotBlank() && record.category != "General") {
+            "${record.category} • ${record.callerLabel}"
+        } else {
+            "Call summary • ${record.callerLabel}"
+        }
+        val notif = NotificationCompat.Builder(context, CHANNEL_CALL_HANDOFF)
+            .setSmallIcon(R.drawable.ic_stat_nik)
+            .setContentTitle(title)
+            .setContentText(body.take(120))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(openPi)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        runCatching { nm.notify(NOTIF_CALL_SUMMARY, notif) }
+    }
+}

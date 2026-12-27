@@ -36,6 +36,8 @@ class LiveAudioWebSocketClient(
 ) : LiveClient {
 
     override val supportsVision = false
+    @Volatile private var serverWordBargeIn = false
+    override val handlesEchoGating: Boolean get() = serverWordBargeIn
 
     companion object {
         private const val TAG = "LiveAudioWebSocket"
@@ -105,18 +107,19 @@ class LiveAudioWebSocketClient(
         }
         val raw = config.serverUrl.trim()
         val base = if (raw.contains("?")) raw.substringBefore("?") else raw
-        // setup=true: tools and instructions go in the first message; transcribe: the server's
-        // speech-to-text writes the user's words (better Hindi than the voice model's)
+        // setup=true: tools and instructions go in the first message; transcribe + barge_in=words:
+        // the server filters AI's own echo using STT and cuts in immediately on real user speech
         val gen = synchronized(lock) {
             this.wsUrl = "$base?model=${URLEncoder.encode(config.model, "UTF-8")}&voice=${URLEncoder.encode(config.voice, "UTF-8")}" +
                 "&search=${config.search}&thinking=${URLEncoder.encode(config.thinkingMode, "UTF-8")}&tools=${config.toolsEnabled}" +
-                "&setup=true&transcribe=true&transcribe_language=hi-IN,en-IN"
+                "&setup=true&transcribe=true&barge_in=words&transcribe_language=hi-IN,en-IN"
             this.apiKey = config.apiKey
             this.toolsEnabled = config.toolsEnabled
             this.instructions = config.instructions
             // Continue the last conversation (Gemini keeps it for a while) instead of starting from nothing
             resumeHandle = config.resumeHandle
             dropAudioUntil = 0L
+            serverWordBargeIn = false
             attempts = 0
             synchronized(drops) { drops.clear() }
             userClosed = false
@@ -371,7 +374,15 @@ class LiveAudioWebSocketClient(
                         attempts = 0 // a working session: reset the retry count
                         sessionUp = true
                     }
-                    Log.i(TAG, "Listening: transcriber=${jsonObject.get("transcriber")}")
+                    serverWordBargeIn = jsonObject.get("barge_in")?.asString == "words"
+                    Log.i(TAG, "Listening: transcriber=${jsonObject.get("transcriber")}, barge_in=${jsonObject.get("barge_in")}")
+                }
+
+                "barge_in" -> {
+                    Log.i(TAG, "Server detected real user barge-in")
+                    dropAudioUntil = System.currentTimeMillis() + 800
+                    replyStarted = false
+                    audioTrackManager.stopAndFlush()
                 }
 
                 "resume_handle" -> {
@@ -407,6 +418,24 @@ class LiveAudioWebSocketClient(
 
                 "tool_call_cancelled" -> {
                     Log.i(TAG, "Tool calls cancelled by the model: ${jsonObject.get("ids")}")
+                }
+
+                "search" -> {
+                    val queries = jsonObject.getAsJsonArray("queries")
+                        ?.mapNotNull { it.takeIf { e -> e.isJsonPrimitive }?.asString }
+                        .orEmpty()
+                    val sources = jsonObject.getAsJsonArray("sources")
+                        ?.mapNotNull { it.takeIf { e -> e.isJsonObject }?.asJsonObject?.get("title")?.asString }
+                        .orEmpty()
+                    val qText = queries.firstOrNull().orEmpty()
+                    if (qText.isNotBlank()) {
+                        listener.onToolStart("web_search", "Searching the web: $qText…")
+                    }
+                    listener.onToolExecuted(
+                        "web_search",
+                        if (qText.isNotBlank()) mapOf("query" to qText) else emptyMap(),
+                        if (sources.isNotEmpty()) sources.take(3).joinToString(" · ") else "Found web results"
+                    )
                 }
 
                 "error" -> {

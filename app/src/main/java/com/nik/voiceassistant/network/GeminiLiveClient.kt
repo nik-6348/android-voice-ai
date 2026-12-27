@@ -51,8 +51,7 @@ class GeminiLiveClient(
         // ~8 s of 16 kHz PCM kept while (re)connecting
         private const val MAX_QUEUED_BYTES = 16000 * 2 * 8
         private const val AUDIO_MIME = "audio/pcm;rate=16000"
-        private val searchRefusedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-        fun clearSearchRefusal() = searchRefusedKeys.clear()
+        fun clearSearchRefusal() {}
     }
 
     override val supportsVision = true
@@ -82,8 +81,6 @@ class GeminiLiveClient(
     // Whether the current socket got as far as setupComplete, and why the last one was refused before that
     @Volatile private var socketReady = false
     @Volatile private var lastRefusal: String? = null
-    // Google Search was refused for this key (e.g. no grounding quota): the conversation goes on without it
-    @Volatile private var searchOff = false
     // When working sessions dropped lately: attempts resets with each session, so a server that takes
     // the setup and then closes would otherwise be retried every 250 ms forever
     private val drops = ArrayDeque<Long>()
@@ -98,9 +95,6 @@ class GeminiLiveClient(
     private val queued = ArrayDeque<ByteArray>()
     private var queuedBytes = 0
 
-    private fun searchScopeKey(cfg: LiveClient.Config): String =
-        "${cleanKey(cfg.apiKey).hashCode()}:${cfg.model.removePrefix("models/")}"
-
     override fun connect(config: LiveClient.Config) {
         val gen = synchronized(lock) {
             if (!userClosed) return
@@ -110,7 +104,6 @@ class GeminiLiveClient(
             everConnected = false
             handingOver = false
             lastRefusal = null
-            searchOff = searchScopeKey(config) in searchRefusedKeys
             synchronized(drops) { drops.clear() }
             userClosed = false
             ++generation
@@ -156,6 +149,7 @@ class GeminiLiveClient(
     private fun socketListener(cfg: LiveClient.Config) = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (!isCurrent(webSocket)) return // replaced while it was opening
+            Log.i(TAG, "WebSocket opened (HTTP ${response.code}); sending setup")
             webSocket.send(gson.toJson(mapOf("setup" to setup(cfg))))
         }
 
@@ -183,19 +177,8 @@ class GeminiLiveClient(
             // key, model…): retrying can't fix it, so stop and show Gemini's own message
             val refusedAgain = !socketReady && reason.isNotBlank() && reason == lastRefusal
             if (!socketReady && reason.isNotBlank()) lastRefusal = reason
-            // A refusal before setup with Google Search on: the key may lack Search quota while the
-            // rest works, so try once more without it rather than failing the conversation
-            val dropSearch = !userClosed && !socketReady && config?.search == true && !searchOff && reason.isNotBlank()
             when {
                 userClosed -> listener.onDisconnected(reason)
-                dropSearch -> {
-                    // The same refusal again without Search means it wasn't Search: it then stops at once
-                    searchOff = true
-                    config?.let { searchRefusedKeys.add(searchScopeKey(it)) }
-                    AgentTrace.log(AgentTrace.Kind.WARNING, "Gemini refused the session with Google Search on ($reason); continuing without Search (the research tool still works)")
-                    val gen = generation
-                    reconnector.execute { open(gen) }
-                }
                 isFatal(code, null) || refusedAgain -> fail("Gemini refused the session ($code): $reason")
                 else -> scheduleReconnect("closed ($code ${reason.take(120)})")
             }
@@ -226,7 +209,7 @@ class GeminiLiveClient(
         val resuming = resumeHandle != null
         val modelId = cfg.model.removePrefix("models/")
         val isGemini4 = modelId.startsWith("gemini-4")
-        val functions = if (cfg.toolsEnabled) {
+        val baseFunctions = if (cfg.toolsEnabled) {
             declarations().map { d ->
                 // Phone actions must run in order on the current screen: blocking calls (3.x defaults to async)
                 buildMap {
@@ -239,8 +222,23 @@ class GeminiLiveClient(
         } else {
             emptyList()
         }
+        val functions = if (cfg.search && baseFunctions.none { it["name"] == "web_search" }) {
+            baseFunctions + mapOf(
+                "name" to "web_search",
+                "description" to "Search the web for up-to-date information, news, current events, facts, weather, and documentation.",
+                "parameters" to mapOf(
+                    "type" to "OBJECT",
+                    "properties" to mapOf(
+                        "query" to mapOf("type" to "STRING", "description" to "The targeted web search query")
+                    ),
+                    "required" to listOf("query")
+                ),
+                "behavior" to "BLOCKING"
+            )
+        } else {
+            baseFunctions
+        }
         val toolList = buildList {
-            if (cfg.search && !searchOff) add(mapOf("googleSearch" to emptyMap<String, Any>()))
             if (functions.isNotEmpty()) add(mapOf("functionDeclarations" to functions))
         }
         val generation = buildMap<String, Any> {
@@ -397,6 +395,7 @@ class GeminiLiveClient(
         }
         val wasHandover = handingOver
         handingOver = false
+        Log.i(TAG, "Gemini Live ready (setupComplete)${if (wasHandover) " [handover]" else ""}")
         if (!everConnected) WakeWordManager.playWakeChime()
         everConnected = true
         if (!wasHandover) listener.onConnected()
@@ -425,6 +424,7 @@ class GeminiLiveClient(
         }
         if (content.bool("interrupted") == true) {
             // The user talked over the reply: stop it here too
+            dropReply = false
             audioTrackManager.stopAndFlush()
             AgentTrace.log(AgentTrace.Kind.REPLY, "Reply interrupted by the user")
         }
@@ -568,9 +568,13 @@ class GeminiLiveClient(
     }
 
     override fun interrupt() {
-        // The Live API has no "stop" message: drop the rest of this reply here
         dropReply = true
         audioTrackManager.stopAndFlush()
+        // Tell Gemini Live to stop generating immediately while turnComplete=false lets the caller's audio finish the turn
+        val ws = socket
+        if (ready.get() && ws != null) {
+            ws.send("""{"clientContent":{"turns":[{"role":"user","parts":[{"text":"(interrupting)"}]}],"turnComplete":false}}""")
+        }
     }
 
     override fun isConnected(): Boolean = ready.get()

@@ -21,7 +21,9 @@ class ToolCallRunner(
     // (tool name, result) -> called on the tool thread right before the result is sent
     private val beforeRespond: (String, Map<String, Any?>) -> Unit = { _, _ -> },
     // blocks the tool thread until the assistant has finished speaking (before acting tools)
-    private val waitForAudio: () -> Unit = {}
+    private val waitForAudio: () -> Unit = {},
+    // returns a non-null error message to hard-block execution (e.g. during phone call handoff)
+    private val blockReason: (String) -> String? = { null }
 ) {
     companion object {
         private const val TAG = "ToolCallRunner"
@@ -66,6 +68,13 @@ class ToolCallRunner(
             currentSpan = span
             var result: Map<String, Any?> = mapOf("error" to "Execution failed")
             try {
+                val blocked = blockReason(name)
+                if (blocked != null) {
+                    result = mapOf("error" to blocked, "blocked" to true)
+                    AgentTrace.log(AgentTrace.Kind.WARNING, "Blocked tool $name: $blocked", ok = false)
+                    Tracer.end(span, Tracer.Status.ERROR, blocked, mapOf("agent.tool.blocked" to true))
+                    return@execute
+                }
                 // Wait for speech to finish before physically acting on the screen/phone, so the
                 // voice doesn't keep talking while the UI has already moved to the next screen.
                 if (name in ACTING) waitForAudio()
@@ -115,6 +124,7 @@ class ToolCallRunner(
 
     fun summary(result: Map<String, Any?>): String =
         (result["error"] ?: result["done"] ?: result["opened"] ?: result["launched"] ?: result["found"]?.let { "found $it" }
+            ?: result["answer"] ?: (result["results"] as? List<*>)?.let { "${it.size} web results" }
             ?: result["app"]?.let { "screen of $it" } ?: result.filterKeys { it != "screen" && it != "apps" }).toString().take(160)
 
     /** Short "what I'm doing" line for the UI, from the call itself. */
@@ -131,6 +141,7 @@ class ToolCallRunner(
         "find_contact" -> "Finding ${args["name"] ?: "contact"}…"
         "make_call" -> "Calling…"
         "research" -> "Researching: ${args["question"] ?: ""}…"
+        "web_search" -> "Searching the web: ${args["query"] ?: ""}…"
         "update_plan" -> "Planning: ${args["goal"] ?: ""}"
         "wait" -> "Waiting for the screen…"
         "search_settings" -> "Searching Settings for \"${args["query"] ?: ""}\"…"

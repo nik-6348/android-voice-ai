@@ -249,7 +249,7 @@
     <string name="section_model">AI model &amp; search</string>
     <string name="model_live">Gemini Live model</string>
     <string name="models_refresh">Refresh</string>
-    <string name="search_title">Google Search</string>
+    <string name="search_title">Web Search</string>
     <string name="search_desc">Answers can use live web results</string>
     <string name="vision_title">Let the AI see the screen</string>
     <string name="vision_desc">Sends an image of the app after each action, so it spots popups and buttons the text misses</string>

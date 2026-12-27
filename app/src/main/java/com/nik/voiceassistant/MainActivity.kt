@@ -48,6 +48,13 @@ class MainActivity : ComponentActivity() {
         checkAndRequestPermissions()
         // Only background "Hi Nik" listening needs this
         if (VoiceSession.get(this).isWakeWordEnabled.value) askToSkipBatteryOptimization()
+        // Initialize Shizuku bridge early so live calls can auto-use IN_CALL_MUSIC uplink / TELEPHONY_RX downlink
+        com.nik.voiceassistant.shizuku.ShizukuCallBridge.init(this)
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.state.value.let { it.binderAlive && it.permissionGranted && !it.serviceBound }) {
+            com.nik.voiceassistant.shizuku.ShizukuCallBridge.bindService()
+        }
+        // Track incoming/outgoing calls for the floating "Send to Shiv" pill and Away Mode
+        com.nik.voiceassistant.service.CallHandoffController.init(this)
 
         setContent {
             NikVoiceTheme {
@@ -73,6 +80,7 @@ class MainActivity : ComponentActivity() {
         com.nik.voiceassistant.service.PaymentGuard.resume(this)
         // The user may have just switched screen control on in Settings > Accessibility
         viewModel.refreshAgentStatus()
+        com.nik.voiceassistant.shizuku.ShizukuCallBridge.refreshState()
     }
 
     /** Listening for "Hi Nik" in the background only lasts if the phone doesn't put the app to sleep. */
@@ -92,6 +100,7 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.CALL_PHONE,
+            Manifest.permission.ANSWER_PHONE_CALLS,
             Manifest.permission.SEND_SMS,
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.READ_PHONE_NUMBERS

@@ -198,6 +198,7 @@ class VoiceAssistantService : Service() {
             }
         )
         session.onConversationEnded = { listenOrStop() }
+        CallHandoffController.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -208,7 +209,7 @@ class VoiceAssistantService : Service() {
                 // The user stopped it: no retry may bring it back
                 cancelBringUp()
                 detector.stop()
-                if (session.isActive) session.stop()
+                session.stopSync()
                 foreground = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -256,11 +257,12 @@ class VoiceAssistantService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // User swiped the app away from Recents: end active conversation so call audio/mic release cleanly.
-        if (::session.isInitialized && session.isActive) {
-            session.stop()
+        // User swiped the app away from Recents: release mic, audio mode, and socket synchronously.
+        if (::session.isInitialized) {
+            session.stopSync()
         }
         if (::session.isInitialized && !session.isWakeWordEnabled.value) {
+            detector.stop()
             foreground = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -269,8 +271,8 @@ class VoiceAssistantService : Service() {
     }
 
     override fun onDestroy() {
-        if (::session.isInitialized && session.isActive) {
-            session.stop()
+        if (::session.isInitialized) {
+            session.stopSync()
         }
         // Also frees the native wake word model; a restarted service loads it again
         detector.release()

@@ -197,8 +197,15 @@ class AssistantOverlay(private val session: VoiceSession) {
 
     fun bind(scope: CoroutineScope, appVisible: StateFlow<Boolean>) {
         scope.launch {
-            combine(session.isRecording, appVisible, session.isSilentAutomation) { live, visible, silent ->
-                live && !visible && !silent
+            combine(
+                session.isRecording,
+                appVisible,
+                session.isSilentAutomation,
+                com.nik.voiceassistant.service.CallHandoffController.state
+            ) { live, visible, silent, handoff ->
+                val callCardUp = handoff.phase == com.nik.voiceassistant.service.CallHandoffController.Phase.SHIV_ACTIVE ||
+                    handoff.phase == com.nik.voiceassistant.service.CallHandoffController.Phase.SHIV_PAUSED
+                live && !visible && !silent && !callCardUp
             }
                 .distinctUntilChanged()
                 .collect {
