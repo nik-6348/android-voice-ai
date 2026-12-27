@@ -948,6 +948,9 @@ private fun CallRecordingPlayerCard(recordingPath: String?) {
         color = scheme.surfaceContainerHigh
     ) {
         if (file == null) {
+            val fileExistsOnDisk = remember(recordingPath) {
+                !recordingPath.isNullOrBlank() && File(recordingPath).let { it.exists() && it.length() > 44L }
+            }
             Row(
                 modifier = Modifier.padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -960,7 +963,11 @@ private fun CallRecordingPlayerCard(recordingPath: String?) {
                     modifier = Modifier.size(20.dp)
                 )
                 Text(
-                    text = "No audio recording saved for this call.",
+                    text = if (fileExistsOnDisk) {
+                        "Call recording file exists but could not be decrypted (created by an older version)."
+                    } else {
+                        "No audio recording saved for this call."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant
                 )

@@ -48,56 +48,29 @@ object EncryptedFileVault {
 
     /** Atomically writes raw bytes encrypted via Keystore AES-256-GCM. */
     fun writeEncryptedBytes(context: Context, targetFile: File, bytes: ByteArray): Boolean {
-        val appCtx = context.applicationContext
-        targetFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
-        val tmpFile = File(targetFile.parentFile, ".${targetFile.name}.${UUID.randomUUID().toString().take(8)}.tmp")
-        return try {
-            // EncryptedFile refuses to overwrite an existing file, so tmpFile is always fresh
-            val enc = EncryptedFile.Builder(
-                appCtx,
-                tmpFile,
-                masterKey(appCtx),
-                EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
-            ).build()
-            enc.openFileOutput().use { out ->
-                out.write(bytes)
-                out.flush()
-            }
-            if (targetFile.exists()) targetFile.delete()
-            if (!tmpFile.renameTo(targetFile)) {
-                // Rename across odd FS states: recreate target directly through EncryptedFile
-                val encDirect = EncryptedFile.Builder(
-                    appCtx,
-                    targetFile,
-                    masterKey(appCtx),
-                    EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
-                ).build()
-                encDirect.openFileOutput().use { out ->
-                    out.write(bytes)
-                    out.flush()
-                }
-                tmpFile.delete()
-            }
-            true
-        } catch (e: Exception) {
-            runCatching { tmpFile.delete() }
-            Log.e(TAG, "Encrypted write failed for ${targetFile.name}: ${e.javaClass.simpleName}: ${e.message}")
-            false
+        return writeEncryptedStream(context, targetFile) { out ->
+            out.write(bytes)
         }
     }
 
     /**
      * Streams encrypted content into [targetFile] using [writer] without holding large payloads
      * (like multi-megabyte call WAVs) in RAM.
+     *
+     * IMPORTANT: Jetpack [EncryptedFile] uses `file.getName().getBytes(UTF_8)` as the AES-GCM-HKDF
+     * AAD. Staging inside an ephemeral sibling directory using the EXACT [targetFile.name] keeps
+     * the AAD identical before and after the atomic rename.
      */
     fun writeEncryptedStream(context: Context, targetFile: File, writer: (OutputStream) -> Unit): Boolean {
         val appCtx = context.applicationContext
         targetFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
-        val tmpFile = File(targetFile.parentFile, ".${targetFile.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        val (stagingDir, stagedFile) = stagedFileFor(targetFile)
         return try {
+            stagingDir.mkdirs()
+            // EncryptedFile refuses to overwrite an existing file, so stagedFile is fresh inside stagingDir
             val enc = EncryptedFile.Builder(
                 appCtx,
-                tmpFile,
+                stagedFile,
                 masterKey(appCtx),
                 EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
             ).build()
@@ -105,9 +78,9 @@ object EncryptedFileVault {
                 writer(out)
                 out.flush()
             }
-            if (targetFile.exists()) targetFile.delete()
-            if (!tmpFile.renameTo(targetFile)) {
-                Log.w(TAG, "Rename failed for ${targetFile.name}; retrying direct write")
+            if (!replaceTargetAtomically(stagedFile, targetFile)) {
+                Log.w(TAG, "Atomic rename failed for ${targetFile.name}; retrying direct write")
+                if (targetFile.exists()) targetFile.delete()
                 val encDirect = EncryptedFile.Builder(
                     appCtx,
                     targetFile,
@@ -118,12 +91,40 @@ object EncryptedFileVault {
                     writer(out)
                     out.flush()
                 }
-                tmpFile.delete()
             }
             true
         } catch (e: Exception) {
-            runCatching { tmpFile.delete() }
             Log.e(TAG, "Encrypted stream write failed for ${targetFile.name}: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        } finally {
+            runCatching { stagingDir.deleteRecursively() }
+        }
+    }
+
+    internal fun stagedFileFor(
+        targetFile: File,
+        token: String = UUID.randomUUID().toString().take(8)
+    ): Pair<File, File> {
+        val parent = targetFile.parentFile ?: File(".")
+        val stagingDir = File(parent, ".staging_$token")
+        return stagingDir to File(stagingDir, targetFile.name)
+    }
+
+    internal fun replaceTargetAtomically(stagedFile: File, targetFile: File): Boolean {
+        if (!stagedFile.exists()) return false
+        if (stagedFile.renameTo(targetFile)) return true
+        val backup = if (targetFile.exists()) {
+            File(stagedFile.parentFile ?: targetFile.parentFile, "${targetFile.name}.bak").also { bak ->
+                if (!targetFile.renameTo(bak)) targetFile.delete()
+            }
+        } else {
+            null
+        }
+        return if (stagedFile.renameTo(targetFile)) {
+            backup?.let { runCatching { it.delete() } }
+            true
+        } else {
+            backup?.let { runCatching { it.renameTo(targetFile) } }
             false
         }
     }
@@ -227,10 +228,24 @@ object EncryptedFileVault {
         }
     }
 
-    /** Shreds any leftover decrypted playback temp files (called on app startup & Activity teardown). */
+    /** Shreds any leftover decrypted playback temp files and orphaned staging dirs on startup. */
     fun cleanupTempPlaybackFiles(context: Context) {
-        val tmpDir = File(context.applicationContext.cacheDir, PLAYBACK_TMP_DIR)
-        if (!tmpDir.exists()) return
-        tmpDir.listFiles()?.forEach { runCatching { it.delete() } }
+        val appCtx = context.applicationContext
+        val tmpDir = File(appCtx.cacheDir, PLAYBACK_TMP_DIR)
+        if (tmpDir.exists()) {
+            tmpDir.listFiles()?.forEach { runCatching { it.delete() } }
+        }
+        val staleDirs = listOf(
+            appCtx.filesDir,
+            File(appCtx.filesDir, "call_recordings"),
+            File(appCtx.filesDir, "call_summaries"),
+            File(appCtx.filesDir, "conversation_history"),
+            File(appCtx.filesDir, "memory")
+        )
+        staleDirs.forEach { parent ->
+            if (!parent.exists()) return@forEach
+            parent.listFiles { f -> f.isDirectory && f.name.startsWith(".staging_") }
+                ?.forEach { runCatching { it.deleteRecursively() } }
+        }
     }
 }
