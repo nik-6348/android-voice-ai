@@ -873,6 +873,20 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                             Text("Probe HAL", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
+                    OutlinedButton(
+                        onClick = {
+                            if (shizukuBusy) return@OutlinedButton
+                            shizukuBusy = true
+                            scope.launch {
+                                ShizukuCallBridge.runVoipProbe()
+                                shizukuBusy = false
+                            }
+                        },
+                        enabled = shizukuState.serviceBound && !shizukuBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Probe WhatsApp / VoIP AudioPolicy (RX + TX)")
+                    }
                     Spacer(Modifier.size(Spacing.xs))
                     val beepStrategies = listOf(
                         CallAudioInjectionService.STRATEGY_CALL_ASSISTANT_REDIRECT to "Redirect+Asst",

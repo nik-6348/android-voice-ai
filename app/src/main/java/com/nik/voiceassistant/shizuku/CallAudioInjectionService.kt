@@ -64,6 +64,10 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     private var uplinkTrack: AudioTrack? = null
     private var uplinkPrevMode: Int? = null
     private var downlinkRecord: AudioRecord? = null
+    private var voipTxPolicy: Any? = null
+    private var voipTxTrack: AudioTrack? = null
+    private var voipRxPolicy: Any? = null
+    private var voipRxRecord: AudioRecord? = null
     private val audioLock = Any()
 
     constructor() {
@@ -410,6 +414,258 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
         return sb.toString().trim()
     }
 
+    @SuppressLint("PrivateApi", "MissingPermission")
+    override fun probeVoipAudioPolicy(): String {
+        val sb = StringBuilder()
+        val am = audioManager()
+        sb.appendLine("=== WhatsApp / VoIP AudioPolicy Probe ===")
+        sb.appendLine("UID=${Process.myUid()} | SDK=${Build.VERSION.SDK_INT} | mode=${modeName(am.mode)}")
+        val extraPerms = listOf(
+            "CAPTURE_VOICE_COMMUNICATION_OUTPUT",
+            "CAPTURE_AUDIO_OUTPUT",
+            "MODIFY_AUDIO_ROUTING",
+            "MANAGE_AUDIO_POLICY",
+            "MODIFY_AUDIO_SETTINGS_PRIVILEGED"
+        ).joinToString(", ") { "$it=${checkPerm("android.permission.$it")}" }
+        sb.appendLine("Perms: $extraPerms")
+
+        // 1. Test AudioPolicy RX (capture USAGE_VOICE_COMMUNICATION output via ROUTE_FLAG_LOOP_BACK)
+        sb.appendLine("--- 1. AudioPolicy RX (USAGE_VOICE_COMMUNICATION LOOP_BACK) ---")
+        sb.appendLine(testAudioPolicyRx(am))
+
+        // 2. Test AudioPolicy TX (inject into VOICE_COMMUNICATION capture preset via ROUTE_FLAG_LOOP_BACK)
+        sb.appendLine("--- 2. AudioPolicy TX (VOICE_COMMUNICATION capture inject) ---")
+        sb.appendLine(testAudioPolicyTx(am))
+
+        // 3. Test MODE_COMMUNICATION_REDIRECT(6)
+        sb.appendLine("--- 3. MODE_COMMUNICATION_REDIRECT(6) ---")
+        val prevMode = am.mode
+        val modeRes = setAudioModeAsShell(6)
+        sb.appendLine("setMode(6)=$modeRes | actual=${modeName(am.mode)}")
+        setAudioModeAsShell(prevMode)
+
+        // 4. Test AudioRecord sources during VoIP
+        sb.appendLine("--- 4. AudioRecord VoIP Sources (500ms) ---")
+        for ((src, label) in listOf(
+            8 to "REMOTE_SUBMIX(8)",
+            1997 to "ECHO_REFERENCE(1997)",
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMM(7)",
+            AUDIO_SOURCE_VOICE_DOWNLINK to "VOICE_DOWNLINK(3)",
+            AUDIO_SOURCE_VOICE_CALL to "VOICE_CALL(4)"
+        )) {
+            sb.appendLine(probeInput(src, label))
+        }
+        return sb.toString().trim()
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun testAudioPolicyRx(am: AudioManager): String {
+        var policy: Any? = null
+        var rec: AudioRecord? = null
+        return try {
+            val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+            val ruleBuilder = ruleBuilderCls.getDeclaredConstructor().newInstance()
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .build()
+            val ruleMatchUsage = Class.forName("android.media.audiopolicy.AudioMixingRule")
+                .getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
+            ruleBuilderCls.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
+                .invoke(ruleBuilder, attrs, ruleMatchUsage)
+            val rule = ruleBuilderCls.getMethod("build").invoke(ruleBuilder)
+
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(16000)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+
+            val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+            val mixBuilder = mixBuilderCls.getConstructor(rule.javaClass).newInstance(rule)
+            val routeLoopback = Class.forName("android.media.audiopolicy.AudioMix")
+                .getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+            mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
+            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeLoopback)
+            val mix = mixBuilderCls.getMethod("build").invoke(mixBuilder)
+
+            val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            val policyBuilder = policyBuilderCls.getConstructor(Context::class.java).newInstance(getContextOrThrow())
+            policyBuilderCls.getMethod("addMix", mix.javaClass).invoke(policyBuilder, mix)
+            policy = policyBuilderCls.getMethod("build").invoke(policyBuilder)
+
+            val regRes = am.javaClass.getMethod("registerAudioPolicy", policy.javaClass).invoke(am, policy) as Int
+            if (regRes != 0) return "FAIL registerAudioPolicy returned $regRes"
+
+            val pStatus = runCatching { policy.javaClass.getMethod("getStatus").invoke(policy) }.getOrNull()
+            val mixType = runCatching { mix.javaClass.getMethod("getMixType").invoke(mix) }.getOrNull()
+            val mixState = runCatching { mix.javaClass.getMethod("getMixState").invoke(mix) }.getOrNull()
+            val mixReg = runCatching { mix.javaClass.getMethod("getRegistration").invoke(mix) as? String }.getOrNull()
+            val policyMix = runCatching {
+                val cfg = policy.javaClass.getMethod("getConfig").invoke(policy)
+                val mixes = cfg.javaClass.getMethod("getMixes").invoke(cfg) as List<*>
+                mixes.firstOrNull()
+            }.getOrNull() ?: mix
+            val sinkObj = policy.javaClass.getMethod("createAudioRecordSink", mix.javaClass).invoke(policy, policyMix) as? AudioRecord
+            if (sinkObj != null) {
+                rec = sinkObj
+            } else {
+                // Direct fallback: build AudioRecord with REMOTE_SUBMIX + addr=<mixReg> (same as AudioPolicy.createAudioRecordSink)
+                if (!mixReg.isNullOrBlank()) {
+                    val ab = AudioAttributes.Builder()
+                    ab.javaClass.getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType).invoke(ab, 8)
+                    ab.javaClass.getMethod("addTag", String::class.java).invoke(ab, "addr=$mixReg")
+                    val rFormat = AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(16000)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build()
+                    val rb = AudioRecord.Builder()
+                        .setAudioFormat(rFormat)
+                        .setBufferSizeInBytes(maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 4096))
+                    rb.javaClass.getMethod("setAudioAttributes", AudioAttributes::class.java).invoke(rb, ab.build())
+                    applyShellIdentity(rb)
+                    rec = try {
+                        rb.build()
+                    } catch (e: Throwable) {
+                        val c = e.cause ?: e
+                        return "FAIL sink=null (pStatus=$pStatus mixType=$mixType mixState=$mixState reg=$mixReg) directErr=${c.javaClass.simpleName}:${c.message}"
+                    }
+                } else {
+                    return "FAIL createAudioRecordSink null (pStatus=$pStatus mixType=$mixType mixState=$mixState mixReg=$mixReg)"
+                }
+            }
+            val r = rec ?: return "FAIL rx rec null"
+            if (r.state != AudioRecord.STATE_INITIALIZED) {
+                return "FAIL rx rec UNINITIALIZED (pStatus=$pStatus mixState=$mixState reg=$mixReg)"
+            }
+            r.startRecording()
+            val buf = ByteArray(1024)
+            val deadline = System.currentTimeMillis() + 500
+            var bytes = 0; var nonZero = 0; var peak = 0; var sumSq = 0.0; var samples = 0
+            while (System.currentTimeMillis() < deadline) {
+                val n = r.read(buf, 0, buf.size)
+                if (n <= 0) break
+                bytes += n
+                var i = 0
+                while (i + 1 < n) {
+                    val s = ((buf[i].toInt() and 0xFF) or (buf[i + 1].toInt() shl 8)).toShort().toInt()
+                    if (s != 0) nonZero++
+                    val a = abs(s)
+                    if (a > peak) peak = a
+                    sumSq += s.toDouble() * s.toDouble()
+                    samples++
+                    i += 2
+                }
+            }
+            val rms = if (samples > 0) sqrt(sumSq / samples) / 32768.0 else 0.0
+            "OK registered=0 bytes=$bytes nonZero=$nonZero peak=$peak rms=${"%.4f".format(rms)}"
+        } catch (t: Throwable) {
+            val cause = t.cause ?: t
+            "ERR ${cause.javaClass.simpleName}: ${cause.message}"
+        } finally {
+            runCatching { rec?.stop(); rec?.release() }
+            if (policy != null) {
+                runCatching { am.javaClass.getMethod("unregisterAudioPolicyAsync", policy.javaClass).invoke(am, policy) }
+            }
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun testAudioPolicyTx(am: AudioManager): String {
+        var policy: Any? = null
+        var track: AudioTrack? = null
+        return try {
+            val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+            val ruleBuilder = ruleBuilderCls.getDeclaredConstructor().newInstance()
+            val ruleMatchPreset = Class.forName("android.media.audiopolicy.AudioMixingRule")
+                .getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
+            // Build AudioAttributes with capture preset VOICE_COMMUNICATION(7)
+            val attrBuilder = AudioAttributes.Builder()
+            attrBuilder.javaClass.getMethod("setCapturePreset", Int::class.javaPrimitiveType)
+                .invoke(attrBuilder, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            val attrs = attrBuilder.build()
+            ruleBuilderCls.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
+                .invoke(ruleBuilder, attrs, ruleMatchPreset)
+            val rule = ruleBuilderCls.getMethod("build").invoke(ruleBuilder)
+
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(16000)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+
+            val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+            val mixBuilder = mixBuilderCls.getConstructor(rule.javaClass).newInstance(rule)
+            val routeLoopback = Class.forName("android.media.audiopolicy.AudioMix")
+                .getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+            mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
+            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeLoopback)
+            val mix = mixBuilderCls.getMethod("build").invoke(mixBuilder)
+
+            val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            val policyBuilder = policyBuilderCls.getConstructor(Context::class.java).newInstance(getContextOrThrow())
+            policyBuilderCls.getMethod("addMix", mix.javaClass).invoke(policyBuilder, mix)
+            policy = policyBuilderCls.getMethod("build").invoke(policyBuilder)
+
+            val regRes = am.javaClass.getMethod("registerAudioPolicy", policy.javaClass).invoke(am, policy) as Int
+            if (regRes != 0) return "FAIL registerAudioPolicy returned $regRes"
+
+            val pStatus = runCatching { policy.javaClass.getMethod("getStatus").invoke(policy) }.getOrNull()
+            val mixType = runCatching { mix.javaClass.getMethod("getMixType").invoke(mix) }.getOrNull()
+            val mixState = runCatching { mix.javaClass.getMethod("getMixState").invoke(mix) }.getOrNull()
+            val mixReg = runCatching { mix.javaClass.getMethod("getRegistration").invoke(mix) as? String }.getOrNull()
+            val policyMix = runCatching {
+                val cfg = policy.javaClass.getMethod("getConfig").invoke(policy)
+                val mixes = cfg.javaClass.getMethod("getMixes").invoke(cfg) as List<*>
+                mixes.firstOrNull()
+            }.getOrNull() ?: mix
+            val trkObj = policy.javaClass.getMethod("createAudioTrackSource", mix.javaClass).invoke(policy, policyMix) as? AudioTrack
+            if (trkObj != null) {
+                track = trkObj
+            } else if (!mixReg.isNullOrBlank()) {
+                // Direct fallback: build AudioTrack with USAGE_VIRTUAL_SOURCE(15) + addr=<mixReg>
+                val ab = AudioAttributes.Builder()
+                ab.javaClass.getMethod("setUsage", Int::class.javaPrimitiveType).invoke(ab, 15)
+                ab.javaClass.getMethod("addTag", String::class.java).invoke(ab, "addr=$mixReg")
+                val tFormat = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(16000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+                val tb = AudioTrack.Builder()
+                    .setAudioAttributes(ab.build())
+                    .setAudioFormat(tFormat)
+                    .setBufferSizeInBytes(maxOf(AudioTrack.getMinBufferSize(16000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 4096))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                applyShellIdentity(tb)
+                track = try {
+                    tb.build()
+                } catch (e: Throwable) {
+                    val c = e.cause ?: e
+                    return "FAIL track=null (pStatus=$pStatus mixType=$mixType mixState=$mixState reg=$mixReg) directErr=${c.javaClass.simpleName}:${c.message}"
+                }
+            } else {
+                return "FAIL createAudioTrackSource null (pStatus=$pStatus mixType=$mixType mixState=$mixState mixReg=$mixReg)"
+            }
+            val t = track ?: return "FAIL tx track null"
+            if (t.state != AudioTrack.STATE_INITIALIZED) {
+                return "FAIL tx track UNINITIALIZED (pStatus=$pStatus mixState=$mixState reg=$mixReg)"
+            }
+            t.play()
+            val silence = ByteArray(1024)
+            val w = t.write(silence, 0, silence.size)
+            "OK registered=0 trackState=${t.state} playState=${t.playState} write=$w"
+        } catch (t: Throwable) {
+            val cause = t.cause ?: t
+            "ERR ${cause.javaClass.simpleName}: ${cause.message}"
+        } finally {
+            runCatching { track?.stop(); track?.release() }
+            if (policy != null) {
+                runCatching { am.javaClass.getMethod("unregisterAudioPolicyAsync", policy.javaClass).invoke(am, policy) }
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun probeInput(source: Int, label: String): String {
         val sampleRate = 16000
@@ -420,10 +676,14 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             .setSampleRate(sampleRate)
             .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
             .build()
-        val builder = AudioRecord.Builder()
-            .setAudioSource(source)
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(bufSize)
+        val builder = try {
+            AudioRecord.Builder()
+                .setAudioSource(source)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufSize)
+        } catch (t: Throwable) {
+            return "$label: setAudioSource threw ${t.javaClass.simpleName}: ${t.message}"
+        }
         applyShellIdentity(builder)
         val rec = try {
             builder.build()
@@ -664,6 +924,206 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             runCatching { r.stop(); r.release() }
         }
         downlinkRecord = null
+    }
+
+    @SuppressLint("PrivateApi")
+    override fun startVoipUplink(sampleRate: Int): Boolean {
+        synchronized(audioLock) {
+            stopVoipUplinkLocked()
+            val am = audioManager()
+            return try {
+                val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+                val ruleBuilder = ruleBuilderCls.getDeclaredConstructor().newInstance()
+                val ruleMatchPreset = Class.forName("android.media.audiopolicy.AudioMixingRule")
+                    .getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
+                val attrBuilder = AudioAttributes.Builder()
+                attrBuilder.javaClass.getMethod("setCapturePreset", Int::class.javaPrimitiveType)
+                    .invoke(attrBuilder, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                val attrs = attrBuilder.build()
+                ruleBuilderCls.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
+                    .invoke(ruleBuilder, attrs, ruleMatchPreset)
+                val rule = ruleBuilderCls.getMethod("build").invoke(ruleBuilder)
+
+                val format = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build()
+                val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+                val mixBuilder = mixBuilderCls.getConstructor(rule.javaClass).newInstance(rule)
+                val routeLoopback = Class.forName("android.media.audiopolicy.AudioMix")
+                    .getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+                mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
+                mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeLoopback)
+                val mix = mixBuilderCls.getMethod("build").invoke(mixBuilder)
+
+                val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+                val policyBuilder = policyBuilderCls.getConstructor(Context::class.java).newInstance(getContextOrThrow())
+                policyBuilderCls.getMethod("addMix", mix.javaClass).invoke(policyBuilder, mix)
+                val policy = policyBuilderCls.getMethod("build").invoke(policyBuilder)
+
+                val regRes = am.javaClass.getMethod("registerAudioPolicy", policy.javaClass).invoke(am, policy) as Int
+                if (regRes != 0) {
+                    Log.w(TAG, "startVoipUplink registerAudioPolicy failed: $regRes")
+                    return false
+                }
+                val mixReg = runCatching { mix.javaClass.getMethod("getRegistration").invoke(mix) as? String }.getOrNull()
+                if (mixReg.isNullOrBlank()) {
+                    runCatching { am.javaClass.getMethod("unregisterAudioPolicyAsync", policy.javaClass).invoke(am, policy) }
+                    return false
+                }
+                val ab = AudioAttributes.Builder()
+                ab.javaClass.getMethod("setUsage", Int::class.javaPrimitiveType).invoke(ab, 15) // USAGE_VIRTUAL_SOURCE
+                ab.javaClass.getMethod("addTag", String::class.java).invoke(ab, "addr=$mixReg")
+                val tFormat = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+                val tb = AudioTrack.Builder()
+                    .setAudioAttributes(ab.build())
+                    .setAudioFormat(tFormat)
+                    .setBufferSizeInBytes(maxOf(AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 4096))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                applyShellIdentity(tb)
+                val track = tb.build()
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    runCatching { track.release() }
+                    runCatching { am.javaClass.getMethod("unregisterAudioPolicyAsync", policy.javaClass).invoke(am, policy) }
+                    return false
+                }
+                track.play()
+                voipTxPolicy = policy
+                voipTxTrack = track
+                Log.i(TAG, "startVoipUplink OK sr=$sampleRate reg=$mixReg")
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "startVoipUplink error: ${t.javaClass.simpleName}: ${t.message}")
+                stopVoipUplinkLocked()
+                false
+            }
+        }
+    }
+
+    override fun writeVoipUplinkPcm(data: ByteArray, offset: Int, length: Int): Int {
+        val track = synchronized(audioLock) { voipTxTrack } ?: return -1
+        return runCatching { track.write(data, offset, length, AudioTrack.WRITE_BLOCKING) }.getOrDefault(-1)
+    }
+
+    override fun stopVoipUplink() {
+        synchronized(audioLock) { stopVoipUplinkLocked() }
+    }
+
+    private fun stopVoipUplinkLocked() {
+        voipTxTrack?.let { t -> runCatching { t.stop(); t.release() } }
+        voipTxTrack = null
+        val p = voipTxPolicy
+        voipTxPolicy = null
+        if (p != null) {
+            runCatching {
+                audioManager().javaClass.getMethod("unregisterAudioPolicyAsync", p.javaClass).invoke(audioManager(), p)
+            }
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    override fun startVoipDownlink(sampleRate: Int): Boolean {
+        synchronized(audioLock) {
+            stopVoipDownlinkLocked()
+            val am = audioManager()
+            return try {
+                val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+                val ruleBuilder = ruleBuilderCls.getDeclaredConstructor().newInstance()
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .build()
+                val ruleMatchUsage = Class.forName("android.media.audiopolicy.AudioMixingRule")
+                    .getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
+                ruleBuilderCls.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
+                    .invoke(ruleBuilder, attrs, ruleMatchUsage)
+                val rule = ruleBuilderCls.getMethod("build").invoke(ruleBuilder)
+
+                val format = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+                val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+                val mixBuilder = mixBuilderCls.getConstructor(rule.javaClass).newInstance(rule)
+                val routeLoopback = Class.forName("android.media.audiopolicy.AudioMix")
+                    .getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+                mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
+                mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeLoopback)
+                val mix = mixBuilderCls.getMethod("build").invoke(mixBuilder)
+
+                val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+                val policyBuilder = policyBuilderCls.getConstructor(Context::class.java).newInstance(getContextOrThrow())
+                policyBuilderCls.getMethod("addMix", mix.javaClass).invoke(policyBuilder, mix)
+                val policy = policyBuilderCls.getMethod("build").invoke(policyBuilder)
+
+                val regRes = am.javaClass.getMethod("registerAudioPolicy", policy.javaClass).invoke(am, policy) as Int
+                if (regRes != 0) {
+                    Log.w(TAG, "startVoipDownlink registerAudioPolicy failed: $regRes")
+                    return false
+                }
+                val mixReg = runCatching { mix.javaClass.getMethod("getRegistration").invoke(mix) as? String }.getOrNull()
+                if (mixReg.isNullOrBlank()) {
+                    runCatching { am.javaClass.getMethod("unregisterAudioPolicyAsync", policy.javaClass).invoke(am, policy) }
+                    return false
+                }
+                val ab = AudioAttributes.Builder()
+                ab.javaClass.getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType).invoke(ab, 8) // REMOTE_SUBMIX
+                ab.javaClass.getMethod("addTag", String::class.java).invoke(ab, "addr=$mixReg")
+                val rFormat = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build()
+                val rb = AudioRecord.Builder()
+                    .setAudioFormat(rFormat)
+                    .setBufferSizeInBytes(maxOf(AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 4096))
+                rb.javaClass.getMethod("setAudioAttributes", AudioAttributes::class.java).invoke(rb, ab.build())
+                applyShellIdentity(rb)
+                val rec = rb.build()
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    runCatching { rec.release() }
+                    runCatching { am.javaClass.getMethod("unregisterAudioPolicyAsync", policy.javaClass).invoke(am, policy) }
+                    return false
+                }
+                rec.startRecording()
+                voipRxPolicy = policy
+                voipRxRecord = rec
+                Log.i(TAG, "startVoipDownlink OK sr=$sampleRate reg=$mixReg")
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "startVoipDownlink error: ${t.javaClass.simpleName}: ${t.message}")
+                stopVoipDownlinkLocked()
+                false
+            }
+        }
+    }
+
+    override fun readVoipDownlinkPcm(maxBytes: Int): ByteArray {
+        val rec = synchronized(audioLock) { voipRxRecord } ?: return ByteArray(0)
+        val buf = ByteArray(maxBytes.coerceIn(320, 16384))
+        val n = runCatching { rec.read(buf, 0, buf.size) }.getOrDefault(0)
+        return if (n > 0) buf.copyOf(n) else ByteArray(0)
+    }
+
+    override fun stopVoipDownlink() {
+        synchronized(audioLock) { stopVoipDownlinkLocked() }
+    }
+
+    private fun stopVoipDownlinkLocked() {
+        voipRxRecord?.let { r -> runCatching { r.stop(); r.release() } }
+        voipRxRecord = null
+        val p = voipRxPolicy
+        voipRxPolicy = null
+        if (p != null) {
+            runCatching {
+                audioManager().javaClass.getMethod("unregisterAudioPolicyAsync", p.javaClass).invoke(audioManager(), p)
+            }
+        }
     }
 
     @SuppressLint("PrivateApi")

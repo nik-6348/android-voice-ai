@@ -1300,6 +1300,9 @@ class VoiceSession private constructor(val context: Context) {
     }
 
     @Volatile private var inCallCouplingActive = false
+    @Volatile private var activeCallIsVoip = false
+    @Volatile private var voipUplinkActive = false
+    @Volatile private var voipDownlinkActive = false
     @Volatile private var shizukuUplinkActive = false
     @Volatile private var shizukuDownlinkActive = false
     @Volatile private var callHandoffActive = false
@@ -1436,9 +1439,39 @@ class VoiceSession private constructor(val context: Context) {
         // Release our MODE_IN_COMMUNICATION claim so Telephony's MODE_IN_CALL owns call routing cleanly
         callAudio.exit()
 
-        // Preferred non-root path: Shizuku IN_CALL_MUSIC (USAGE_VOICE_COMMUNICATION -> TELEPHONY_TX)
-        // + direct TELEPHONY_RX downlink capture (bypasses hardware AEC completely).
-        if (!shizukuUplinkActive && !shizukuDownlinkActive && com.nik.voiceassistant.shizuku.ShizukuCallBridge.ensureBound(3000L)) {
+        // Preferred non-root path: Shizuku IN_CALL_MUSIC (cellular) or AudioPolicy (WhatsApp/VoIP)
+        if (!shizukuUplinkActive && !shizukuDownlinkActive && !voipUplinkActive && !voipDownlinkActive &&
+            com.nik.voiceassistant.shizuku.ShizukuCallBridge.ensureBound(3000L)
+        ) {
+            val isVoipMode = activeCallIsVoip ||
+                CallHandoffController.state.value.isVoipCall ||
+                (audioManager?.mode == android.media.AudioManager.MODE_IN_COMMUNICATION)
+            if (isVoipMode) {
+                activeCallIsVoip = true
+                Log.i(TAG, "Detected VoIP call (MODE_IN_COMMUNICATION / isVoip) — using AudioPolicy TX+RX")
+                val (vUp, vDl) = withContext(Dispatchers.IO) {
+                    val up = com.nik.voiceassistant.shizuku.ShizukuCallBridge.startVoipUplink()
+                    val dl = com.nik.voiceassistant.shizuku.ShizukuCallBridge.startVoipDownlink()
+                    up to dl
+                }
+                if (vUp) {
+                    voipUplinkActive = true
+                    audioTrackManager.externalUplinkWriter = com.nik.voiceassistant.shizuku.ShizukuCallBridge::writeVoipUplinkPcm24k
+                    audioTrackManager.externalUplinkActive = true
+                    audioTrackManager.suppressAutoInterrupt = false
+                    Log.i(TAG, "Shizuku VoIP AudioPolicy TX ACTIVE")
+                }
+                if (vDl) {
+                    voipDownlinkActive = true
+                    audioRecordManager.stopRecording()
+                    startVoipDownlinkReader()
+                    Log.i(TAG, "Shizuku VoIP AudioPolicy RX ACTIVE")
+                }
+                if (vUp || vDl) {
+                    addTranscript("system", "📞 WhatsApp/VoIP AudioPolicy active (TX=$vUp • RX=$vDl)")
+                    return
+                }
+            }
             val (uplinkOk, downlinkSrc) = withContext(Dispatchers.IO) {
                 val up = com.nik.voiceassistant.shizuku.ShizukuCallBridge.startCallUplink()
                 val dl = com.nik.voiceassistant.shizuku.ShizukuCallBridge.startCallDownlink()
@@ -1489,7 +1522,7 @@ class VoiceSession private constructor(val context: Context) {
             }
         }
 
-        if (shizukuUplinkActive || shizukuDownlinkActive) return
+        if (shizukuUplinkActive || shizukuDownlinkActive || voipUplinkActive || voipDownlinkActive) return
 
         // Legacy fallback when Shizuku is not connected/ready
         audioTrackManager.setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -1510,7 +1543,48 @@ class VoiceSession private constructor(val context: Context) {
         }
     }
 
+    private fun startVoipDownlinkReader() {
+        shizukuDownlinkJob?.cancel()
+        shizukuDownlinkJob = scope.launch(Dispatchers.IO) {
+            Log.i(TAG, "VoIP AudioPolicy downlink reader started")
+            var lastLogAt = System.currentTimeMillis()
+            var maxRms = 0.0
+            while (isActive && voipDownlinkActive) {
+                val pcm = com.nik.voiceassistant.shizuku.ShizukuCallBridge.readVoipDownlinkPcm(1024)
+                if (pcm.isEmpty()) {
+                    delay(10)
+                    continue
+                }
+                val level = rms(pcm)
+                if (level > maxRms) maxRms = level
+                _micAmplitude.value = if (_isMicMuted.value || callHandoffPaused) 0f else level.toFloat().coerceIn(0f, 1f)
+                handleIncomingPcmChunk(pcm, fromDirectDownlink = true, mixedWithUplink = false)
+                val now = System.currentTimeMillis()
+                if (now - lastLogAt >= 2000L) {
+                    lastLogAt = now
+                    Log.i(TAG, "VoIP downlink level (AudioPolicy): maxRms=${"%.4f".format(maxRms)}")
+                    maxRms = 0.0
+                }
+            }
+            Log.i(TAG, "VoIP AudioPolicy downlink reader stopped")
+        }
+    }
+
     private fun exitCallCoupling() {
+        val hadVoip = voipUplinkActive || voipDownlinkActive
+        voipDownlinkActive = false
+        if (voipUplinkActive) {
+            voipUplinkActive = false
+            audioTrackManager.externalUplinkActive = false
+            audioTrackManager.externalUplinkWriter = null
+            audioTrackManager.externalUplinkMuted = false
+            audioTrackManager.localMonitorEnabled = false
+        }
+        if (hadVoip) {
+            scope.launch(Dispatchers.IO) {
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.stopVoipStreams()
+            }
+        }
         val hadShizuku = shizukuUplinkActive || shizukuDownlinkActive || shizukuDownlinkJob != null
         shizukuDownlinkActive = false
         shizukuDownlinkJob?.cancel()
@@ -1565,10 +1639,11 @@ class VoiceSession private constructor(val context: Context) {
         }
     }
 
-    private fun inPhoneCall(): Boolean = audioManager?.mode.let {
-        it == android.media.AudioManager.MODE_IN_CALL || it == android.media.AudioManager.MODE_RINGTONE ||
-            (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && it == android.media.AudioManager.MODE_CALL_SCREENING)
-    }
+    private fun inPhoneCall(): Boolean =
+        callHandoffActive || activeCallIsVoip || audioManager?.mode.let {
+            it == android.media.AudioManager.MODE_IN_CALL || it == android.media.AudioManager.MODE_RINGTONE ||
+                (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && it == android.media.AudioManager.MODE_CALL_SCREENING)
+        }
 
     private fun enableSpeakerForCallCoupling() {
         val am = audioManager ?: return
@@ -1849,7 +1924,7 @@ class VoiceSession private constructor(val context: Context) {
                 )
             )
             _isRecording.value = true
-            if (!keepMicMuted && !shizukuDownlinkActive) {
+            if (!keepMicMuted && !shizukuDownlinkActive && !voipDownlinkActive) {
                 val useComm = _callAudioMode.value && !allowCallCoupling
                 val started = if (allowCallCoupling) {
                     audioRecordManager.startRecording(
@@ -2185,8 +2260,10 @@ class VoiceSession private constructor(val context: Context) {
         neverShareNumber: Boolean = true,
         blockSensitiveCalls: Boolean = true,
         autoDisconnect: Boolean = true,
-        maxCallDurationMin: Int = 5
+        maxCallDurationMin: Int = 5,
+        isVoipCall: Boolean = false
     ) {
+        activeCallIsVoip = isVoipCall
         val owner = ownerName.trim().ifBlank { "Nikhil" }
         val dir = if (isIncoming) "incoming call from" else "active/outgoing call with"
         val numberPart = if (!callerNumber.isNullOrBlank() && callerNumber != callerLabel) " ($callerNumber)" else ""
@@ -2679,6 +2756,7 @@ class VoiceSession private constructor(val context: Context) {
         audioTrackManager.onAudioChunkPlayed = null
         callHandoffActive = false
         callHandoffPaused = false
+        activeCallIsVoip = false
         callHandoffContext = null
         callStartedAtMs = 0L
         activeCallRecordId = null

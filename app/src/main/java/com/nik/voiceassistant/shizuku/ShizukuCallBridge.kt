@@ -192,6 +192,15 @@ object ShizukuCallBridge {
         out
     }
 
+    suspend fun runVoipProbe(): String = withContext(Dispatchers.IO) {
+        val svc = getBoundService() ?: return@withContext "Service not bound. Tap 'Connect Shell Service' first."
+        val out = runCatching { svc.probeVoipAudioPolicy() }
+            .getOrElse { "VoIP probe error: ${it.javaClass.simpleName}: ${it.message}" }
+        Log.i(TAG, "\n$out")
+        _state.value = _state.value.copy(lastOutput = out)
+        out
+    }
+
     suspend fun playTestBeep(strategy: Int, freqHz: Int = 660, durationMs: Int = 2500): String =
         withContext(Dispatchers.IO) {
             val svc = service ?: return@withContext "Service not bound. Tap 'Connect Shell Service' first."
@@ -211,6 +220,71 @@ object ShizukuCallBridge {
         service?.takeIf { runCatching { it.asBinder().pingBinder() }.getOrDefault(false) }
 
     fun isReady(): Boolean = getBoundService() != null
+
+    @Volatile private var voipUplinkActive: Boolean = false
+    @Volatile private var voipDownlinkActive: Boolean = false
+
+    fun startVoipUplink(): Boolean {
+        val svc = getBoundService() ?: return false
+        val ok = runCatching { svc.startVoipUplink(DOWNLINK_RATE) }.getOrDefault(false)
+        voipUplinkActive = ok
+        if (ok) Log.i(TAG, "VoIP AudioPolicy uplink started (rate=$DOWNLINK_RATE)")
+        return ok
+    }
+
+    /** Downsamples Gemini 24 kHz PCM16 -> 16 kHz and writes to VoIP AudioPolicy TX virtual mic. */
+    fun writeVoipUplinkPcm24k(data: ByteArray, offset: Int, length: Int): Int {
+        val svc = getBoundService() ?: return -1
+        if (!voipUplinkActive || length < 6) return -1
+        val inSamples = length / 2
+        val outSamples = (inSamples / 3) * 2
+        if (outSamples <= 0) return 0
+        val out = ByteArray(outSamples * 2)
+        var inIdx = 0
+        var outIdx = 0
+        while (inIdx + 2 < inSamples && outIdx + 1 < outSamples) {
+            val base = offset + inIdx * 2
+            val s0 = ((data[base].toInt() and 0xFF) or (data[base + 1].toInt() shl 8)).toShort().toInt()
+            val s1 = ((data[base + 2].toInt() and 0xFF) or (data[base + 3].toInt() shl 8)).toShort().toInt()
+            val s2 = ((data[base + 4].toInt() and 0xFF) or (data[base + 5].toInt() shl 8)).toShort().toInt()
+            val avg = ((s1 + s2) / 2).toShort().toInt()
+            out[outIdx * 2] = (s0 and 0xFF).toByte()
+            out[outIdx * 2 + 1] = ((s0 shr 8) and 0xFF).toByte()
+            out[(outIdx + 1) * 2] = (avg and 0xFF).toByte()
+            out[(outIdx + 1) * 2 + 1] = ((avg shr 8) and 0xFF).toByte()
+            inIdx += 3
+            outIdx += 2
+        }
+        val written = runCatching { svc.writeVoipUplinkPcm(out, 0, out.size) }.getOrDefault(-1)
+        return if (written >= 0) length else -1
+    }
+
+    fun startVoipDownlink(): Boolean {
+        val svc = getBoundService() ?: return false
+        val ok = runCatching { svc.startVoipDownlink(DOWNLINK_RATE) }.getOrDefault(false)
+        voipDownlinkActive = ok
+        if (ok) Log.i(TAG, "VoIP AudioPolicy downlink started (rate=$DOWNLINK_RATE)")
+        return ok
+    }
+
+    fun readVoipDownlinkPcm(maxBytes: Int = 1024): ByteArray {
+        val svc = getBoundService() ?: return ByteArray(0)
+        if (!voipDownlinkActive) return ByteArray(0)
+        return runCatching { svc.readVoipDownlinkPcm(maxBytes) }.getOrDefault(ByteArray(0))
+    }
+
+    fun stopVoipStreams() {
+        val svc = getBoundService()
+        val hadUp = voipUplinkActive
+        val hadDl = voipDownlinkActive
+        voipUplinkActive = false
+        voipDownlinkActive = false
+        if (svc != null && (hadUp || hadDl)) {
+            Log.i(TAG, "Stopping VoIP AudioPolicy streams (uplink=$hadUp, downlink=$hadDl)")
+            runCatching { svc.stopVoipUplink() }
+            runCatching { svc.stopVoipDownlink() }
+        }
+    }
 
     /**
      * Ensures the Shizuku shell UserService is bound (useful after app reinstall / process restart

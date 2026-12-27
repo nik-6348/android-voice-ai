@@ -7,6 +7,7 @@ package com.nik.voiceassistant;
 interface ICallAudioInjectionService {
     String getStatus();
     String probeCapabilities();
+    String probeVoipAudioPolicy();
     String playTestBeep(int freqHz, int durationMs, int strategy);
     boolean startUplink(int sampleRate, int strategy);
     int writeUplinkPcm(in byte[] data, int offset, int length);
@@ -14,6 +15,12 @@ interface ICallAudioInjectionService {
     boolean startDownlink(int sampleRate, int source);
     byte[] readDownlinkPcm(int maxBytes);
     void stopDownlink();
+    boolean startVoipUplink(int sampleRate);
+    int writeVoipUplinkPcm(in byte[] data, int offset, int length);
+    void stopVoipUplink();
+    boolean startVoipDownlink(int sampleRate);
+    byte[] readVoipDownlinkPcm(int maxBytes);
+    void stopVoipDownlink();
     boolean acceptRingingCall();
     boolean endCall();
     int getCallState();

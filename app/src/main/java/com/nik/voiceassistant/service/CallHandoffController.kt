@@ -93,6 +93,7 @@ object CallHandoffController {
         val callerNumber: String? = null,
         val callerName: String? = null,
         val isIncoming: Boolean = false,
+        val isVoipCall: Boolean = false,
         val callStartedAtMs: Long = 0L,
         val autoAnswerRemainingSec: Int = 0,
         val muteUserMic: Boolean = true,
@@ -138,6 +139,9 @@ object CallHandoffController {
     @Volatile private var initialized = false
     @Volatile private var shivHandledThisCall = false
     @Volatile private var answeringNow = false
+    @Volatile private var voipAnswerIntent: PendingIntent? = null
+    @Volatile private var voipEndIntent: PendingIntent? = null
+    @Volatile private var voipPackage: String? = null
     private var autoAnswerJob: Job? = null
 
     fun init(context: Context) {
@@ -483,6 +487,8 @@ object CallHandoffController {
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 cancelAutoAnswer()
                 val cur = _state.value
+                val amMode = runCatching { context.getSystemService(android.media.AudioManager::class.java)?.mode }.getOrNull()
+                val detectedVoip = cur.isVoipCall || amMode == android.media.AudioManager.MODE_IN_COMMUNICATION
                 val nextPhase = when {
                     answeringNow || cur.phase == Phase.SHIV_ACTIVE -> Phase.SHIV_ACTIVE
                     cur.phase == Phase.SHIV_PAUSED -> Phase.SHIV_PAUSED
@@ -492,10 +498,11 @@ object CallHandoffController {
                     phase = nextPhase,
                     callerNumber = number ?: cur.callerNumber,
                     callerName = contactName ?: cur.callerName,
+                    isVoipCall = detectedVoip,
                     autoAnswerRemainingSec = 0,
                     statusNote = if (nextPhase == Phase.SHIV_ACTIVE) "Shiv is handling the call" else "Ready to send to Shiv"
                 )
-                Log.i(TAG, "CALL_STATE_OFFHOOK -> $nextPhase")
+                Log.i(TAG, "CALL_STATE_OFFHOOK -> $nextPhase (voip=$detectedVoip, amMode=$amMode)")
                 updateNotification(context)
             }
 
@@ -558,6 +565,91 @@ object CallHandoffController {
         autoAnswerJob = null
     }
 
+    fun onVoipCallNotification(
+        context: Context,
+        pkg: String,
+        callerLabel: String,
+        isIncoming: Boolean,
+        answerIntent: PendingIntent?,
+        endIntent: PendingIntent?
+    ) {
+        init(context)
+        val cur = _state.value
+        // Don't interrupt an active cellular call with a VoIP notification
+        if (cur.inCall && !cur.isVoipCall) return
+
+        voipPackage = pkg
+        if (answerIntent != null) voipAnswerIntent = answerIntent
+        if (endIntent != null) voipEndIntent = endIntent
+
+        val appTag = if (pkg == "com.whatsapp.w4b") "WA Business" else "WhatsApp"
+        val displayCaller = if (callerLabel.contains("WhatsApp", ignoreCase = true)) callerLabel else "$callerLabel ($appTag)"
+
+        if (isIncoming && cur.phase != Phase.SHIV_ACTIVE && cur.phase != Phase.SHIV_PAUSED) {
+            val alreadyRinging = cur.phase == Phase.RINGING && cur.isVoipCall
+            if (!alreadyRinging) shivHandledThisCall = false
+            _state.value = cur.copy(
+                phase = Phase.RINGING,
+                callerName = displayCaller,
+                callerNumber = null,
+                isIncoming = true,
+                isVoipCall = true,
+                statusNote = if (cur.awayMode && !alreadyRinging) "Auto-answer in ${cur.autoAnswerDelaySec}s" else "Tap Send to Shiv"
+            )
+            Log.i(TAG, "VoIP RINGING: $displayCaller (away=${cur.awayMode}, repeat=$alreadyRinging)")
+            if (cur.awayMode && !alreadyRinging) startAutoAnswerCountdown()
+        } else if (!isIncoming && cur.phase == Phase.IDLE) {
+            shivHandledThisCall = false
+            _state.value = cur.copy(
+                phase = Phase.USER_CALL,
+                callerName = displayCaller,
+                callerNumber = null,
+                isIncoming = false,
+                isVoipCall = true,
+                statusNote = "Ready to send to Shiv"
+            )
+            Log.i(TAG, "VoIP USER_CALL: $displayCaller")
+        } else if (cur.isVoipCall && cur.callerName.isNullOrBlank()) {
+            _state.value = cur.copy(callerName = displayCaller)
+        }
+    }
+
+    fun onVoipCallEnded(context: Context, pkg: String) {
+        init(context)
+        val cur = _state.value
+        if (!cur.isVoipCall || (voipPackage != null && voipPackage != pkg)) return
+        cancelAutoAnswer()
+        answeringNow = false
+        val wasShiv = shivHandledThisCall || cur.phase == Phase.SHIV_ACTIVE || cur.phase == Phase.SHIV_PAUSED
+        val session = VoiceSession.get(context)
+        if (wasShiv) {
+            val record = session.finishCallHandoffAndSummarize(
+                callerLabel = cur.callerLabel,
+                callerNumber = null,
+                isIncoming = cur.isIncoming,
+                onSummaryReady = { updated -> postSummaryNotification(context, updated) }
+            )
+            postSummaryNotification(context, record)
+            openSummary(context, record.id)
+        }
+        shivHandledThisCall = false
+        voipAnswerIntent = null
+        voipEndIntent = null
+        voipPackage = null
+        _state.value = cur.copy(
+            phase = Phase.IDLE,
+            callerNumber = null,
+            callerName = null,
+            isIncoming = false,
+            isVoipCall = false,
+            callStartedAtMs = 0L,
+            autoAnswerRemainingSec = 0,
+            sensitiveWarning = "",
+            statusNote = ""
+        )
+        Log.i(TAG, "VoIP CALL ENDED (wasShiv=$wasShiv)")
+    }
+
     /** Sends the ringing or active call straight to Shiv (answers first if ringing). */
     fun sendToShiv() {
         val ctx = appContext ?: return
@@ -573,6 +665,7 @@ object CallHandoffController {
         }
         scope.launch {
             shivHandledThisCall = true
+            val isVoip = cur.isVoipCall
             if (cur.phase == Phase.RINGING) {
                 answeringNow = true
                 _state.value = cur.copy(
@@ -582,10 +675,14 @@ object CallHandoffController {
                 )
                 updateNotification(ctx)
                 ShizukuCallBridge.ensureBound(2000L)
-                val answered = answerCallBestEffort(ctx)
-                Log.i(TAG, "sendToShiv answerCallBestEffort -> $answered")
-                // Give telephony audio path a short window to enter MODE_IN_CALL before opening IN_CALL_MUSIC
-                delay(if (answered) 1100L else 500L)
+                val answered = if (isVoip) {
+                    runCatching { voipAnswerIntent?.send(); voipAnswerIntent != null }.getOrDefault(false)
+                } else {
+                    answerCallBestEffort(ctx)
+                }
+                Log.i(TAG, "sendToShiv answer (voip=$isVoip) -> $answered")
+                // Give telephony / WhatsApp audio path a short window to enter IN_CALL / IN_COMMUNICATION
+                delay(if (answered) 1200L else 600L)
             } else {
                 _state.value = cur.copy(
                     phase = Phase.SHIV_ACTIVE,
@@ -611,7 +708,8 @@ object CallHandoffController {
                 neverShareNumber = _state.value.neverShareNumber,
                 blockSensitiveCalls = _state.value.blockSensitiveCalls,
                 autoDisconnect = _state.value.autoDisconnect,
-                maxCallDurationMin = _state.value.maxCallDurationMin
+                maxCallDurationMin = _state.value.maxCallDurationMin,
+                isVoipCall = isVoip
             )
             _state.value = _state.value.copy(statusNote = "Shiv is talking")
             updateNotification(ctx)
@@ -652,10 +750,17 @@ object CallHandoffController {
         VoiceSession.get(ctx).whisperInCall(clean)
     }
 
-    /** Ends the active/ringing cellular call via Shizuku (fallback: TelecomManager). */
+    /** Ends the active/ringing cellular or WhatsApp VoIP call. */
     fun endCall() {
         val ctx = appContext ?: return
         cancelAutoAnswer()
+        if (_state.value.isVoipCall) {
+            val sent = runCatching { voipEndIntent?.send(); voipEndIntent != null }.getOrDefault(false)
+            Log.i(TAG, "endCall (VoIP) -> $sent")
+            val pkg = voipPackage ?: "com.whatsapp"
+            onVoipCallEnded(ctx, pkg)
+            return
+        }
         scope.launch(Dispatchers.IO) {
             val ok = ShizukuCallBridge.endCall() || endCallViaTelecom(ctx)
             Log.i(TAG, "endCall -> $ok")

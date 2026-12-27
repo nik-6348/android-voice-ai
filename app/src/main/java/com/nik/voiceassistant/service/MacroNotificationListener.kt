@@ -26,6 +26,8 @@ class MacroNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "MacroNotifications"
+        private val VOIP_CALL_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
+        @Volatile private var activeVoipNotifKey: String? = null
 
         fun isEnabled(context: Context): Boolean {
             val me = ComponentName(context, MacroNotificationListener::class.java).flattenToString()
@@ -76,6 +78,36 @@ class MacroNotificationListener : NotificationListenerService() {
         val (rawTitle, rawText) = extractDetails(notification)
         val title = Redactor.forModel(rawTitle)
         val text = Redactor.forModel(rawText)
+
+        // Detect WhatsApp / WhatsApp Business incoming or ongoing VoIP calls
+        if (sbn.packageName in VOIP_CALL_PACKAGES && notification.category == Notification.CATEGORY_CALL) {
+            val actions = notification.actions.orEmpty()
+            val answerAction = actions.firstOrNull { act ->
+                val t = act.title?.toString().orEmpty().lowercase()
+                t.contains("answer") || t.contains("accept") || t.contains("pick")
+            }?.actionIntent
+            val endAction = actions.firstOrNull { act ->
+                val t = act.title?.toString().orEmpty().lowercase()
+                t.contains("decline") || t.contains("reject") || t.contains("hang") ||
+                    t.contains("end") || t.contains("dismiss")
+            }?.actionIntent
+            val lowerText = text.lowercase()
+            val isIncoming = answerAction != null ||
+                lowerText.contains("incoming") || lowerText.contains("ringing")
+            val isMissed = lowerText.contains("missed")
+            if (!isMissed) {
+                activeVoipNotifKey = sbn.key
+                CallHandoffController.onVoipCallNotification(
+                    context = applicationContext,
+                    pkg = sbn.packageName,
+                    callerLabel = title.ifBlank { "WhatsApp call" },
+                    isIncoming = isIncoming,
+                    answerIntent = answerAction,
+                    endIntent = endAction
+                )
+            }
+            return
+        }
 
         Log.i(TAG, "Notification received: pkg=${sbn.packageName} app='$appLabel' sender='$title' text='${text.take(60)}'")
 
@@ -168,6 +200,11 @@ class MacroNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        DirectReplyManager.unregister(sbn?.key)
+        val n = sbn ?: return
+        DirectReplyManager.unregister(n.key)
+        if (n.key == activeVoipNotifKey && n.packageName in VOIP_CALL_PACKAGES) {
+            activeVoipNotifKey = null
+            CallHandoffController.onVoipCallEnded(applicationContext, n.packageName)
+        }
     }
 }
