@@ -74,6 +74,7 @@ class TaintTracker(private val ownPackageName: String = "com.nik.voiceassistant"
         private val STRICT_SEND_VERB = Regex("""(?i)\b(send|bhej\w*|reply|forward|tweet|post|likh\s*do|kar\s*do\s+reply)\b|भेज|जवाब""")
         private val STRICT_CALL_VERB = Regex("""(?i)\b(call|phone|dial|ring|lagao|laga\s*do|mila\s*do)\b|कॉल|फ़ोन|फोन""")
         private val STRICT_DELETE_VERB = Regex("""(?i)\b(delete|remove|hata\w*|mita\w*|uninstall|erase)\b|डिलीट|हटा|मिटा""")
+        private val STRICT_MEMORY_VERB = Regex("""(?i)\b(remember|yaad\s*rakh\w*|save\s+(?:this|fact|preference|note|memory)|forget|bhool\s*jao)\b|याद\s*रख|भूल\s*जा""")
         private val NEGATED_ACTION = Regex("""(?i)\b(don'?t|do not|never|mat|nahi|nahin|na)\b|नहीं|मत""")
 
     /**
@@ -94,12 +95,14 @@ class TaintTracker(private val ownPackageName: String = "com.nik.voiceassistant"
         val askedSend = !hasNegation && STRICT_SEND_VERB.containsMatchIn(preTaintUserText)
         val askedCall = !hasNegation && STRICT_CALL_VERB.containsMatchIn(preTaintUserText)
         val askedDelete = !hasNegation && STRICT_DELETE_VERB.containsMatchIn(preTaintUserText)
+        val askedMemory = !hasNegation && STRICT_MEMORY_VERB.containsMatchIn(preTaintUserText)
 
         return when (toolName) {
             "send_sms" -> if (!askedSend) "Send SMS (screen/web content was read by AI from $src)" else null
             "reply_notification" -> if (!askedSend) "Reply to message (untrusted content was read from $src)" else null
-            "make_call" -> if (!askedCall) "Place call (untrusted content was read from $src)" else null
+            "make_call", "call_and_talk" -> if (!askedCall) "Place call (untrusted content was read from $src)" else null
             "unlock_phone" -> "Unlock device after reading $src"
+            "remember_fact", "forget_fact" -> if (!askedMemory) "Modify saved AI memory after reading $src" else null
             "register_webhook", "create_automation", "edit_automation", "schedule_followup" ->
                 "Modify automation/webhook after reading $src"
             "delete_automation" -> if (!askedDelete) "Delete automation after reading $src" else null

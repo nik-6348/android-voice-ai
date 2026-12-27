@@ -16,6 +16,17 @@ class LocalFastPathRouterTest {
         assertEquals(LocalFastPathRouter.FastAction.Bluetooth(false), LocalFastPathRouter.match("bt off"))
         assertEquals(LocalFastPathRouter.FastAction.DarkMode(true), LocalFastPathRouter.match("enable dark mode"))
         assertEquals(LocalFastPathRouter.FastAction.DarkMode(false), LocalFastPathRouter.match("switch to light mode"))
+        assertEquals(LocalFastPathRouter.FastAction.MobileData(true), LocalFastPathRouter.match("turn on mobile data"))
+        assertEquals(LocalFastPathRouter.FastAction.MobileData(false), LocalFastPathRouter.match("mobile data band karo"))
+        assertEquals(LocalFastPathRouter.FastAction.Brightness(55), LocalFastPathRouter.match("set brightness to 55%"))
+        assertEquals(LocalFastPathRouter.FastAction.Brightness(-1), LocalFastPathRouter.match("enable auto brightness"))
+        assertEquals(LocalFastPathRouter.FastAction.Brightness(100), LocalFastPathRouter.match("full brightness karo"))
+        assertEquals(LocalFastPathRouter.FastAction.Dnd(true), LocalFastPathRouter.match("turn on do not disturb"))
+        assertEquals(LocalFastPathRouter.FastAction.Dnd(false), LocalFastPathRouter.match("dnd off"))
+        assertEquals(LocalFastPathRouter.FastAction.BatterySaver(true), LocalFastPathRouter.match("battery saver chalu karo"))
+        assertEquals(LocalFastPathRouter.FastAction.BatterySaver(false), LocalFastPathRouter.match("power saver off"))
+        assertEquals(LocalFastPathRouter.FastAction.Location(true), LocalFastPathRouter.match("gps on"))
+        assertEquals(LocalFastPathRouter.FastAction.Location(false), LocalFastPathRouter.match("location band karo"))
     }
 
     @Test

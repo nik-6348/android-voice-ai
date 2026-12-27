@@ -190,12 +190,36 @@ object ShizukuCallBridge {
 
     /**
      * Toggles deterministic OS settings via UID 2000 in ~20ms without leaving the current screen.
-     * Supports "wifi", "bluetooth", "mobile_data", "dark_mode". Returns false if Shizuku isn't ready.
+     * Supports "wifi", "bluetooth", "mobile_data", "dark_mode", "dnd", "battery_saver", "location",
+     * "statusbar". Returns false if Shizuku isn't ready.
      */
     fun setSystemToggle(feature: String, enabled: Boolean): Boolean {
         val svc = getBoundService() ?: return false
         return runCatching { svc.setSystemSettingToggle(feature, enabled) }
             .onFailure { Log.w(TAG, "setSystemToggle($feature=$enabled) failed: ${it.message}") }
+            .getOrDefault(false)
+    }
+
+    /** Sets manual screen brightness (0..100%) or restores auto-brightness when [percent] < 0. */
+    fun setScreenBrightness(percent: Int): Boolean {
+        val svc = getBoundService() ?: return false
+        return runCatching { svc.setScreenBrightness(percent) }
+            .onFailure { Log.w(TAG, "setScreenBrightness($percent) failed: ${it.message}") }
+            .getOrDefault(false)
+    }
+
+    fun injectTap(x: Int, y: Int, longPress: Boolean = false): Boolean {
+        val svc = getBoundService() ?: return false
+        val action = if (longPress) "long_press" else "tap"
+        return runCatching { svc.injectInput(action, x, y, 0, 0, null) }
+            .onFailure { Log.w(TAG, "injectTap($x,$y) failed: ${it.message}") }
+            .getOrDefault(false)
+    }
+
+    fun injectSwipe(x1: Int, y1: Int, x2: Int, y2: Int): Boolean {
+        val svc = getBoundService() ?: return false
+        return runCatching { svc.injectInput("swipe", x1, y1, x2, y2, null) }
+            .onFailure { Log.w(TAG, "injectSwipe failed: ${it.message}") }
             .getOrDefault(false)
     }
 

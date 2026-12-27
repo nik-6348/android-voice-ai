@@ -341,6 +341,80 @@ class DeviceToolExecutor(
             required = listOf("enabled" to param("boolean", "true = on, false = off"))
         ),
         function(
+            "toggle_mobile_data",
+            "Turns Mobile Data on or off instantly via Shizuku when available, or opens network settings.",
+            required = listOf("enabled" to param("boolean", "true = on, false = off"))
+        ),
+        function(
+            "set_brightness",
+            "Sets screen brightness immediately via Shizuku (0 to 100 percent), or restores auto-brightness when percent=-1.",
+            required = listOf("percent" to param("integer", "Brightness level 0-100, or -1 for auto-brightness"))
+        ),
+        function(
+            "toggle_dnd",
+            "Turns Do Not Disturb (DND) mode on or off instantly via Shizuku.",
+            required = listOf("enabled" to param("boolean", "true = on, false = off"))
+        ),
+        function(
+            "toggle_battery_saver",
+            "Turns Battery Saver mode on or off instantly via Shizuku.",
+            required = listOf("enabled" to param("boolean", "true = on, false = off"))
+        ),
+        function(
+            "toggle_location",
+            "Turns GPS / Location Services on or off instantly via Shizuku.",
+            required = listOf("enabled" to param("boolean", "true = on, false = off"))
+        ),
+        function(
+            "tap_coordinates",
+            "Injects a raw screen tap at pixel (x, y) via Shizuku UID 2000 when Accessibility read_screen has no clickable element (Flutter apps, games, canvas controls). Only use after inspecting coordinates via look_at_screen.",
+            required = listOf(
+                "x" to param("integer", "Horizontal pixel coordinate (0..10000)"),
+                "y" to param("integer", "Vertical pixel coordinate (0..10000)")
+            ),
+            optional = listOf(
+                "long_press" to param("boolean", "true = 650ms long press instead of tap"),
+                "expect" to param("string", "What you expect to change on screen after the tap")
+            )
+        ),
+        function(
+            "call_and_talk",
+            "Places an outgoing phone call AND hands the live voice conversation over to Shiv so Shiv talks directly with the recipient on the user's behalf (e.g. confirm an appointment, ask shop hours, deliver a message). Always resolve contact via find_contact first if no phone number was given.",
+            required = listOf(
+                "number" to param("string", "Destination phone number, e.g. +919876543210"),
+                "purpose" to param("string", "Exact objective or message for Shiv to handle on the call")
+            ),
+            optional = listOf(
+                "contact_name" to param("string", "Recipient name for display and greeting"),
+                "language" to param("string", "Opening call language", enum = listOf("english", "hindi", "hinglish"))
+            )
+        ),
+        function(
+            "remember_fact",
+            "Saves a stable personal fact, preference, contact nickname, or standing rule into encrypted long-term AI memory (e.g. favorite food, home address label, preferred airline, doctor's name). NEVER store passwords, OTPs, PINs, card numbers, or API keys.",
+            required = listOf(
+                "key" to param("string", "Short topic label, e.g. 'Home Wi-Fi name' or 'Preferred coffee'"),
+                "value" to param("string", "Fact/preference details to remember")
+            ),
+            optional = listOf(
+                "category" to param("string", "preference | contact | routine | profile | general")
+            )
+        ),
+        function(
+            "recall_memory",
+            "Searches encrypted long-term AI memory for previously saved user facts, preferences, aliases, or standing instructions.",
+            optional = listOf(
+                "query" to param("string", "Search topic or keyword; leave empty for most recent saved facts")
+            )
+        ),
+        function(
+            "forget_fact",
+            "Deletes a saved fact from long-term AI memory by its key or id.",
+            required = listOf(
+                "key" to param("string", "Fact key or id to remove")
+            )
+        ),
+        function(
             "get_time",
             "Returns the phone's current local date, time, day of week, and timezone — live from the device. " +
                 "Call this whenever the user asks what time or date it is, or when you need the current time for a calculation. " +
@@ -508,6 +582,7 @@ class DeviceToolExecutor(
         "update_plan", "complete_step", "read_screen", "look_at_screen", "list_apps",
         "find_contact", "list_recent_messages", "list_automations",
         "web_search", "research", "get_time", "show_choices",
+        "remember_fact", "recall_memory", "forget_fact",
         "create_automation", "edit_automation", "delete_automation",
         "end_conversation", "wait"
     )
@@ -828,6 +903,79 @@ class DeviceToolExecutor(
                     mapOf("success" to true, "message" to toggleDarkMode(enabled))
                 }
 
+                "toggle_mobile_data" -> {
+                    val enabled = bool("enabled") ?: str("state")?.equals("on", ignoreCase = true) ?: true
+                    mapOf("success" to true, "message" to toggleMobileData(enabled))
+                }
+
+                "set_brightness" -> {
+                    val pct = int("percent") ?: return mapOf("error" to "Give percent (0-100) or -1 for auto")
+                    mapOf("success" to true, "message" to setBrightness(pct))
+                }
+
+                "toggle_dnd" -> {
+                    val enabled = bool("enabled") ?: str("state")?.equals("on", ignoreCase = true) ?: true
+                    mapOf("success" to true, "message" to toggleDnd(enabled))
+                }
+
+                "toggle_battery_saver" -> {
+                    val enabled = bool("enabled") ?: str("state")?.equals("on", ignoreCase = true) ?: true
+                    mapOf("success" to true, "message" to toggleBatterySaver(enabled))
+                }
+
+                "toggle_location" -> {
+                    val enabled = bool("enabled") ?: str("state")?.equals("on", ignoreCase = true) ?: true
+                    mapOf("success" to true, "message" to toggleLocation(enabled))
+                }
+
+                "tap_coordinates" -> {
+                    val x = int("x") ?: return mapOf("error" to "Give x coordinate")
+                    val y = int("y") ?: return mapOf("error" to "Give y coordinate")
+                    tapCoordinates(x, y, bool("long_press") == true)
+                }
+
+                "call_and_talk" -> {
+                    val number = str("number") ?: return mapOf("error" to "Give destination phone number")
+                    val purpose = str("purpose") ?: return mapOf("error" to "Give clear purpose for the call")
+                    val contactName = str("contact_name")
+                    val risk = if (ActionGuard.isDialCode(number)) ActionGuard.Risk.DIAL_CODE else ActionGuard.Risk.CALL
+                    val display = contactName?.let { "$it ($number)" } ?: number
+                    gate(risk, "call_ai:${digits(number)}", "Have Shiv call $display", trusted)
+                        ?: callAndTalk(number, contactName, purpose, str("language"))
+                }
+
+                "remember_fact" -> {
+                    val key = str("key") ?: return mapOf("error" to "Give a short key/label for this memory")
+                    val value = str("value") ?: return mapOf("error" to "Give the value to remember")
+                    val cat = str("category") ?: "general"
+                    com.nik.voiceassistant.data.memory.MemoryStore.remember(context, key, value, cat).fold(
+                        onSuccess = { fact ->
+                            mapOf("success" to true, "saved" to mapOf("id" to fact.id, "key" to fact.key, "value" to fact.value, "category" to fact.category))
+                        },
+                        onFailure = { err ->
+                            mapOf("success" to false, "error" to (err.message ?: "Could not store memory"))
+                        }
+                    )
+                }
+
+                "recall_memory" -> {
+                    val query = str("query").orEmpty()
+                    val matches = com.nik.voiceassistant.data.memory.MemoryStore.recall(context, query, limit = 8)
+                    mapOf(
+                        "count" to matches.size,
+                        "facts" to matches.map { f ->
+                            mapOf("id" to f.id, "key" to f.key, "value" to f.value, "category" to f.category)
+                        }
+                    )
+                }
+
+                "forget_fact" -> {
+                    val key = str("key") ?: return mapOf("error" to "Give the fact key or id to forget")
+                    val removed = com.nik.voiceassistant.data.memory.MemoryStore.forget(context, key)
+                    if (removed != null) mapOf("success" to true, "forgotten" to removed.key)
+                    else mapOf("success" to false, "error" to "No saved memory matches '$key'")
+                }
+
                 "schedule_followup" -> {
                     val instruction = str("instruction")?.trim()
                     val minutes = int("in_minutes")
@@ -1112,7 +1260,7 @@ class DeviceToolExecutor(
     @Volatile private var pendingVerifyResult: VerifyResult? = null
 
     // Tools that change the screen: the same screen after several of these in a row means no progress
-    private val acting = setOf("tap", "type_text", "scroll", "swipe", "navigate", "launch_intent", "open_app", "open_website", "wait")
+    private val acting = setOf("tap", "tap_coordinates", "type_text", "scroll", "swipe", "navigate", "launch_intent", "open_app", "open_website", "wait")
     private var lastScreenHash = 0
     private var sameScreenStreak = 0
     private val recentCalls = ArrayDeque<String>()
@@ -2002,5 +2150,101 @@ class DeviceToolExecutor(
             context.startActivity(intent)
             "Opened Display settings (Shizuku not bound); read_screen and tap Dark theme"
         }.getOrElse { "Dark mode toggle error: ${it.message}" }
+    }
+
+    /** Toggles Mobile Data in ~20ms via Shizuku UID 2000 when connected, else opens Mobile Network settings. */
+    fun toggleMobileData(enabled: Boolean): String {
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.setSystemToggle("mobile_data", enabled)) {
+            return "Mobile data ${if (enabled) "enabled" else "disabled"} instantly"
+        }
+        return runCatching {
+            val intent = Intent(Settings.ACTION_DATA_ROAMING_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            "Opened Mobile Network settings (Shizuku not bound); read_screen and toggle Mobile data"
+        }.getOrElse { "Mobile data toggle error: ${it.message}" }
+    }
+
+    /** Sets screen brightness (0-100%, or -1 for auto) via Shizuku UID 2000. */
+    fun setBrightness(percent: Int): String {
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.setScreenBrightness(percent)) {
+            return if (percent < 0) "Auto-brightness enabled instantly"
+            else "Brightness set to ${percent.coerceIn(0, 100)}% instantly"
+        }
+        return runCatching {
+            val intent = Intent(Settings.ACTION_DISPLAY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            "Opened Display settings (Shizuku not bound)"
+        }.getOrElse { "Brightness control error: ${it.message}" }
+    }
+
+    /** Toggles Do Not Disturb via Shizuku UID 2000. */
+    fun toggleDnd(enabled: Boolean): String {
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.setSystemToggle("dnd", enabled)) {
+            return "Do Not Disturb ${if (enabled) "enabled" else "disabled"} instantly"
+        }
+        return runCatching {
+            val intent = Intent("android.settings.ZEN_MODE_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            "Opened Do Not Disturb settings (Shizuku not bound)"
+        }.getOrElse { "DND toggle error: ${it.message}" }
+    }
+
+    /** Toggles Battery Saver via Shizuku UID 2000. */
+    fun toggleBatterySaver(enabled: Boolean): String {
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.setSystemToggle("battery_saver", enabled)) {
+            return "Battery Saver ${if (enabled) "enabled" else "disabled"} instantly"
+        }
+        return runCatching {
+            val intent = Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            "Opened Battery Saver settings (Shizuku not bound)"
+        }.getOrElse { "Battery Saver toggle error: ${it.message}" }
+    }
+
+    /** Toggles Location / GPS via Shizuku UID 2000. */
+    fun toggleLocation(enabled: Boolean): String {
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.setSystemToggle("location", enabled)) {
+            return "Location ${if (enabled) "enabled" else "disabled"} instantly"
+        }
+        return runCatching {
+            val intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            "Opened Location settings (Shizuku not bound)"
+        }.getOrElse { "Location toggle error: ${it.message}" }
+    }
+
+    /** Injects raw coordinates tap via Shizuku UID 2000 for canvas/Flutter/game elements. */
+    private fun tapCoordinates(x: Int, y: Int, longPress: Boolean): Map<String, Any?> {
+        if (!com.nik.voiceassistant.shizuku.ShizukuCallBridge.isReady()) {
+            return mapOf("success" to false, "error" to "Shizuku shell service is not bound; use normal tap or open Shizuku.")
+        }
+        val before = PhoneAgentService.instance?.activeSnapshot()
+        val ok = com.nik.voiceassistant.shizuku.ShizukuCallBridge.injectTap(x, y, longPress)
+        if (!ok) {
+            return mapOf("success" to false, "error" to "Invalid coordinates ($x,$y) or input injection failed.")
+        }
+        Thread.sleep(250)
+        return withScreen(mapOf("success" to true, "tapped" to "$x,$y", "long_press" to longPress), before)
+    }
+
+    /** Starts an autonomous outgoing AI call managed by CallHandoffController + VoiceSession. */
+    private fun callAndTalk(number: String, contactName: String?, purpose: String, language: String?): Map<String, Any?> {
+        lastDialed = null
+        val res = com.nik.voiceassistant.service.CallHandoffController.startOutgoingAiCall(
+            context = context,
+            number = number,
+            contactLabel = contactName,
+            purpose = purpose,
+            languageKey = language
+        )
+        if (!res.success) {
+            return mapOf("success" to false, "error" to (res.error ?: "Failed to start outgoing AI call"))
+        }
+        return mapOf(
+            "success" to true,
+            "calling" to res.calling,
+            "purpose" to purpose,
+            "next" to "Outgoing AI call is dialing now and Shiv will automatically speak once answered. Give a brief 1-line acknowledgment ('Calling now, main baat kar loonga') and stop talking."
+        )
     }
 }

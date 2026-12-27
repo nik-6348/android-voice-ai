@@ -139,6 +139,7 @@ object CallHandoffController {
     @Volatile private var initialized = false
     @Volatile private var shivHandledThisCall = false
     @Volatile private var answeringNow = false
+    @Volatile private var pendingOutgoingAiCall: OutgoingAiCallLogic.PendingCall? = null
     @Volatile private var voipAnswerIntent: PendingIntent? = null
     @Volatile private var voipEndIntent: PendingIntent? = null
     @Volatile private var voipPackage: String? = null
@@ -489,6 +490,57 @@ object CallHandoffController {
                 val cur = _state.value
                 val amMode = runCatching { context.getSystemService(android.media.AudioManager::class.java)?.mode }.getOrNull()
                 val detectedVoip = cur.isVoipCall || amMode == android.media.AudioManager.MODE_IN_COMMUNICATION
+                val pendingOut = pendingOutgoingAiCall?.takeIf {
+                    OutgoingAiCallLogic.isPendingValid(it, System.currentTimeMillis())
+                }
+                if (pendingOut != null && cur.phase != Phase.SHIV_ACTIVE) {
+                    pendingOutgoingAiCall = null
+                    shivHandledThisCall = true
+                    val lang = CallLanguage.fromKey(pendingOut.languageKey)
+                    _state.value = cur.copy(
+                        phase = Phase.SHIV_ACTIVE,
+                        callerNumber = number ?: cur.callerNumber ?: pendingOut.number,
+                        callerName = contactName ?: cur.callerName ?: pendingOut.contactLabel,
+                        isIncoming = false,
+                        isVoipCall = detectedVoip,
+                        callStartedAtMs = System.currentTimeMillis(),
+                        autoAnswerRemainingSec = 0,
+                        statusNote = "Connecting Shiv (outgoing AI call)…"
+                    )
+                    updateNotification(context)
+                    Log.i(TAG, "CALL_STATE_OFFHOOK -> auto-attaching Shiv to outgoing AI call (${pendingOut.contactLabel})")
+                    scope.launch {
+                        val session = VoiceSession.get(context)
+                        if (!session.allowAssistantDuringCalls.value) {
+                            session.setAllowAssistantDuringCalls(true)
+                        }
+                        ShizukuCallBridge.ensureBound(2500L)
+                        delay(700L)
+                        if (_state.value.phase != Phase.SHIV_ACTIVE) return@launch
+                        session.setCallLocalMonitor(false)
+                        openLiveFullScreen(context)
+                        session.startCallHandoffSession(
+                            callerLabel = _state.value.callerLabel,
+                            callerNumber = _state.value.callerNumber,
+                            isIncoming = false,
+                            ownerName = getOwnerName(context),
+                            ownerNote = pendingOut.purpose,
+                            muteUserMic = pendingOut.muteUserMic,
+                            initialLanguage = lang,
+                            autoMatchLanguage = _state.value.autoMatchLanguage,
+                            waitForCallerHello = true,
+                            neverShareNumber = _state.value.neverShareNumber,
+                            blockSensitiveCalls = _state.value.blockSensitiveCalls,
+                            autoDisconnect = _state.value.autoDisconnect,
+                            maxCallDurationMin = _state.value.maxCallDurationMin,
+                            isVoipCall = _state.value.isVoipCall,
+                            outgoingPurpose = pendingOut.purpose
+                        )
+                        _state.value = _state.value.copy(statusNote = "Shiv is talking (outgoing)")
+                        updateNotification(context)
+                    }
+                    return
+                }
                 val nextPhase = when {
                     answeringNow || cur.phase == Phase.SHIV_ACTIVE -> Phase.SHIV_ACTIVE
                     cur.phase == Phase.SHIV_PAUSED -> Phase.SHIV_PAUSED
@@ -508,6 +560,7 @@ object CallHandoffController {
 
             TelephonyManager.CALL_STATE_IDLE -> {
                 cancelAutoAnswer()
+                pendingOutgoingAiCall = null
                 val prev = _state.value
                 answeringNow = false
                 val wasShiv = shivHandledThisCall || prev.phase == Phase.SHIV_ACTIVE || prev.phase == Phase.SHIV_PAUSED
@@ -648,6 +701,48 @@ object CallHandoffController {
             statusNote = ""
         )
         Log.i(TAG, "VoIP CALL ENDED (wasShiv=$wasShiv)")
+    }
+
+    /**
+     * Initiates an autonomous outgoing phone call where Shiv speaks with the recipient on the owner's
+     * behalf once the call goes OFFHOOK. Keeps existing incoming/user call flows untouched.
+     */
+    fun startOutgoingAiCall(
+        context: Context,
+        number: String,
+        contactLabel: String?,
+        purpose: String,
+        languageKey: String? = null
+    ): com.nik.voiceassistant.tools.CallPlacer.Result {
+        init(context)
+        val cleanPurpose = OutgoingAiCallLogic.normalizePurpose(purpose)
+        if (cleanPurpose.isEmpty()) {
+            return com.nik.voiceassistant.tools.CallPlacer.Result(
+                success = false,
+                error = "Provide a clear purpose for the outgoing AI call."
+            )
+        }
+        val lang = languageKey?.let { CallLanguage.fromKey(it) } ?: _state.value.initialLanguage
+        val label = contactLabel?.trim()?.takeIf { it.isNotBlank() } ?: number.trim()
+        pendingOutgoingAiCall = OutgoingAiCallLogic.PendingCall(
+            number = number.trim(),
+            contactLabel = label,
+            purpose = cleanPurpose,
+            languageKey = lang.key,
+            muteUserMic = _state.value.muteUserMic,
+            createdAtMs = System.currentTimeMillis()
+        )
+        _state.value = _state.value.copy(
+            callerNumber = number.trim(),
+            callerName = label,
+            isIncoming = false
+        )
+        scope.launch(Dispatchers.IO) { ShizukuCallBridge.ensureBound(2000L) }
+        val res = com.nik.voiceassistant.tools.CallPlacer.place(context, number, speaker = false)
+        if (!res.success) {
+            pendingOutgoingAiCall = null
+        }
+        return res
     }
 
     /** Sends the ringing or active call straight to Shiv (answers first if ringing). */

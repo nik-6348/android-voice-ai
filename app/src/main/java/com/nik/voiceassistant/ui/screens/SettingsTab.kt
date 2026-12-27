@@ -1297,6 +1297,23 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     Spacer(Modifier.size(Spacing.s))
                     DangerButton(stringResource(R.string.delete_all_conversations), Icons.Outlined.DeleteForever) { confirmClearHistory = true }
                     HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                    val memoryFactCount by com.nik.voiceassistant.data.memory.MemoryStore.factCount.collectAsState()
+                    LaunchedEffect(resumes) {
+                        com.nik.voiceassistant.data.memory.MemoryStore.refreshCount(context)
+                    }
+                    Text(
+                        "Encrypted long-term AI memory: $memoryFactCount saved facts",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    DangerButton("Clear AI Long-Term Memory", Icons.Outlined.DeleteForever) {
+                        withSecurityAuth("Clear AI Memory") {
+                            com.nik.voiceassistant.data.memory.MemoryStore.clearAll(context)
+                            scope.launch { snackbar.showSnackbar("Cleared encrypted AI memory") }
+                        }
+                    }
+                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
                     SwitchRow(
                         stringResource(R.string.save_logs_title), policy.saveActivityLogs,
                         { on -> viewModel.updatePolicy { it.copy(saveActivityLogs = on) } },

@@ -14,7 +14,12 @@ object LocalFastPathRouter {
         data class Flashlight(val enabled: Boolean) : FastAction()
         data class Wifi(val enabled: Boolean) : FastAction()
         data class Bluetooth(val enabled: Boolean) : FastAction()
+        data class MobileData(val enabled: Boolean) : FastAction()
         data class DarkMode(val enabled: Boolean) : FastAction()
+        data class Brightness(val percent: Int) : FastAction()
+        data class Dnd(val enabled: Boolean) : FastAction()
+        data class BatterySaver(val enabled: Boolean) : FastAction()
+        data class Location(val enabled: Boolean) : FastAction()
         data class Volume(val level: Int? = null, val change: String? = null) : FastAction()
         data class Media(val action: String) : FastAction()
         data class Navigate(val action: String) : FastAction()
@@ -43,7 +48,8 @@ object LocalFastPathRouter {
     fun match(rawInput: String): FastAction? {
         val text = rawInput.trim()
         if (text.isEmpty() || text.length > 90) return null
-        if (NEGATION.containsMatchIn(text)) return null
+        val negationCandidate = text.replace(Regex("""\bdo\s+not\s+disturb\b""", RegexOption.IGNORE_CASE), "dnd")
+        if (NEGATION.containsMatchIn(negationCandidate)) return null
 
         // Time / Date fast query (safe even though it has "kya")
         if (TIME_DISQUALIFIER_ALLOW.matches(text)) {
@@ -89,6 +95,48 @@ object LocalFastPathRouter {
         }
         if (Regex("""^(?:switch\s+to\s+|turn\s+on\s+|enable\s+)?light\s*(?:mode|theme)(?:\s+karo|\s+chalu\s+karo)?$""").matches(lower)) {
             return FastAction.DarkMode(enabled = false)
+        }
+
+        // 4b. Mobile Data
+        if (Regex("""\b(mobile\s*data|cellular\s*data|internet\s+data)\b""").containsMatchIn(lower)) {
+            val wantOff = OFF_WORD.containsMatchIn(lower)
+            val wantOn = ON_WORD.containsMatchIn(lower)
+            if (wantOn xor wantOff) return FastAction.MobileData(enabled = wantOn)
+        }
+
+        // 4c. Screen Brightness
+        Regex("""^(?:set\s+|turn\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*%?(?:\s+karo|\s+kardo)?$""")
+            .find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { pct ->
+                return FastAction.Brightness(pct.coerceIn(0, 100))
+            }
+        when {
+            Regex("""^(?:(?:turn\s+on\s+|enable\s+)?auto\s*brightness(?:\s+karo)?|brightness\s+auto(?:\s+karo)?)$""").matches(lower) ->
+                return FastAction.Brightness(-1)
+            Regex("""^(?:brightness\s+(?:full|max|maximum)(?:\s+karo)?|full\s+brightness(?:\s+karo)?)$""").matches(lower) ->
+                return FastAction.Brightness(100)
+            Regex("""^(?:brightness\s+(?:low|min|minimum)(?:\s+karo)?|low\s+brightness(?:\s+karo)?)$""").matches(lower) ->
+                return FastAction.Brightness(15)
+        }
+
+        // 4d. Do Not Disturb (DND)
+        if (Regex("""\b(dnd|do\s+not\s+disturb)\b""").containsMatchIn(lower)) {
+            val wantOff = OFF_WORD.containsMatchIn(lower)
+            val wantOn = ON_WORD.containsMatchIn(lower)
+            if (wantOn xor wantOff) return FastAction.Dnd(enabled = wantOn)
+        }
+
+        // 4e. Battery Saver / Power Saver
+        if (Regex("""\b(battery\s+saver|power\s+saver|low\s+power\s+mode)\b""").containsMatchIn(lower)) {
+            val wantOff = OFF_WORD.containsMatchIn(lower)
+            val wantOn = ON_WORD.containsMatchIn(lower)
+            if (wantOn xor wantOff) return FastAction.BatterySaver(enabled = wantOn)
+        }
+
+        // 4f. Location / GPS
+        if (Regex("""\b(location|gps)\b""").containsMatchIn(lower)) {
+            val wantOff = OFF_WORD.containsMatchIn(lower)
+            val wantOn = ON_WORD.containsMatchIn(lower)
+            if (wantOn xor wantOff) return FastAction.Location(enabled = wantOn)
         }
 
         // 5. Exact Volume commands

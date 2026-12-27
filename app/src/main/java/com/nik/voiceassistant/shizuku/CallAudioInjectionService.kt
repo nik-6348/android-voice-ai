@@ -1362,28 +1362,52 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
         }
     }
 
-    override fun setSystemSettingToggle(feature: String?, enabled: Boolean): Boolean {
-        val cmd: List<String> = when (feature?.lowercase()) {
-            "wifi" -> listOf("svc", "wifi", if (enabled) "enable" else "disable")
-            "bluetooth" -> listOf("cmd", "bluetooth_manager", if (enabled) "enable" else "disable")
-            "mobile_data" -> listOf("svc", "data", if (enabled) "enable" else "disable")
-            "dark_mode" -> listOf("cmd", "uimode", "night", if (enabled) "yes" else "no")
-            else -> return false
+    private fun runShellWithTimeout(cmd: List<String>, timeoutMs: Long = 1500L): Int {
+        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        val finished = proc.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (!finished) {
+            runCatching { proc.destroyForcibly() }
+            Log.w(TAG, "Shell command timed out (${timeoutMs}ms): ${cmd.joinToString(" ")}")
+            return -1
         }
+        return proc.exitValue()
+    }
+
+    override fun setSystemSettingToggle(feature: String?, enabled: Boolean): Boolean {
+        val cmds = ShizukuSystemCommands.buildToggleCommands(feature, enabled) ?: return false
         return runCatching {
-            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            val code = proc.waitFor()
+            val code = runShellWithTimeout(cmds.first, 1500L)
             if (code == 0) {
                 true
-            } else if (feature.equals("bluetooth", ignoreCase = true)) {
-                val fb = ProcessBuilder("svc", "bluetooth", if (enabled) "enable" else "disable")
-                    .redirectErrorStream(true).start()
-                fb.waitFor() == 0
             } else {
-                false
+                cmds.second?.let { fb -> runShellWithTimeout(fb, 1500L) == 0 } ?: false
             }
         }.onFailure {
             Log.w(TAG, "setSystemSettingToggle($feature=$enabled) failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    override fun setScreenBrightness(percent: Int): Boolean {
+        return runCatching {
+            if (percent < 0) {
+                runShellWithTimeout(listOf("settings", "put", "system", "screen_brightness_mode", "1"), 1500L) == 0
+            } else {
+                val level = ShizukuSystemCommands.brightnessLevelFromPercent(percent)
+                val modeOk = runShellWithTimeout(listOf("settings", "put", "system", "screen_brightness_mode", "0"), 1500L) == 0
+                val valOk = runShellWithTimeout(listOf("settings", "put", "system", "screen_brightness", level.toString()), 1500L) == 0
+                modeOk && valOk
+            }
+        }.onFailure {
+            Log.w(TAG, "setScreenBrightness($percent) failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    override fun injectInput(action: String?, x1: Int, y1: Int, x2: Int, y2: Int, text: String?): Boolean {
+        val cmd = ShizukuSystemCommands.buildInputCommand(action, x1, y1, x2, y2, text) ?: return false
+        return runCatching {
+            runShellWithTimeout(cmd, 2000L) == 0
+        }.onFailure {
+            Log.w(TAG, "injectInput($action) failed: ${it.message}")
         }.getOrDefault(false)
     }
 
