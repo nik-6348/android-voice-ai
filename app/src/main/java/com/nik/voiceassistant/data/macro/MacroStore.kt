@@ -2,31 +2,63 @@ package com.nik.voiceassistant.data.macro
 
 import android.content.Context
 import android.util.Log
+import com.nik.voiceassistant.SecurePrefs
+import com.nik.voiceassistant.security.EncryptedFileVault
 import java.io.File
 
 /**
- * Saved macros, one JSON file for all of them (there are never many). Atomic writes, same pattern as
- * ConversationHistoryManager: a crash mid-save can't corrupt the file. Call off the main thread.
+ * Saved macros stored encrypted at rest (`macros.json.enc` via Keystore AES-256-GCM). Webhook
+ * shared secrets are vaulted separately in [SecurePrefs] and stripped from the JSON file so
+ * secrets live exclusively in Keystore-backed EncryptedSharedPreferences.
  */
 object MacroStore {
     private const val TAG = "MacroStore"
-    private const val FILE_NAME = "macros.json"
+    private const val ENC_FILE_NAME = "macros.json.enc"
+    private const val LEGACY_FILE_NAME = "macros.json"
     private const val OLD_FILE_NAME = "automations.json" // pre-macro format; migrated once, then left alone
+    private const val VAULT_SENTINEL = "__vault__"
     private val gson = MacroGson.gson
 
-    private fun file(context: Context) = File(context.filesDir, FILE_NAME)
+    private fun encFile(context: Context) = File(context.filesDir, ENC_FILE_NAME)
+    private fun legacyFile(context: Context) = File(context.filesDir, LEGACY_FILE_NAME)
 
     @Synchronized
     fun getAll(context: Context): List<Macro> {
         migrateOldAutomationsIfNeeded(context)
-        val f = file(context)
-        if (!f.exists()) return emptyList()
+        val f = encFile(context).takeIf { it.exists() } ?: legacyFile(context).takeIf { it.exists() } ?: return emptyList()
         return try {
-            (gson.fromJson(f.readText(), Array<Macro>::class.java)?.toList() ?: emptyList()).mapNotNull(::sanitize)
+            val raw = EncryptedFileVault.readText(context, f) ?: return emptyList()
+            val list = (gson.fromJson(raw, Array<Macro>::class.java)?.toList() ?: emptyList()).mapNotNull(::sanitize)
+            var migratedSecrets = false
+            val resolved = list.map { macro ->
+                val newTriggers = macro.triggers.map { trig ->
+                    if (trig is Trigger.Webhook) {
+                        val stored = trig.secret
+                        if (!stored.isNullOrBlank() && stored != VAULT_SENTINEL) {
+                            SecurePrefs.setWebhookSecret(context, trig.path, stored)
+                            migratedSecrets = true
+                            trig.copy(secret = VAULT_SENTINEL)
+                        } else {
+                            trig
+                        }
+                    } else trig
+                }
+                macro.copy(triggers = newTriggers)
+            }
+            if (migratedSecrets || f.name == LEGACY_FILE_NAME) {
+                writeAll(context, resolved)
+            }
+            resolved
         } catch (e: Exception) {
             Log.e(TAG, "Failed to load macros: ${e.javaClass.simpleName}")
             emptyList() // the write path never overwrites on a load failure (see save())
         }
+    }
+
+    /** Resolves the live webhook secret from SecurePrefs (falling back to inline for un-migrated callers). */
+    fun resolveWebhookSecret(context: Context, trigger: Trigger.Webhook): String? {
+        SecurePrefs.webhookSecret(context, trigger.path)?.let { return it }
+        return trigger.secret?.takeIf { it.isNotBlank() && it != VAULT_SENTINEL }
     }
 
     /**
@@ -73,23 +105,46 @@ object MacroStore {
 
     /** The file's actual contents, or null if it exists but can't be parsed (never overwrite then). */
     private fun loadRawOrNull(context: Context): List<Macro>? {
-        val f = file(context)
-        if (!f.exists()) return emptyList()
+        val f = encFile(context).takeIf { it.exists() } ?: legacyFile(context).takeIf { it.exists() } ?: return emptyList()
         return try {
-            (gson.fromJson(f.readText(), Array<Macro>::class.java)?.toList() ?: emptyList()).mapNotNull(::sanitize)
+            val raw = EncryptedFileVault.readText(context, f) ?: return null
+            (gson.fromJson(raw, Array<Macro>::class.java)?.toList() ?: emptyList()).mapNotNull(::sanitize)
         } catch (e: Exception) {
             Log.e(TAG, "Macros file unreadable, not touching it: ${e.javaClass.simpleName}")
             null
         }
     }
 
+    private fun vaultWebhookSecrets(context: Context, macros: List<Macro>): List<Macro> =
+        macros.map { m ->
+            val updatedTriggers = m.triggers.map { t ->
+                if (t is Trigger.Webhook && !t.secret.isNullOrBlank()) {
+                    if (t.secret != VAULT_SENTINEL) {
+                        SecurePrefs.setWebhookSecret(context, t.path, t.secret)
+                    }
+                    t.copy(secret = VAULT_SENTINEL)
+                } else {
+                    t
+                }
+            }
+            m.copy(triggers = updatedTriggers)
+        }
+
     private fun writeAll(context: Context, macros: List<Macro>) {
         try {
-            val tmp = File(context.filesDir, "$FILE_NAME.tmp")
-            tmp.writeText(gson.toJson(macros))
-            if (!tmp.renameTo(file(context))) {
-                file(context).writeText(gson.toJson(macros))
-                tmp.delete()
+            val redacted = vaultWebhookSecrets(context, macros)
+            val json = gson.toJson(redacted)
+            val enc = encFile(context)
+            val leg = legacyFile(context)
+            if (EncryptedFileVault.writeEncryptedText(context, enc, json)) {
+                if (leg.exists()) runCatching { leg.delete() }
+            } else {
+                val tmp = File(context.filesDir, "$LEGACY_FILE_NAME.tmp")
+                tmp.writeText(json)
+                if (!tmp.renameTo(leg)) {
+                    leg.writeText(json)
+                    tmp.delete()
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to save macros: ${e.javaClass.simpleName}")
@@ -100,7 +155,6 @@ object MacroStore {
     private fun migrateOldAutomationsIfNeeded(context: Context) {
         val old = File(context.filesDir, OLD_FILE_NAME)
         if (!old.exists()) return
-        val newFile = file(context)
         try {
             data class OldStep(val toolName: String = "", val args: Map<String, Any?> = emptyMap(), val description: String = "", val delayMs: Long = 600L)
             data class OldTask(
@@ -111,7 +165,7 @@ object MacroStore {
             val old2 = plain.fromJson(old.readText(), Array<OldTask>::class.java)?.toList().orEmpty()
                 // Built-in examples from older versions: dropped, not migrated
                 .filterNot { it.id.startsWith("default_") }
-            val existing = if (newFile.exists()) gson.fromJson(newFile.readText(), Array<Macro>::class.java)?.toList().orEmpty() else emptyList()
+            val existing = loadRawOrNull(context).orEmpty()
             val migrated = old2.map { t ->
                 Macro(
                     id = t.id.ifBlank { java.util.UUID.randomUUID().toString() },

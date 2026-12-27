@@ -39,7 +39,11 @@ object AgentPolicy {
         // Older log days are deleted; 0 = keep forever
         val logRetentionDays: Int = 7,
         // Opening the app starts listening right away
-        val autoStartOnOpen: Boolean = true
+        val autoStartOnOpen: Boolean = true,
+        // Require fingerprint / device lock to open Call History, API keys/PIN, or relax ConfirmLevel
+        val biometricLockSensitive: Boolean = true,
+        // Taint-mode prompt injection shield: confirm sensitive actions after reading third-party content
+        val taintGuardEnabled: Boolean = true
     )
 
     private const val PREFS = "agent_policy"
@@ -65,7 +69,9 @@ object AgentPolicy {
                 saveActivityLogs = p.getBoolean("save_activity_logs", d.saveActivityLogs),
                 logScreenContents = p.getBoolean("log_screen_contents", d.logScreenContents),
                 logRetentionDays = p.getInt("log_retention_days", d.logRetentionDays),
-                autoStartOnOpen = p.getBoolean("auto_start_on_open", d.autoStartOnOpen)
+                autoStartOnOpen = p.getBoolean("auto_start_on_open", d.autoStartOnOpen),
+                biometricLockSensitive = p.getBoolean("biometric_lock_sensitive", d.biometricLockSensitive),
+                taintGuardEnabled = p.getBoolean("taint_guard_enabled", d.taintGuardEnabled)
             )
             prefs = p
         }
@@ -83,6 +89,8 @@ object AgentPolicy {
             ?.putBoolean("log_screen_contents", next.logScreenContents)
             ?.putInt("log_retention_days", next.logRetentionDays.coerceAtLeast(0))
             ?.putBoolean("auto_start_on_open", next.autoStartOnOpen)
+            ?.putBoolean("biometric_lock_sensitive", next.biometricLockSensitive)
+            ?.putBoolean("taint_guard_enabled", next.taintGuardEnabled)
             ?.apply()
     }
 }

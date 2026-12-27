@@ -105,6 +105,22 @@ object SecurePrefs {
     const val LLM_API_KEY = "llm_api_key"
     const val OTA_GITHUB_TOKEN = "ota_github_token"
     const val OTLP_AUTH_TOKEN = "otlp_auth_token"
+    private const val WEBHOOK_SECRET_PREFIX = "webhook_secret_"
+
+    fun webhookSecret(context: Context, webhookPath: String): String? {
+        val norm = normalizeWebhookPath(webhookPath)
+        if (norm.isEmpty()) return null
+        return secret(context, "$WEBHOOK_SECRET_PREFIX$norm")
+    }
+
+    fun setWebhookSecret(context: Context, webhookPath: String, secretValue: String?): Boolean {
+        val norm = normalizeWebhookPath(webhookPath)
+        if (norm.isEmpty()) return false
+        return setSecret(context, "$WEBHOOK_SECRET_PREFIX$norm", secretValue)
+    }
+
+    private fun normalizeWebhookPath(path: String): String =
+        path.trim().trimStart('/').lowercase().replace(Regex("[^a-z0-9._-]"), "_")
 
     /** A saved secret, or null. */
     fun secret(context: Context, name: String): String? = prefs(context)?.getString(name, null)?.takeIf { it.isNotBlank() }

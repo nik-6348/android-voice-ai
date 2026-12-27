@@ -10,7 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -18,7 +18,7 @@ import androidx.core.content.ContextCompat
 import com.nik.voiceassistant.ui.VoiceAssistantScreen
 import com.nik.voiceassistant.ui.theme.NikVoiceTheme
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val viewModel: VoiceAssistantViewModel by viewModels()
 

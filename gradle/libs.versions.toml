@@ -12,6 +12,7 @@ vosk = "0.3.47"
 jna = "5.13.0"
 securityCrypto = "1.1.0-alpha06"
 shizuku = "13.1.5"
+biometric = "1.1.0"
 junit = "4.13.2"
 
 [libraries]
@@ -36,6 +37,7 @@ jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
 shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }
 shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref = "shizuku" }
+androidx-biometric = { group = "androidx.biometric", name = "biometric", version.ref = "biometric" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

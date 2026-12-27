@@ -20,6 +20,7 @@ import com.nik.voiceassistant.SecurePrefs
 import com.nik.voiceassistant.data.trace.AgentTrace
 import com.nik.voiceassistant.security.ActionGuard
 import com.nik.voiceassistant.security.AgentPolicy
+import com.nik.voiceassistant.security.TaintTracker
 import com.nik.voiceassistant.service.PaymentGuard
 import com.nik.voiceassistant.service.PhoneAgentService
 import java.util.concurrent.locks.ReentrantLock
@@ -76,6 +77,12 @@ class DeviceToolExecutor(
 
     private val packageManager: PackageManager = context.packageManager
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+    private val taintTracker = TaintTracker(context.packageName)
+
+    /** Resets prompt-injection taint state when a fresh user spoken/typed instruction arrives. */
+    fun onNewUserTurn(text: String) {
+        taintTracker.onNewUserTurn(text)
+    }
 
     /**
      * Function declarations sent to Gemini in the session setup message (JSON Schema parameters).
@@ -344,18 +351,17 @@ class DeviceToolExecutor(
         ),
         function(
             "register_webhook",
-            "Registers a webhook trigger on this phone's local HTTP server (port 7474). An HTTP POST or GET to " +
-                "http://<phone-ip>:7474/webhook/<path> on the same Wi-Fi / Tailscale network will fire the given " +
-                "instruction automatically, as if the user had asked it. Great for smart-home events, IoT alerts, " +
-                "or any external system that can make an HTTP call. Returns the full webhook URL and a curl example. " +
-                "The server is NOT reachable from the open internet.",
+            "Registers a hardened webhook trigger on this phone's local HTTP server (port 7474). An authenticated HTTP POST to " +
+                "http://<phone-ip>:7474/webhook/<path> from Tailscale or the same Wi-Fi network will fire the given " +
+                "instruction automatically, as if the user had asked it. Supports HMAC-SHA256 (X-Timestamp + X-Signature) or X-Webhook-Token header; " +
+                "GET requests and ?token= URL query strings are blocked. Returns the full webhook URL and a curl example.",
             required = listOf(
                 "path" to param("string", "URL path for this webhook, e.g. 'water-pump-done' or 'door-opened'. No slashes."),
                 "instruction" to param("string", "What to do when the webhook fires, e.g. 'User ko batao ki paani pump band ho gaya'")
             ),
             optional = listOf(
                 "label" to param("string", "A short human-readable name, e.g. 'Pump done'"),
-                "secret" to param("string", "Optional shared-secret token. If set, callers must pass it as X-Webhook-Token header or ?token= query param.")
+                "secret" to param("string", "Optional shared-secret token. If omitted when Require Secret is on, a strong random token is auto-generated and vaulted in Keystore.")
             )
         ),
         function(
@@ -499,8 +505,40 @@ class DeviceToolExecutor(
     override fun execute(toolName: String, arguments: Map<String, Any?>?, trusted: Boolean): Map<String, Any?> = actionLock.withLock {
         // Arguments can hold message text and numbers: only the tool name is logged
         Log.i(TAG, "Executing tool: $toolName")
-        val result = run(toolName, arguments.orEmpty(), trusted)
-        val checked = withProgressCheck(toolName, arguments.orEmpty(), result)
+        val args = arguments.orEmpty()
+        val taintReason = taintTracker.extraGateReason(
+            toolName = toolName,
+            args = args,
+            trusted = trusted,
+            enabled = AgentPolicy.current.taintGuardEnabled
+        )
+        val taintConfirmed: Boolean
+        if (taintReason != null) {
+            val taintKey = "taint:$toolName:${args["number"] ?: args["path"] ?: args["uri"] ?: ""}"
+            val p = pending
+            if (p != null && p.key == taintKey && System.currentTimeMillis() - p.at < CONFIRM_WINDOW_MS && confirmedSince(p.at)) {
+                pending = null
+                taintConfirmed = true
+                AgentTrace.log(AgentTrace.Kind.TOOL, "User confirmed tainted action: $taintReason")
+            } else {
+                pending = Pending(taintKey, System.currentTimeMillis())
+                AgentTrace.log(AgentTrace.Kind.WARNING, "Taint-mode guard blocked $toolName: $taintReason")
+                onShowChoices("$taintReason?", listOf(CONFIRM_YES, CONFIRM_NO))
+                return@withLock mapOf(
+                    "success" to false,
+                    "blocked_by_taint_guard" to true,
+                    "needs_confirmation" to taintReason,
+                    "error" to "Safety check: untrusted screen/notification/web content was read earlier in this turn. " +
+                        "Ask the user in one short line (\"$taintReason?\") and wait for their yes before retrying this tool."
+                )
+            }
+        } else {
+            taintConfirmed = false
+        }
+
+        val result = run(toolName, args, trusted || taintConfirmed)
+        taintTracker.observeToolResult(toolName, result)
+        val checked = withProgressCheck(toolName, args, result)
 
         // Screen verify: run when the tool has an "expect" param and a verifier is available
         val expect = arguments?.get("expect") as? String
@@ -1300,11 +1338,17 @@ class DeviceToolExecutor(
     }
 
     private fun registerWebhook(path: String, instruction: String, label: String, secret: String?): Map<String, Any?> {
+        val effectiveSecret = secret?.takeIf { it.isNotBlank() } ?: run {
+            if (com.nik.voiceassistant.service.WebhookServer.requireSecret.value) {
+                val bytes = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+                bytes.joinToString("") { "%02x".format(it) }
+            } else null
+        }
         val macro = com.nik.voiceassistant.data.macro.Macro(
             title = label.ifBlank { instruction.take(60) },
             description = "Webhook trigger: /$path",
             triggers = listOf(
-                com.nik.voiceassistant.data.macro.Trigger.Webhook(path = path, secret = secret?.ifBlank { null }, label = label)
+                com.nik.voiceassistant.data.macro.Trigger.Webhook(path = path, secret = effectiveSecret, label = label)
             ),
             instruction = instruction,
             action = com.nik.voiceassistant.data.macro.Action.AlwaysAsk
@@ -1312,13 +1356,14 @@ class DeviceToolExecutor(
         com.nik.voiceassistant.data.macro.MacroStore.save(context, macro)
         val ip = com.nik.voiceassistant.service.WebhookServer.localAddress(context) ?: "PHONE_IP"
         val url = "http://$ip:${com.nik.voiceassistant.service.WebhookServer.PORT}/webhook/$path"
-        val curl = "curl -X POST \"$url\"" + if (!secret.isNullOrBlank()) " -H \"X-Webhook-Token: $secret\"" else ""
+        val curl = "curl -X POST \"$url\"" + if (!effectiveSecret.isNullOrBlank()) " -H \"X-Webhook-Token: $effectiveSecret\"" else ""
         return mapOf(
             "success" to true,
             "webhook_url" to url,
             "curl_example" to curl,
-            "note" to "Webhook registered. Only reachable on the same Wi-Fi or Tailscale network, not from the internet. " +
-                "Tell the user: URL = $url" + if (!secret.isNullOrBlank()) ", token = $secret" else ""
+            "auth" to if (!effectiveSecret.isNullOrBlank()) "HMAC-SHA256 (X-Timestamp + X-Signature) or X-Webhook-Token header" else "none",
+            "note" to "Webhook registered with Keystore-vaulted secret & Tailscale/LAN IP allowlist. POST only (?token= rejected). " +
+                "Tell the user: URL = $url" + if (!effectiveSecret.isNullOrBlank()) ", token = $effectiveSecret" else ""
         )
     }
 

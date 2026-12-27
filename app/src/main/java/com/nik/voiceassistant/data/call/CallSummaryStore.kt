@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
 import com.nik.voiceassistant.TranscriptItem
+import com.nik.voiceassistant.security.EncryptedFileVault
+import com.nik.voiceassistant.security.Redactor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,23 +59,28 @@ object CallSummaryStore {
     @Synchronized
     fun save(context: Context, record: CallSummaryRecord) {
         try {
-            // Ensure OTPs and card numbers spoken on calls are masked before persisting to disk
+            // Ensure OTPs and card numbers spoken on calls are masked before encrypting & persisting to disk
             val sanitized = record.copy(
-                summary = com.nik.voiceassistant.security.Redactor.forStorage(record.summary),
+                summary = Redactor.forStorage(record.summary),
                 actionItems = record.actionItems.map {
-                    it.copy(text = com.nik.voiceassistant.security.Redactor.forStorage(it.text))
+                    it.copy(text = Redactor.forStorage(it.text))
                 },
                 transcript = record.transcript.map {
-                    it.copy(text = com.nik.voiceassistant.security.Redactor.forStorage(it.text))
+                    it.copy(text = Redactor.forStorage(it.text))
                 }
             )
             val targetDir = dir(context)
-            val tmp = File(targetDir, "${sanitized.id}.json.tmp")
-            val dest = File(targetDir, "${sanitized.id}.json")
-            tmp.writeText(gson.toJson(sanitized))
-            if (!tmp.renameTo(dest)) {
-                dest.writeText(gson.toJson(sanitized))
-                tmp.delete()
+            val encDest = File(targetDir, "${sanitized.id}.json.enc")
+            val legacyDest = File(targetDir, "${sanitized.id}.json")
+            if (EncryptedFileVault.writeEncryptedText(context, encDest, gson.toJson(sanitized))) {
+                if (legacyDest.exists()) runCatching { legacyDest.delete() }
+            } else {
+                val tmp = File(targetDir, "${sanitized.id}.json.tmp")
+                tmp.writeText(gson.toJson(sanitized))
+                if (!tmp.renameTo(legacyDest)) {
+                    legacyDest.writeText(gson.toJson(sanitized))
+                    tmp.delete()
+                }
             }
             if (_latestRecord.value == null || _latestRecord.value?.id == sanitized.id ||
                 sanitized.endedAt >= (_latestRecord.value?.endedAt ?: 0L)
@@ -89,10 +96,17 @@ object CallSummaryStore {
     @Synchronized
     fun getById(context: Context, id: String): CallSummaryRecord? {
         if (id.isBlank()) return null
-        val file = File(dir(context), "$id.json")
-        if (!file.exists()) return null
+        val targetDir = dir(context)
+        val encFile = File(targetDir, "$id.json.enc")
+        val legacyFile = File(targetDir, "$id.json")
+        val file = when {
+            encFile.exists() -> encFile
+            legacyFile.exists() -> legacyFile
+            else -> return null
+        }
         return try {
-            gson.fromJson(file.readText(), CallSummaryRecord::class.java)
+            val text = EncryptedFileVault.readText(context, file) ?: return null
+            gson.fromJson(text, CallSummaryRecord::class.java)
         } catch (e: Exception) {
             Log.w(TAG, "Unreadable call summary ${file.name}: ${e.message}")
             null
@@ -101,10 +115,18 @@ object CallSummaryStore {
 
     @Synchronized
     fun getAll(context: Context): List<CallSummaryRecord> {
-        val files = dir(context).listFiles { _, name -> name.endsWith(".json") }.orEmpty()
-        return files.mapNotNull { file ->
-            runCatching { gson.fromJson(file.readText(), CallSummaryRecord::class.java) }.getOrNull()
-        }.sortedByDescending { it.endedAt }
+        val files = dir(context).listFiles { _, name ->
+            name.endsWith(".json.enc") || name.endsWith(".json")
+        }.orEmpty()
+        val byId = linkedMapOf<String, CallSummaryRecord>()
+        // Prefer .json.enc when both encrypted and legacy filenames briefly exist
+        for (file in files.sortedByDescending { it.name.endsWith(".json.enc") }) {
+            val rec = runCatching {
+                EncryptedFileVault.readText(context, file)?.let { gson.fromJson(it, CallSummaryRecord::class.java) }
+            }.getOrNull() ?: continue
+            byId.putIfAbsent(rec.id, rec)
+        }
+        return byId.values.sortedByDescending { it.endedAt }
     }
 
     @Synchronized
@@ -130,7 +152,9 @@ object CallSummaryStore {
         existing?.recordingPath?.let { path ->
             runCatching { File(path).delete() }
         }
-        val deleted = File(dir(context), "$id.json").delete()
+        val deletedEnc = File(dir(context), "$id.json.enc").delete()
+        val deletedLegacy = File(dir(context), "$id.json").delete()
+        val deleted = deletedEnc || deletedLegacy
         if (_latestRecord.value?.id == id) {
             _latestRecord.value = getAll(context).firstOrNull()
         }
@@ -164,7 +188,9 @@ object CallSummaryStore {
         var count = 0
         for (rec in all) {
             rec.recordingPath?.let { path -> runCatching { File(path).delete() } }
-            if (File(dir(context), "${rec.id}.json").delete()) count++
+            val delEnc = File(dir(context), "${rec.id}.json.enc").delete()
+            val delLeg = File(dir(context), "${rec.id}.json").delete()
+            if (delEnc || delLeg) count++
         }
         // Clean up any orphaned recording files too
         val recDir = File(context.applicationContext.filesDir, "call_recordings")
@@ -184,7 +210,9 @@ object CallSummaryStore {
         for (rec in all) {
             if (rec.endedAt < cutoff) {
                 rec.recordingPath?.let { path -> runCatching { File(path).delete() } }
-                if (File(dir(context), "${rec.id}.json").delete()) deleted++
+                val delEnc = File(dir(context), "${rec.id}.json.enc").delete()
+                val delLeg = File(dir(context), "${rec.id}.json").delete()
+                if (delEnc || delLeg) deleted++
             }
         }
         // Remove orphaned temp/old wav files older than cutoff

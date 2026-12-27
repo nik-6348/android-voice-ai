@@ -680,9 +680,15 @@ class VoiceSession private constructor(val context: Context) {
     // What the user said or typed lately: whether they asked for a call / message themself
     private val userInputs = ArrayDeque<Pair<Long, String>>()
 
-    private fun noteUserInput(text: String) = synchronized(userInputs) {
-        userInputs.addLast(System.currentTimeMillis() to text)
-        while (userInputs.size > 3) userInputs.removeFirst()
+    private fun noteUserInput(text: String) {
+        synchronized(userInputs) {
+            userInputs.addLast(System.currentTimeMillis() to text)
+            while (userInputs.size > 3) userInputs.removeFirst()
+        }
+        // Only reset prompt-injection taint on a real new request (not yes/no replies to a prompt)
+        if (!YES.containsMatchIn(text) && !NO.containsMatchIn(text)) {
+            toolExecutor.onNewUserTurn(text)
+        }
     }
 
     /** The user's own last few inputs of the last 5 minutes. */

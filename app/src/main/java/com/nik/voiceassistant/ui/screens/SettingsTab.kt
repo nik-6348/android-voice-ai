@@ -202,6 +202,31 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
     val webhookEnabled by com.nik.voiceassistant.service.WebhookServer.enabled.collectAsState()
     val webhookRequireSecret by com.nik.voiceassistant.service.WebhookServer.requireSecret.collectAsState()
     val webhookRunning by com.nik.voiceassistant.service.WebhookServer.running.collectAsState()
+    var securityUnlocked by remember {
+        mutableStateOf(
+            !AgentPolicy.current.biometricLockSensitive ||
+                !com.nik.voiceassistant.security.BiometricGate.isDeviceSecured(context)
+        )
+    }
+
+    fun withSecurityAuth(title: String, forcePrompt: Boolean = false, action: () -> Unit) {
+        val act = context.findFragmentActivity()
+        if (act == null || (!forcePrompt && securityUnlocked)) {
+            action()
+            return
+        }
+        com.nik.voiceassistant.security.BiometricGate.verify(
+            activity = act,
+            title = title,
+            subtitle = "Confirm fingerprint or device PIN",
+            forcePrompt = forcePrompt,
+            onAuthorized = {
+                securityUnlocked = true
+                action()
+            },
+            onDenied = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
+        )
+    }
     var greetingNote by rememberSaveable {
         mutableStateOf(com.nik.voiceassistant.service.CallHandoffController.getCallGreetingNote(context))
     }
@@ -1142,8 +1167,15 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     if (mode == VoiceSession.MODE_DIRECT) {
                         SecretField(
                             value = geminiKey, onValueChange = { geminiKey = it; saveError = null }, label = stringResource(R.string.gemini_key),
-                            saved = hasGeminiKey, visible = showKeys, onToggleVisible = { showKeys = !showKeys },
-                            onClear = { viewModel.clearKey(SecurePrefs.GEMINI_API_KEY) },
+                            saved = hasGeminiKey, visible = showKeys && securityUnlocked,
+                            onToggleVisible = {
+                                if (!showKeys && !securityUnlocked) {
+                                    withSecurityAuth("Reveal API Key") { showKeys = true }
+                                } else {
+                                    showKeys = !showKeys
+                                }
+                            },
+                            onClear = { withSecurityAuth("Clear Gemini API Key") { viewModel.clearKey(SecurePrefs.GEMINI_API_KEY) } },
                             error = saveError == VoiceSession.SaveResult.INVALID_KEY || saveError == VoiceSession.SaveResult.KEY_NOT_STORED
                         )
                     } else {
@@ -1174,8 +1206,15 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     Spacer(Modifier.size(Spacing.s))
                     SecretField(
                         value = apiKey, onValueChange = { apiKey = it; saveError = null }, label = stringResource(R.string.llm_key),
-                        saved = currentApiKey.isNotBlank(), visible = showKeys, onToggleVisible = { showKeys = !showKeys },
-                        onClear = { viewModel.clearKey(SecurePrefs.LLM_API_KEY) },
+                        saved = currentApiKey.isNotBlank(), visible = showKeys && securityUnlocked,
+                        onToggleVisible = {
+                            if (!showKeys && !securityUnlocked) {
+                                withSecurityAuth("Reveal API Key") { showKeys = true }
+                            } else {
+                                showKeys = !showKeys
+                            }
+                        },
+                        onClear = { withSecurityAuth("Clear LLM Gateway Key") { viewModel.clearKey(SecurePrefs.LLM_API_KEY) } },
                         error = mode == VoiceSession.MODE_SERVER &&
                             (saveError == VoiceSession.SaveResult.INVALID_KEY || saveError == VoiceSession.SaveResult.KEY_NOT_STORED)
                     )
@@ -1194,7 +1233,11 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     Text(stringResource(R.string.confirm_title), style = MaterialTheme.typography.labelLarge)
                     RadioRow(
                         stringResource(R.string.confirm_relaxed), policy.confirmLevel == AgentPolicy.ConfirmLevel.RELAXED,
-                        { viewModel.updatePolicy { it.copy(confirmLevel = AgentPolicy.ConfirmLevel.RELAXED) } },
+                        {
+                            withSecurityAuth("Lower Confirmation Level") {
+                                viewModel.updatePolicy { it.copy(confirmLevel = AgentPolicy.ConfirmLevel.RELAXED) }
+                            }
+                        },
                         description = stringResource(R.string.confirm_relaxed_desc)
                     )
                     RadioRow(
@@ -1207,6 +1250,28 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         stringResource(R.string.confirm_strict), policy.confirmLevel == AgentPolicy.ConfirmLevel.STRICT,
                         { viewModel.updatePolicy { it.copy(confirmLevel = AgentPolicy.ConfirmLevel.STRICT) } },
                         description = stringResource(R.string.confirm_strict_desc)
+                    )
+                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                    SwitchRow(
+                        "Biometric lock for sensitive data",
+                        policy.biometricLockSensitive,
+                        { enable ->
+                            if (enable) {
+                                viewModel.updatePolicy { it.copy(biometricLockSensitive = true) }
+                            } else {
+                                withSecurityAuth("Disable Biometric Lock", forcePrompt = true) {
+                                    viewModel.updatePolicy { it.copy(biometricLockSensitive = false) }
+                                    securityUnlocked = true
+                                }
+                            }
+                        },
+                        description = "Require fingerprint or PIN to open Call Recordings, reveal/edit API keys, change lock PIN, or lower confirmation guard."
+                    )
+                    SwitchRow(
+                        "Prompt-injection taint shield",
+                        policy.taintGuardEnabled,
+                        { on -> viewModel.updatePolicy { it.copy(taintGuardEnabled = on) } },
+                        description = "Require your OK before calls, SMS, unlocks, or webhooks after AI reads third-party apps, notifications, or websites."
                     )
                     HorizontalDivider(Modifier.padding(vertical = Spacing.s))
                     SwitchRow(
@@ -1252,7 +1317,15 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
             }
 
             // ---- Screen unlock ----
-            item { UnlockSection(viewModel, resumes) { msg -> scope.launch { snackbar.showSnackbar(msg) } } }
+            item {
+                UnlockSection(
+                    viewModel = viewModel,
+                    resumes = resumes,
+                    securityUnlocked = securityUnlocked,
+                    onRequireAuth = { title, action -> withSecurityAuth(title, action = action) },
+                    onMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
+                )
+            }
 
             // ---- Payment apps ----
             item { PaymentSection(context, resumes) { showAdbHelp = true } }
@@ -1389,7 +1462,13 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
 }
 
 @Composable
-private fun UnlockSection(viewModel: VoiceAssistantViewModel, resumes: Int, onMessage: (String) -> Unit) {
+private fun UnlockSection(
+    viewModel: VoiceAssistantViewModel,
+    resumes: Int,
+    securityUnlocked: Boolean,
+    onRequireAuth: (String, () -> Unit) -> Unit,
+    onMessage: (String) -> Unit
+) {
     // Read again on resume: the app turns auto-unlock off by itself after failed unlocks
     var lockType by remember(resumes) { mutableStateOf(viewModel.lockType()) }
     var credentialSaved by remember(resumes, lockType) {
@@ -1413,9 +1492,22 @@ private fun UnlockSection(viewModel: VoiceAssistantViewModel, resumes: Int, onMe
     }
 
     SectionCard(stringResource(R.string.section_unlock), Icons.Outlined.LockOpen) {
+        if (!securityUnlocked) {
+            Text(
+                "Biometric lock active — fingerprint or PIN required before changing Auto-Unlock or credentials.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = Spacing.xs)
+            )
+        }
         SwitchRow(
             stringResource(R.string.unlock_title), autoUnlock,
-            { autoUnlock = it; viewModel.setAutoUnlock(it) },
+            { enable ->
+                onRequireAuth(if (enable) "Enable Auto-Unlock" else "Disable Auto-Unlock") {
+                    autoUnlock = enable
+                    viewModel.setAutoUnlock(enable)
+                }
+            },
             description = stringResource(if (credentialSaved) R.string.unlock_desc else R.string.unlock_needs_pin),
             enabled = credentialSaved
         )
@@ -1493,11 +1585,13 @@ private fun UnlockSection(viewModel: VoiceAssistantViewModel, resumes: Int, onMe
                     Spacer(Modifier.width(Spacing.s))
                     Button(
                         onClick = {
-                            val ok = viewModel.savePin(pinInput)
-                            pinInput = ""
-                            credentialSaved = viewModel.hasPin()
-                            if (ok) showTypePicker = false
-                            onMessage(if (ok) pinSavedMsg else pinFailedMsg)
+                            onRequireAuth("Save Device PIN") {
+                                val ok = viewModel.savePin(pinInput)
+                                pinInput = ""
+                                credentialSaved = viewModel.hasPin()
+                                if (ok) showTypePicker = false
+                                onMessage(if (ok) pinSavedMsg else pinFailedMsg)
+                            }
                         },
                         enabled = pinInput.length >= 4
                     ) { Text(stringResource(R.string.action_save)) }
@@ -1524,11 +1618,13 @@ private fun UnlockSection(viewModel: VoiceAssistantViewModel, resumes: Int, onMe
                     Spacer(Modifier.width(Spacing.s))
                     Button(
                         onClick = {
-                            val ok = viewModel.savePin(pinInput)
-                            pinInput = ""
-                            credentialSaved = viewModel.hasPin()
-                            if (ok) showTypePicker = false
-                            onMessage(if (ok) passwordSavedMsg else passwordFailedMsg)
+                            onRequireAuth("Save Device Password") {
+                                val ok = viewModel.savePin(pinInput)
+                                pinInput = ""
+                                credentialSaved = viewModel.hasPin()
+                                if (ok) showTypePicker = false
+                                onMessage(if (ok) passwordSavedMsg else passwordFailedMsg)
+                            }
                         },
                         enabled = pinInput.isNotBlank()
                     ) { Text(stringResource(R.string.action_save)) }
@@ -1547,10 +1643,12 @@ private fun UnlockSection(viewModel: VoiceAssistantViewModel, resumes: Int, onMe
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     com.nik.voiceassistant.ui.components.PatternPad(
                         onPatternComplete = { cells ->
-                            val ok = viewModel.savePattern(cells)
-                            credentialSaved = viewModel.hasPattern()
-                            if (ok) showTypePicker = false
-                            onMessage(if (ok) patternSavedMsg else patternFailedMsg)
+                            onRequireAuth("Save Device Pattern") {
+                                val ok = viewModel.savePattern(cells)
+                                credentialSaved = viewModel.hasPattern()
+                                if (ok) showTypePicker = false
+                                onMessage(if (ok) patternSavedMsg else patternFailedMsg)
+                            }
                         }
                     )
                 }
@@ -1681,14 +1779,14 @@ private fun WebhookSection(context: Context) {
     SectionCard("Webhook Server", Icons.Outlined.Webhook) {
         if (ip == null) {
             Text(
-                "Webhook server is running on port $port. Connect to Wi-Fi to see the URL.",
+                "Webhook server is running on port $port. Connect to Wi-Fi or Tailscale to see the URL.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         } else {
             val baseUrl = "http://$ip:$port/webhook/"
             Text(
-                "Local server ready. Ask Shiv to register a webhook, or POST to:",
+                "Hardened local server ready (HMAC-SHA256 + LAN/Tailscale IP allowlist + POST only). POST to:",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1707,12 +1805,18 @@ private fun WebhookSection(context: Context) {
                 }
             }
             Text(
-                "Only reachable on same Wi-Fi / Tailscale network.",
+                "Use X-Timestamp + X-Signature (sha256=...) or X-Webhook-Token header. Query ?token= is blocked.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
+}
+
+private tailrec fun Context.findFragmentActivity(): androidx.fragment.app.FragmentActivity? = when (this) {
+    is androidx.fragment.app.FragmentActivity -> this
+    is android.content.ContextWrapper -> baseContext.findFragmentActivity()
+    else -> null
 }
 
 @Composable

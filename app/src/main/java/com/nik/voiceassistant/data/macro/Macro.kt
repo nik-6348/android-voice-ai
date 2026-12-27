@@ -82,10 +82,10 @@ sealed class Trigger {
     object BootCompleted : Trigger() { override fun describe() = "Phone restarts" }
 
     /**
-     * An HTTP POST (or GET) to `/webhook/<path>` on the phone's local server (port 7474).
-     * Reachable from the same Wi-Fi / Tailscale network, not from the open internet.
-     * If `secret` is set, the caller must include it as the `X-Webhook-Token` header or `?token=…`
-     * query parameter.
+     * An HTTP POST to `/webhook/<path>` on the phone's local server (port 7474).
+     * Reachable only from Tailscale (`100.64.0.0/10`) or private LAN subnets.
+     * Caller authenticates via HMAC-SHA256 (`X-Timestamp` + `X-Signature: sha256=<hex>`) or
+     * `X-Webhook-Token` header; query param tokens are rejected.
      */
     data class Webhook(val path: String, val secret: String? = null, val label: String = "") : Trigger() {
         override fun describe() = "Webhook /${path.trimStart('/')}" + if (label.isNotBlank()) " ($label)" else ""

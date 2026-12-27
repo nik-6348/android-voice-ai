@@ -31,6 +31,7 @@ class ShivApplication : Application() {
         AgentTrace.init(this)
         CrashWatchdog.recoverFromPreviousCrashOrAudioLeak(this)
         OtaUpdateManager.cleanupDeliveredApksIfUpdated(this)
+        com.nik.voiceassistant.security.EncryptedFileVault.cleanupTempPlaybackFiles(this)
 
         Log.i(
             TAG,

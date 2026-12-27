@@ -3,7 +3,7 @@ package com.nik.voiceassistant.ui
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -83,9 +83,61 @@ import java.util.Locale
  * - Multi-select & bulk delete, individual delete, or delete all
  * - Tap any call to open full AI summary, action items, audio player, and transcript
  */
-class CallHistoryActivity : ComponentActivity() {
+class CallHistoryActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        var unlocked by mutableStateOf(!com.nik.voiceassistant.security.AgentPolicy.current.biometricLockSensitive ||
+            !com.nik.voiceassistant.security.BiometricGate.isDeviceSecured(this))
+        if (!unlocked) {
+            setContent {
+                NikVoiceTheme {
+                    if (unlocked) {
+                        CallHistoryScreen(onBack = { finish() })
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.padding(24.dp)
+                            ) {
+                                Text(
+                                    "Call Recordings Locked",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "Authenticate with fingerprint or PIN to view recorded calls and transcripts.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(onClick = {
+                                    com.nik.voiceassistant.security.BiometricGate.verify(
+                                        activity = this@CallHistoryActivity,
+                                        title = "Unlock Call Recordings",
+                                        subtitle = "Required to access encrypted calls & transcripts",
+                                        onAuthorized = { unlocked = true },
+                                        onDenied = { msg -> Toast.makeText(this@CallHistoryActivity, msg, Toast.LENGTH_SHORT).show() }
+                                    )
+                                }) {
+                                    Text("Unlock")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            com.nik.voiceassistant.security.BiometricGate.verify(
+                activity = this,
+                title = "Unlock Call Recordings",
+                subtitle = "Required to access encrypted calls & transcripts",
+                onAuthorized = { unlocked = true },
+                onDenied = { /* keep locked screen with Retry button */ }
+            )
+            return
+        }
         setContent {
             NikVoiceTheme {
                 CallHistoryScreen(onBack = { finish() })

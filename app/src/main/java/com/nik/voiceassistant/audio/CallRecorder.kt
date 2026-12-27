@@ -2,24 +2,24 @@ package com.nik.voiceassistant.audio
 
 import android.content.Context
 import android.util.Log
+import com.nik.voiceassistant.security.EncryptedFileVault
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.RandomAccessFile
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Locally records both sides of a Shiv-handled phone call into a single 16 kHz, 16-bit mono WAV
- * file stored in private app storage (`filesDir/call_recordings/`).
+ * Locally records both sides of a Shiv-handled phone call into an encrypted 16 kHz, 16-bit mono WAV
+ * file (`.wav.enc`, Keystore AES-256-GCM streaming) stored in private app storage (`filesDir/call_recordings/`).
  *
  * Each side is written to its own wall-clock-aligned 16 kHz PCM16 temp track so bursty AI TTS
  * chunks never stretch or chop the caller's real-time audio. On [stop], the two tracks are
- * auto-leveled (boosting quiet `VOICE_DOWNLINK` caller speech to match Shiv) and mixed cleanly
- * into the final WAV file.
+ * auto-leveled (boosting quiet `VOICE_DOWNLINK` caller speech to match Shiv), mixed, and streamed
+ * directly into the encrypted vault with zero plaintext WAV ever written to disk.
  */
 object CallRecorder {
     private const val TAG = "CallRecorder"
@@ -42,6 +42,7 @@ object CallRecorder {
     )
 
     private val lock = Any()
+    private var appContext: Context? = null
     private var outputFile: File? = null
     private var callerFile: File? = null
     private var shivFile: File? = null
@@ -57,14 +58,16 @@ object CallRecorder {
     fun start(context: Context, sessionId: String): Boolean {
         synchronized(lock) {
             if (recording) stopLocked()
-            val dir = File(context.applicationContext.filesDir, DIR_NAME)
+            val ctx = context.applicationContext
+            appContext = ctx
+            val dir = File(ctx.filesDir, DIR_NAME)
             if (!dir.exists()) dir.mkdirs()
 
             val safeId = sessionId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(32).ifBlank {
                 System.currentTimeMillis().toString()
             }
             val stamp = System.currentTimeMillis()
-            val finalFile = File(dir, "call_${stamp}_$safeId.wav")
+            val finalFile = File(dir, "call_${stamp}_$safeId.wav.enc")
             val cFile = File(dir, ".tmp_${stamp}_${safeId}_caller.pcm")
             val sFile = File(dir, ".tmp_${stamp}_${safeId}_shiv.pcm")
             return try {
@@ -315,8 +318,9 @@ object CallRecorder {
         val cBuf = ByteArray(8192)
         val sBuf = ByteArray(8192)
         val outBuf = ByteArray(8192)
+        val ctx = appContext ?: throw IllegalStateException("CallRecorder missing context")
 
-        FileOutputStream(outWav).use { rawOut ->
+        val ok = EncryptedFileVault.writeEncryptedStream(ctx, outWav) { rawOut ->
             val out = BufferedOutputStream(rawOut, 16384)
             out.write(buildWavHeader(dataBytes))
             val cIn = if (callerFile.exists()) BufferedInputStream(FileInputStream(callerFile), 16384) else null
@@ -346,11 +350,8 @@ object CallRecorder {
                 runCatching { sIn?.close() }
             }
         }
-        // Double-check header matches actual data bytes
-        RandomAccessFile(outWav, "rw").use { raf ->
-            val actualData = (outWav.length() - 44L).coerceAtLeast(0L)
-            raf.seek(0)
-            raf.write(buildWavHeader(actualData))
+        if (!ok) {
+            throw IllegalStateException("EncryptedFileVault failed to write ${outWav.name}")
         }
     }
 

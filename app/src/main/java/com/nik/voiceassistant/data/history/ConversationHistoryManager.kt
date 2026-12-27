@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
 import com.nik.voiceassistant.TranscriptItem
+import com.nik.voiceassistant.security.EncryptedFileVault
+import com.nik.voiceassistant.security.Redactor
 import java.io.File
 import java.util.UUID
 
@@ -18,9 +20,8 @@ data class ConversationSession(
 )
 
 /**
- * Saved conversations, one JSON file each, in the app's private storage. Every call does disk I/O:
- * call them off the main thread. Writes are atomic (a temp file renamed over the old one), so a
- * process killed mid-write never leaves a broken conversation behind.
+ * Saved conversations stored encrypted at rest (`.json.enc` via Keystore AES-256-GCM) with OTPs,
+ * card numbers, and secrets redacted. Every call does disk I/O: call off the main thread.
  */
 object ConversationHistoryManager {
     private const val TAG = "HistoryManager"
@@ -37,8 +38,15 @@ object ConversationHistoryManager {
 
     @Synchronized
     fun getAllSessions(context: Context): List<ConversationSession> {
-        val files = getHistoryDir(context).listFiles { _, name -> name.endsWith(".json") }.orEmpty()
-        return files.mapNotNull { read(it) }
+        val files = getHistoryDir(context).listFiles { _, name ->
+            name.endsWith(".json.enc") || name.endsWith(".json")
+        }.orEmpty()
+        val byId = linkedMapOf<String, ConversationSession>()
+        for (file in files.sortedByDescending { it.name.endsWith(".json.enc") }) {
+            val s = read(context, file) ?: continue
+            byId.putIfAbsent(s.id, s)
+        }
+        return byId.values
             // Only sessions with actual conversation content (user or assistant speech)
             .filter { it.messages.any { m -> m.sender == "user" || m.sender == "assistant" } }
             .sortedByDescending { it.updatedAt }
@@ -46,43 +54,65 @@ object ConversationHistoryManager {
 
     @Synchronized
     fun getSession(context: Context, id: String): ConversationSession? {
-        val file = File(getHistoryDir(context), "$id.json")
-        return if (file.exists()) read(file) else null
+        val dir = getHistoryDir(context)
+        val encFile = File(dir, "$id.json.enc")
+        val legacyFile = File(dir, "$id.json")
+        val file = when {
+            encFile.exists() -> encFile
+            legacyFile.exists() -> legacyFile
+            else -> return null
+        }
+        return read(context, file)
     }
 
     /** A file as a session, with fields Gson may have left null (old or hand-edited files) filled in. */
-    private fun read(file: File): ConversationSession? = try {
-        @Suppress("SENSELESS_COMPARISON", "UNNECESSARY_SAFE_CALL")
-        gson.fromJson(file.readText(), ConversationSession::class.java)?.let { s ->
-            if (s.id == null) return null
-            val messages = (s.messages ?: mutableListOf()).filter { it != null && it.text != null && it.sender != null }
-            ConversationSession(
-                id = s.id,
-                title = s.title ?: "New Conversation",
-                createdAt = s.createdAt,
-                updatedAt = s.updatedAt,
-                messages = messages.map { if (it.id == null || it.timeFormatted == null) TranscriptItem(sender = it.sender, text = it.text) else it }.toMutableList(),
-                resumeHandle = s.resumeHandle,
-                resumeAt = s.resumeAt
-            )
+    private fun read(context: Context, file: File): ConversationSession? {
+        return try {
+            val text = EncryptedFileVault.readText(context, file) ?: return null
+            @Suppress("SENSELESS_COMPARISON", "UNNECESSARY_SAFE_CALL")
+            gson.fromJson(text, ConversationSession::class.java)?.let { s ->
+                if (s.id == null) return null
+                val messages = (s.messages ?: mutableListOf()).filter { it != null && it.text != null && it.sender != null }
+                ConversationSession(
+                    id = s.id,
+                    title = s.title ?: "New Conversation",
+                    createdAt = s.createdAt,
+                    updatedAt = s.updatedAt,
+                    messages = messages.map { if (it.id == null || it.timeFormatted == null) TranscriptItem(sender = it.sender, text = it.text) else it }.toMutableList(),
+                    resumeHandle = s.resumeHandle,
+                    resumeAt = s.resumeAt
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unreadable history file ${file.name}: ${e.javaClass.simpleName}")
+            null
         }
-    } catch (e: Exception) {
-        Log.w(TAG, "Unreadable history file ${file.name}: ${e.javaClass.simpleName}")
-        null
     }
 
-    /** Saves a snapshot of a session (not one still being changed on another thread). */
+    /** Saves a snapshot of a session encrypted at rest with sensitive data redacted. */
     @Synchronized
     fun saveSession(context: Context, session: ConversationSession) {
         if (session.messages.isEmpty()) return
         try {
-            val trimmed = if (session.messages.size > MAX_MESSAGES) session.copy(messages = session.messages.takeLast(MAX_MESSAGES).toMutableList()) else session
+            val sanitizedMessages = session.messages.takeLast(MAX_MESSAGES).map { item ->
+                item.copy(text = Redactor.forStorage(item.text))
+            }.toMutableList()
+            val trimmed = session.copy(
+                title = Redactor.forStorage(session.title),
+                messages = sanitizedMessages
+            )
             val dir = getHistoryDir(context)
-            val tmp = File(dir, "${session.id}.json.tmp")
-            tmp.writeText(gson.toJson(trimmed))
-            if (!tmp.renameTo(File(dir, "${session.id}.json"))) {
-                File(dir, "${session.id}.json").writeText(gson.toJson(trimmed))
-                tmp.delete()
+            val encFile = File(dir, "${session.id}.json.enc")
+            val legacyFile = File(dir, "${session.id}.json")
+            if (EncryptedFileVault.writeEncryptedText(context, encFile, gson.toJson(trimmed))) {
+                if (legacyFile.exists()) runCatching { legacyFile.delete() }
+            } else {
+                val tmp = File(dir, "${session.id}.json.tmp")
+                tmp.writeText(gson.toJson(trimmed))
+                if (!tmp.renameTo(legacyFile)) {
+                    legacyFile.writeText(gson.toJson(trimmed))
+                    tmp.delete()
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to save session ${session.id}: ${e.javaClass.simpleName}")
@@ -101,8 +131,10 @@ object ConversationHistoryManager {
 
     @Synchronized
     fun deleteSession(context: Context, id: String): Boolean {
-        val file = File(getHistoryDir(context), "$id.json")
-        return if (file.exists()) file.delete() else false
+        val dir = getHistoryDir(context)
+        val enc = File(dir, "$id.json.enc").delete()
+        val leg = File(dir, "$id.json").delete()
+        return enc || leg
     }
 
     @Synchronized
@@ -116,8 +148,10 @@ object ConversationHistoryManager {
         val dir = getHistoryDir(context)
         dir.listFiles { _, name -> name.endsWith(".tmp") }?.forEach { it.delete() }
         if (days <= 0) return
-        val cutoff = System.currentTimeMillis() - days * 24L * 60 * 60 * 1000
-        dir.listFiles { _, name -> name.endsWith(".json") }?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+        val cutoff = System.currentTimeMillis() - days * 24L * 60L * 60L * 1000
+        dir.listFiles { _, name -> name.endsWith(".json.enc") || name.endsWith(".json") }
+            ?.filter { it.lastModified() < cutoff }
+            ?.forEach { it.delete() }
     }
 
     fun createSession(initialTitle: String = "New Conversation"): ConversationSession =

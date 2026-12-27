@@ -94,6 +94,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -121,7 +122,7 @@ import java.util.Locale
  * - Summary mode ([EXTRA_SUMMARY_ID]): displays AI summary, category/tags, action items checklist,
  *   local call recording audio playback, and full transcript.
  */
-class PostCallSummaryActivity : ComponentActivity() {
+class PostCallSummaryActivity : FragmentActivity() {
 
     companion object {
         const val EXTRA_SUMMARY_ID = "extra_summary_id"
@@ -926,9 +927,19 @@ private fun PostCallSummaryScreen(
 
 @Composable
 private fun CallRecordingPlayerCard(recordingPath: String?) {
+    val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
-    val file = remember(recordingPath) {
-        recordingPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+    val playback = remember(recordingPath) {
+        com.nik.voiceassistant.security.EncryptedFileVault.prepareAudioForPlayback(context, recordingPath)
+    }
+    val file = playback?.file
+
+    DisposableEffect(playback) {
+        onDispose {
+            if (playback?.isTemporary == true) {
+                runCatching { playback.file.delete() }
+            }
+        }
     }
 
     Surface(
