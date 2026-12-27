@@ -531,6 +531,12 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         description = "Act silently — no step-by-step narration while working; speaks only the final result. Actions also fire without waiting for speech to finish."
                     )
                     SwitchRow(
+                        "Instant Fast-Path Router (0ms)",
+                        policy.fastPathRouterEnabled,
+                        { on -> viewModel.updatePolicy { it.copy(fastPathRouterEnabled = on) } },
+                        description = "Runs instant local commands (flashlight, Wi-Fi, Bluetooth, dark mode, volume, media, open app, time) in <20ms with zero cloud delay."
+                    )
+                    SwitchRow(
                         "Voice call audio mode", callAudioMode, { viewModel.setCallAudioMode(it) },
                         description = "On (recommended): uses hardware echo cancellation so you can talk and interrupt anytime in real time, and routes to the main speaker."
                     )

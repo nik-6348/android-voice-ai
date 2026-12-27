@@ -327,7 +327,17 @@ class DeviceToolExecutor(
         ),
         function(
             "toggle_bluetooth",
-            "Turns Bluetooth on or off. On Android 13+ this opens Bluetooth settings; then read_screen and tap the switch.",
+            "Turns Bluetooth on or off instantly via Shizuku when available, or opens Bluetooth settings.",
+            required = listOf("enabled" to param("boolean", "true = on, false = off"))
+        ),
+        function(
+            "toggle_wifi",
+            "Turns Wi-Fi on or off instantly via Shizuku when available, or opens Wi-Fi settings.",
+            required = listOf("enabled" to param("boolean", "true = on, false = off"))
+        ),
+        function(
+            "toggle_dark_mode",
+            "Turns Dark Mode / Night theme on or off instantly via Shizuku when available, or opens Display settings.",
             required = listOf("enabled" to param("boolean", "true = on, false = off"))
         ),
         function(
@@ -806,6 +816,16 @@ class DeviceToolExecutor(
                 "toggle_bluetooth" -> {
                     val enabled = bool("enabled") ?: str("state")?.equals("on", ignoreCase = true) ?: true
                     mapOf("success" to true, "message" to toggleBluetooth(enabled))
+                }
+
+                "toggle_wifi" -> {
+                    val enabled = bool("enabled") ?: str("state")?.equals("on", ignoreCase = true) ?: true
+                    mapOf("success" to true, "message" to toggleWifi(enabled))
+                }
+
+                "toggle_dark_mode" -> {
+                    val enabled = bool("enabled") ?: str("state")?.equals("on", ignoreCase = true) ?: true
+                    mapOf("success" to true, "message" to toggleDarkMode(enabled))
                 }
 
                 "schedule_followup" -> {
@@ -1843,7 +1863,7 @@ class DeviceToolExecutor(
         // Goes to the app with the active media session, like a headset button
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
-        Thread.sleep(400)
+        Thread.sleep(120)
         return mapOf("success" to true, "done" to action, "something_playing" to audio.isMusicActive)
     }
 
@@ -1930,10 +1950,13 @@ class DeviceToolExecutor(
     }
 
     /**
-     * Toggles Bluetooth or opens Bluetooth settings.
+     * Toggles Bluetooth in ~20ms via Shizuku UID 2000 when connected, else falls back cleanly.
      */
     @Suppress("DEPRECATION")
     fun toggleBluetooth(enabled: Boolean): String {
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.setSystemToggle("bluetooth", enabled)) {
+            return "Bluetooth ${if (enabled) "enabled" else "disabled"} instantly"
+        }
         val adapter = BluetoothAdapter.getDefaultAdapter() ?: return "Bluetooth hardware not supported"
 
         return try {
@@ -1949,11 +1972,35 @@ class DeviceToolExecutor(
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
-                "Opened Bluetooth settings (Android 13+ apps can't switch it directly); read_screen and tap the Bluetooth switch"
+                "Opened Bluetooth settings (Android 13+ apps can't switch it directly without Shizuku); read_screen and tap the Bluetooth switch"
             }
         } catch (e: Exception) {
             Log.e(TAG, "Bluetooth toggle error: ${e.message}", e)
             "Bluetooth action error: ${e.message}"
         }
+    }
+
+    /** Toggles Wi-Fi in ~20ms via Shizuku UID 2000 when connected, else opens Wi-Fi settings. */
+    fun toggleWifi(enabled: Boolean): String {
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.setSystemToggle("wifi", enabled)) {
+            return "Wi-Fi ${if (enabled) "enabled" else "disabled"} instantly"
+        }
+        return runCatching {
+            val intent = Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            "Opened Wi-Fi settings (Shizuku not bound); read_screen and tap the Wi-Fi switch"
+        }.getOrElse { "Wi-Fi toggle error: ${it.message}" }
+    }
+
+    /** Toggles system Dark Mode in ~20ms via Shizuku UID 2000 when connected, else opens Display settings. */
+    fun toggleDarkMode(enabled: Boolean): String {
+        if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.setSystemToggle("dark_mode", enabled)) {
+            return "Dark mode ${if (enabled) "enabled" else "disabled"} instantly"
+        }
+        return runCatching {
+            val intent = Intent(Settings.ACTION_DISPLAY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            "Opened Display settings (Shizuku not bound); read_screen and tap Dark theme"
+        }.getOrElse { "Dark mode toggle error: ${it.message}" }
     }
 }

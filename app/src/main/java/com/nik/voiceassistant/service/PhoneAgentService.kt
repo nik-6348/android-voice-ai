@@ -99,17 +99,30 @@ class PhoneAgentService : AccessibilityService() {
 
     // Short messages shown on screen (toasts, accessibility announcements), newest last, with their time
     private val messages = java.util.concurrent.ConcurrentLinkedDeque<Pair<Long, String>>()
+    // Signal-driven waiter notified by onAccessibilityEvent on window/content/scroll frames
+    private val uiWaiter = UiEventWaiter()
     // When the action being run started: its result reports the messages shown since then
     @Volatile private var actionStartedAt = 0L
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        val type = event.eventType
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             event.packageName?.toString()?.let { PaymentGuard.onForeground(this, it) }
-            return
         }
-        val isToast = event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && event.parcelableData !is android.app.Notification
-        if (!isToast && event.eventType != AccessibilityEvent.TYPE_ANNOUNCEMENT) return
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        ) {
+            val pkg = event.packageName?.toString()
+            // Ignore floating overlay updates unless no external app is active
+            if (pkg != packageName) {
+                uiWaiter.signalUiEvent()
+            }
+        }
+        val isToast = type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && event.parcelableData !is android.app.Notification
+        if (!isToast && type != AccessibilityEvent.TYPE_ANNOUNCEMENT) return
         val text = event.text.joinToString(" ").trim().takeIf { it.isNotEmpty() } ?: return
         messages.addLast(System.currentTimeMillis() to text.take(200))
         while (messages.size > 20) messages.pollFirst()
@@ -140,13 +153,14 @@ class PhoneAgentService : AccessibilityService() {
      * `[n] Kind "label" (traits)`. Actionable containers take their children's text as label.
      */
     /**
-     * The current screen; fast adaptive polling while screen settles.
+     * The current screen; wakes immediately on accessibility window/content signals when elements are still populating.
      */
     fun readScreen(): Map<String, Any?> {
         var result = readScreenOnce()
         var tries = 0
         while (tries++ < 4 && (result["elements"] as? List<*>).isNullOrEmpty()) {
-            Thread.sleep(80)
+            val since = System.currentTimeMillis()
+            uiWaiter.awaitNextEvent(since, 80L)
             result = readScreenOnce()
         }
         return result
@@ -365,7 +379,7 @@ class PhoneAgentService : AccessibilityService() {
         return !hasResultContainer && lines.size <= 13
     }
 
-    /** Result of an action plus the screen it led to, so the model can carry on without another call. */
+    /** Result of an action plus the screen it led to, using event-driven accessibility settle instead of fixed sleep. */
     private fun after(
         done: String,
         ok: Boolean = true,
@@ -373,20 +387,23 @@ class PhoneAgentService : AccessibilityService() {
         beforeLines: List<String>? = null,
         waitForResults: Boolean = false
     ): Map<String, Any?> {
-        Thread.sleep(SETTLE_MS)
+        val since = if (actionStartedAt > 0L) actionStartedAt else System.currentTimeMillis()
+        uiWaiter.awaitSettle(sinceMs = since, firstEventTimeoutMs = 160L, quietWindowMs = 45L, maxWaitMs = 260L)
         var screen = readScreen()
         if (waitForResults) {
             val deadline = System.currentTimeMillis() + 1200L
             while (System.currentTimeMillis() < deadline && screenNeedsResultsWait(screen)) {
-                Thread.sleep(120)
+                val mark = System.currentTimeMillis()
+                uiWaiter.awaitNextEvent(mark, minOf(150L, (deadline - mark).coerceAtLeast(1L)))
                 screen = readScreenOnce()
             }
             if ((screen["elements"] as? List<*>).isNullOrEmpty()) screen = readScreen()
         } else if (beforeLines != null && screen["elements"] == beforeLines && screen["app"] == beforePkg) {
-            // Subpage navigation animations can take >220ms; wait briefly so we don't return the stale screen
+            // Subpage navigation animations can take slightly longer: wait signal-driven up to 450ms
             val deadline = System.currentTimeMillis() + 450L
             while (System.currentTimeMillis() < deadline) {
-                Thread.sleep(110)
+                val mark = System.currentTimeMillis()
+                if (!uiWaiter.awaitNextEvent(mark, minOf(140L, (deadline - mark).coerceAtLeast(1L)))) break
                 val next = readScreenOnce()
                 if (next["elements"] != beforeLines || next["app"] != beforePkg) {
                     screen = next
@@ -683,10 +700,12 @@ class PhoneAgentService : AccessibilityService() {
         return sb.toString().hashCode()
     }
 
-    /** Waits briefly for the area's content to differ from before (scroll animations take a moment). */
+    /** Waits via accessibility signals for the area's content to differ from before (scroll animations take a moment). */
     private fun changed(area: AccessibilityNodeInfo?, before: Int): Boolean {
-        repeat(6) {
-            Thread.sleep(120)
+        val deadline = System.currentTimeMillis() + 550L
+        while (System.currentTimeMillis() < deadline) {
+            val mark = System.currentTimeMillis()
+            uiWaiter.awaitNextEvent(mark, minOf(120L, (deadline - mark).coerceAtLeast(1L)))
             if (contentSignature(area) != before) return true
         }
         return false
@@ -1024,20 +1043,21 @@ class PhoneAgentService : AccessibilityService() {
     fun screenAfterLaunch(previousPkg: String? = null, previousSig: Int? = null): Map<String, Any?> {
         val started = System.currentTimeMillis()
         val maxWaitMs = 2000L
-        Thread.sleep(300)
+        uiWaiter.awaitSettle(sinceMs = started, firstEventTimeoutMs = 250L, quietWindowMs = 55L, maxWaitMs = 360L)
         var screen = readScreenOnce()
         while (System.currentTimeMillis() - started < maxWaitMs) {
             val pkg = screen["app"] as? String
             val els = screen["elements"] as? List<*>
             val switchedApp = previousPkg != null && pkg != null && pkg != previousPkg
             val sameAppChanged = (previousPkg == null || pkg == previousPkg) &&
-                (System.currentTimeMillis() - started >= 550L) &&
+                (System.currentTimeMillis() - started >= 350L) &&
                 (previousSig == null || elementSignatures.hashCode() != previousSig)
             if (!els.isNullOrEmpty() && (switchedApp || sameAppChanged)) {
-                Thread.sleep(150)
+                uiWaiter.awaitSettle(sinceMs = System.currentTimeMillis(), firstEventTimeoutMs = 60L, quietWindowMs = 35L, maxWaitMs = 110L)
                 return readScreen()
             }
-            Thread.sleep(100)
+            val mark = System.currentTimeMillis()
+            uiWaiter.awaitNextEvent(mark, 120L)
             screen = readScreenOnce()
         }
         return readScreen()

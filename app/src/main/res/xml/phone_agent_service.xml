@@ -17,4 +17,4 @@
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/phone_agent_description"
-    android:notificationTimeout="100" />
+    android:notificationTimeout="40" />

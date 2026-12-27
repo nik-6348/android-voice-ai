@@ -1132,7 +1132,11 @@ class VoiceSession private constructor(val context: Context) {
                 }
 
                 // Voice commands change the session: done on the main thread, not this socket thread
-                scope.launch { handleAutomationShortcutOrRecord(text) }
+                scope.launch {
+                    if (!handleAutomationShortcutOrRecord(text) && !webSocketClient.isConnected()) {
+                        tryExecuteFastPath(text)
+                    }
+                }
             }
 
             override fun onUserSpeaking() = touch()
@@ -2124,11 +2128,72 @@ class VoiceSession private constructor(val context: Context) {
             return
         }
 
+        if (tryExecuteFastPath(t)) {
+            return
+        }
+
         if (_isRecording.value && _connectionStatus.value == ConnectionStatus.CONNECTED) sendTextNow(t)
         else {
             pendingText = t
             start()
         }
+    }
+
+    /** Speculatively warms DNS + TCP + TLS connection pool before live audio starts streaming. */
+    fun prewarmConnection() {
+        val client = if (_connectionMode.value == MODE_DIRECT) directClient else relayClient
+        client.prewarm(_serverUrl.value)
+    }
+
+    private fun tryExecuteFastPath(prompt: String): Boolean {
+        if (!AgentPolicy.current.fastPathRouterEnabled || callHandoffActive) return false
+        val action = com.nik.voiceassistant.fastpath.LocalFastPathRouter.match(prompt) ?: return false
+        val (toolName, args) = when (action) {
+            is com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.Flashlight ->
+                "toggle_flashlight" to mapOf("enabled" to action.enabled)
+            is com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.Wifi ->
+                "toggle_wifi" to mapOf("enabled" to action.enabled)
+            is com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.Bluetooth ->
+                "toggle_bluetooth" to mapOf("enabled" to action.enabled)
+            is com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.DarkMode ->
+                "toggle_dark_mode" to mapOf("enabled" to action.enabled)
+            is com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.Volume ->
+                "set_volume" to buildMap<String, Any?> {
+                    action.level?.let { put("level", it) }
+                    action.change?.let { put("change", it) }
+                }
+            is com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.Media ->
+                "media_control" to mapOf("action" to action.action)
+            is com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.Navigate ->
+                "navigate" to mapOf("action" to action.action)
+            is com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.OpenApp ->
+                "open_app" to mapOf("app_name" to action.appName)
+            com.nik.voiceassistant.fastpath.LocalFastPathRouter.FastAction.GetTime ->
+                "get_time" to emptyMap()
+        }
+        val t0 = System.currentTimeMillis()
+        scope.launch(Dispatchers.IO) {
+            val res = toolExecutor.execute(toolName, args, trusted = true)
+            val elapsed = System.currentTimeMillis() - t0
+            val ok = res["error"] == null && res["success"] != false
+            val summary = when {
+                toolName == "get_time" -> "⚡ ${res["time"]} · ${res["date"]} (${elapsed}ms)"
+                res["opened"] != null -> "⚡ Opened ${res["opened"]} (${elapsed}ms)"
+                res["message"] != null -> "⚡ ${res["message"]} (${elapsed}ms)"
+                res["flashlight_state"] != null -> "⚡ Flashlight ${res["flashlight_state"]} (${elapsed}ms)"
+                res["volume_percent"] != null -> "⚡ Volume ${res["volume_percent"]}% (${elapsed}ms)"
+                res["done"] != null -> "⚡ ${res["done"]} (${elapsed}ms)"
+                res["error"] != null -> "⚠️ ${res["error"]}"
+                else -> "⚡ Done (${elapsed}ms)"
+            }
+            withContext(Dispatchers.Main) {
+                addTranscript("assistant", summary)
+                AgentTrace.log(AgentTrace.Kind.LATENCY, "Fast-path $toolName -> ok=$ok", ms = elapsed)
+                Tracer.endRequest(if (ok) Tracer.Status.OK else Tracer.Status.ERROR)
+                if (ok && !_isSilentAutomation.value) WakeWordManager.playWakeChime()
+            }
+        }
+        return true
     }
 
     private fun sendTextNow(text: String) {

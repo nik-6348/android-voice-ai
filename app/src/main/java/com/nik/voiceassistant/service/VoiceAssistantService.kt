@@ -190,6 +190,9 @@ class VoiceAssistantService : Service() {
                     requestBringUp(this)
                 }
             },
+            onSpeechOnset = {
+                session.prewarmConnection()
+            },
             onWake = { preroll ->
                 // Wake word detected: the detector has let go of the mic; the conversation takes over
                 listeningOk = false

@@ -27,5 +27,8 @@ interface ICallAudioInjectionService {
     boolean endCall();
     int getCallState();
     String installPackageFromFd(in ParcelFileDescriptor apkFd, long apkSize);
+    void registerClientDeathToken(IBinder token);
+    void stopAllAudioAndReleaseMode();
+    boolean setSystemSettingToggle(String feature, boolean enabled);
     void destroy();
 }

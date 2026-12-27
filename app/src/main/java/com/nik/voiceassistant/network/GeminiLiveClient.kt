@@ -67,6 +67,7 @@ class GeminiLiveClient(
 
     // Guards replacing the socket (connect, reconnects, handovers, disconnect run on different threads)
     private val lock = Any()
+    @Volatile private var lastPrewarmAt = 0L
     @Volatile private var socket: WebSocket? = null
     // Bumped by connect() and disconnect(): a reconnect scheduled for an earlier conversation does nothing
     @Volatile private var generation = 0
@@ -94,6 +95,29 @@ class GeminiLiveClient(
 
     private val queued = ArrayDeque<ByteArray>()
     private var queuedBytes = 0
+
+    override fun prewarm(serverUrl: String) {
+        if (!userClosed || ready.get()) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPrewarmAt < 25_000L) return
+        lastPrewarmAt = now
+        reconnector.execute {
+            runCatching {
+                val client = http.newBuilder()
+                    .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                    .build()
+                val req = Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/")
+                    .head()
+                    .build()
+                client.newCall(req).execute().use { res ->
+                    Log.d(TAG, "TLS/HTTP1.1 pool prewarm complete (${res.code})")
+                }
+            }.onFailure {
+                Log.d(TAG, "Prewarm skipped (${it.message})")
+            }
+        }
+    }
 
     override fun connect(config: LiveClient.Config) {
         val gen = synchronized(lock) {

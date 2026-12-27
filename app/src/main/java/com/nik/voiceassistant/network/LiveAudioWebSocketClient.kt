@@ -91,10 +91,40 @@ class LiveAudioWebSocketClient(
     // Pings find a dead connection (phone switched networks, host dropped it) within ~1 min;
     // 15 s was too tight through the host's proxy (a late pong dropped working calls)
     private val okHttpClient = OkHttpClient.Builder()
+        .connectionPool(okhttp3.ConnectionPool(2, 5, TimeUnit.MINUTES))
         .pingInterval(30, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
         .build()
+
+    @Volatile private var lastPrewarmAt = 0L
+
+    override fun prewarm(serverUrl: String) {
+        if (!userClosed || isConnected.get()) return
+        val raw = serverUrl.trim()
+        if (raw.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPrewarmAt < 25_000L) return
+        lastPrewarmAt = now
+        val httpTarget = raw.substringBefore("?")
+            .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+            .replaceFirst(Regex("^ws://", RegexOption.IGNORE_CASE), "http://")
+            .substringBefore("/ws/")
+            .trimEnd('/') + "/health"
+        reconnector.execute {
+            runCatching {
+                val client = okHttpClient.newBuilder()
+                    .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                    .build()
+                val req = Request.Builder().url(httpTarget).head().build()
+                client.newCall(req).execute().use { res ->
+                    Log.d(TAG, "Gateway TLS/HTTP1.1 pool prewarm complete (${res.code})")
+                }
+            }.onFailure {
+                Log.d(TAG, "Gateway prewarm skipped (${it.message})")
+            }
+        }
+    }
 
     /**
      * Connect with ?setup=true in wsUrl: the setup message below (tools + instructions) goes first,

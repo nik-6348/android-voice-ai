@@ -51,6 +51,8 @@ interface LiveClient {
     val handlesEchoGating: Boolean get() = false
 
     fun connect(config: Config)
+    /** Speculatively warms DNS + TCP + TLS connection pool ahead of session start. */
+    fun prewarm(serverUrl: String = "") {}
     fun disconnect()
     fun isConnected(): Boolean
     fun isToolRunning(): Boolean

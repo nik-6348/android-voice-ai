@@ -43,6 +43,7 @@ object ShizukuCallBridge {
     val state: StateFlow<BridgeState> = _state.asStateFlow()
 
     @Volatile private var service: ICallAudioInjectionService? = null
+    private val clientDeathToken: IBinder = android.os.Binder()
     private var appContext: Context? = null
     private var listenersRegistered = false
 
@@ -81,9 +82,12 @@ object ShizukuCallBridge {
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             if (binder != null && binder.pingBinder()) {
-                service = ICallAudioInjectionService.Stub.asInterface(binder)
+                val iface = ICallAudioInjectionService.Stub.asInterface(binder)
+                service = iface
                 Log.i(TAG, "CallAudioInjectionService connected")
-                val status = runCatching { service?.status }.getOrNull().orEmpty()
+                runCatching { iface.registerClientDeathToken(clientDeathToken) }
+                    .onFailure { Log.w(TAG, "registerClientDeathToken failed: ${it.message}") }
+                val status = runCatching { iface.status }.getOrNull().orEmpty()
                 _state.value = _state.value.copy(serviceBound = true, lastOutput = status)
             }
             refreshState()
@@ -176,11 +180,23 @@ object ShizukuCallBridge {
     }
 
     fun unbindService() {
+        runCatching { service?.stopAllAudioAndReleaseMode() }
         runCatching {
             Shizuku.unbindUserService(serviceArgs, serviceConnection, true)
         }
         service = null
         refreshState()
+    }
+
+    /**
+     * Toggles deterministic OS settings via UID 2000 in ~20ms without leaving the current screen.
+     * Supports "wifi", "bluetooth", "mobile_data", "dark_mode". Returns false if Shizuku isn't ready.
+     */
+    fun setSystemToggle(feature: String, enabled: Boolean): Boolean {
+        val svc = getBoundService() ?: return false
+        return runCatching { svc.setSystemSettingToggle(feature, enabled) }
+            .onFailure { Log.w(TAG, "setSystemToggle($feature=$enabled) failed: ${it.message}") }
+            .getOrDefault(false)
     }
 
     suspend fun runProbe(): String = withContext(Dispatchers.IO) {

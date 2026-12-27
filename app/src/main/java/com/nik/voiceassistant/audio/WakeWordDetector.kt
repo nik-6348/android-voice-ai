@@ -29,6 +29,8 @@ class WakeWordDetector(
     private val onListening: (silenced: Boolean) -> Unit = {},
     // Called (on the listening thread) when listening gave up on its own: mic or recognizer kept failing
     private val onError: (reason: String) -> Unit = {},
+    // Called when Vosk hears early partial speech ("hi", "hey", "shiv") to pre-warm TLS sockets
+    private val onSpeechOnset: () -> Unit = {},
     private val onWake: (preroll: ByteArray) -> Unit
 ) {
 
@@ -173,6 +175,7 @@ class WakeWordDetector(
             var ringFull = false
             val buf = ByteArray(CHUNK_BYTES)
             var failures = 0
+            var lastOnsetAt = 0L
             while (isCurrent(gen)) {
                 val record = openMic()
                 if (record != null) {
@@ -193,7 +196,17 @@ class WakeWordDetector(
                                 ringPos = (ringPos + 1) % ring.size
                                 if (ringPos == 0) ringFull = true
                             }
-                            if (!recognizer.acceptWaveForm(buf, n)) continue
+                            if (!recognizer.acceptWaveForm(buf, n)) {
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                if (now - lastOnsetAt > 10_000L) {
+                                    val partial = runCatching { JSONObject(recognizer.partialResult).optString("partial") }.getOrDefault("")
+                                    if (partial.length >= 2) {
+                                        lastOnsetAt = now
+                                        runCatching { onSpeechOnset() }
+                                    }
+                                }
+                                continue
+                            }
                             val text = JSONObject(recognizer.result).optString("text")
                             if (text.isBlank()) continue
                             // Never log what was said: only that something was heard

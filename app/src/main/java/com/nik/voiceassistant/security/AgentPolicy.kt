@@ -43,7 +43,9 @@ object AgentPolicy {
         // Require fingerprint / device lock to open Call History, API keys/PIN, or relax ConfirmLevel
         val biometricLockSensitive: Boolean = true,
         // Taint-mode prompt injection shield: confirm sensitive actions after reading third-party content
-        val taintGuardEnabled: Boolean = true
+        val taintGuardEnabled: Boolean = true,
+        // Phase 3: Instant <20ms local fast-path router for deterministic commands
+        val fastPathRouterEnabled: Boolean = true
     )
 
     private const val PREFS = "agent_policy"
@@ -71,7 +73,8 @@ object AgentPolicy {
                 logRetentionDays = p.getInt("log_retention_days", d.logRetentionDays),
                 autoStartOnOpen = p.getBoolean("auto_start_on_open", d.autoStartOnOpen),
                 biometricLockSensitive = p.getBoolean("biometric_lock_sensitive", d.biometricLockSensitive),
-                taintGuardEnabled = p.getBoolean("taint_guard_enabled", d.taintGuardEnabled)
+                taintGuardEnabled = p.getBoolean("taint_guard_enabled", d.taintGuardEnabled),
+                fastPathRouterEnabled = p.getBoolean("fast_path_router_enabled", d.fastPathRouterEnabled)
             )
             prefs = p
         }
@@ -91,6 +94,7 @@ object AgentPolicy {
             ?.putBoolean("auto_start_on_open", next.autoStartOnOpen)
             ?.putBoolean("biometric_lock_sensitive", next.biometricLockSensitive)
             ?.putBoolean("taint_guard_enabled", next.taintGuardEnabled)
+            ?.putBoolean("fast_path_router_enabled", next.fastPathRouterEnabled)
             ?.apply()
     }
 }

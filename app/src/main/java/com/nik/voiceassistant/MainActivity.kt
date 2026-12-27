@@ -66,7 +66,9 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        VoiceSession.get(this).setAppVisible(true)
+        val session = VoiceSession.get(this)
+        session.setAppVisible(true)
+        if (session.hasCredentials()) session.prewarmConnection()
     }
 
     override fun onStop() {

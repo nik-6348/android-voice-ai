@@ -63,8 +63,17 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     private var appContext: Context? = null
     private var cachedAudioManager: AudioManager? = null
     private val modeCallbackBinder: IBinder = Binder()
+    private val modePolicy = ShizukuModePolicy()
+    private var clientDeathToken: IBinder? = null
+    private val clientDeathRecipient = IBinder.DeathRecipient {
+        Log.w(TAG, "Client app died — cleaning up audio streams & releasing mode lock")
+        unlinkClientDeathTokenLocked()
+        synchronized(audioLock) {
+            stopAllLocked()
+        }
+        exitProcess(0)
+    }
     private var uplinkTrack: AudioTrack? = null
-    private var uplinkPrevMode: Int? = null
     private var downlinkRecord: AudioRecord? = null
     private var voipTxPolicy: Any? = null
     private var voipTxTrack: AudioTrack? = null
@@ -95,13 +104,44 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     }
 
     constructor() {
-        Log.i(TAG, "CallAudioInjectionService created (no-arg), uid=${Process.myUid()}")
+        Log.i(TAG, "CallAudioInjectionService created (no-arg), uid=${Process.myUid()} pid=${Process.myPid()}")
         appContext = resolveShellContext(null)
+        terminateStaleSiblingProcessesAsync()
     }
 
     constructor(context: Context) {
-        Log.i(TAG, "CallAudioInjectionService created (with context), uid=${Process.myUid()}")
+        Log.i(TAG, "CallAudioInjectionService created (with context), uid=${Process.myUid()} pid=${Process.myPid()}")
         appContext = resolveShellContext(context)
+        terminateStaleSiblingProcessesAsync()
+    }
+
+    /**
+     * Kills any orphaned :call_audio_svc helper processes left alive across app crashes or
+     * versionCode OTA upgrades so they can never hold AudioService mode locks or AudioTracks.
+     */
+    private fun terminateStaleSiblingProcessesAsync() {
+        Thread({
+            runCatching {
+                val myPid = Process.myPid()
+                val procDir = java.io.File("/proc")
+                val entries = procDir.listFiles() ?: return@runCatching
+                for (entry in entries) {
+                    val pid = entry.name.toIntOrNull() ?: continue
+                    if (pid == myPid) continue
+                    val cmdlineFile = java.io.File(entry, "cmdline")
+                    val cmdline = runCatching { cmdlineFile.readText() }.getOrNull() ?: continue
+                    val clean = cmdline.substringBefore('\u0000').trim()
+                    if (clean == "com.nik.voiceassistant:call_audio_svc" ||
+                        (clean.startsWith("com.nik.voiceassistant:") && clean.endsWith("call_audio_svc"))
+                    ) {
+                        Log.w(TAG, "Terminating stale sibling orphan $clean (pid=$pid)")
+                        Process.killProcess(pid)
+                    }
+                }
+            }.onFailure {
+                Log.w(TAG, "Stale sibling sweep skipped: ${it.message}")
+            }
+        }, "shizuku-orphan-reaper").apply { isDaemon = true }.start()
     }
 
     /**
@@ -204,6 +244,7 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
 
     @SuppressLint("PrivateApi")
     private fun setAudioModeAsShell(mode: Int): String {
+        modePolicy.onModeRequested(mode)
         // Primary: direct IAudioService.setMode(mode, cb, "com.android.shell") avoids AudioManager's null mApplicationContext NPE
         val aidlRes = runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
@@ -228,6 +269,17 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
         }.getOrElse {
             "err(aidl=${aidlRes.exceptionOrNull()?.message}; am=${it.message})"
         }
+    }
+
+    /**
+     * Pops ONLY this UID-2000 process's mode lock by passing AudioManager.MODE_NORMAL (0).
+     * Never restores a previously sampled `prevMode`, which would re-register UID 2000 as a
+     * permanent lock owner in AudioService's per-PID mode stack.
+     */
+    private fun releaseAudioModeLock(force: Boolean = false) {
+        val targetMode = modePolicy.releaseModeTarget(force) ?: return
+        val res = setAudioModeAsShell(targetMode)
+        Log.i(TAG, "Released UID-2000 audio mode lock -> $res")
     }
 
     /**
@@ -399,7 +451,6 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             STRATEGY_TELEPHONY_TX_ASSISTANT
         )) {
             val am = audioManager()
-            val prev = am.mode
             val modeSetNote = if (strategy == STRATEGY_CALL_ASSISTANT_REDIRECT) {
                 setAudioModeAsShell(MODE_CALL_REDIRECT)
             } else {
@@ -423,7 +474,7 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
                 "FAILED"
             }
             runCatching { track?.stop(); track?.release() }
-            if (strategy == STRATEGY_CALL_ASSISTANT_REDIRECT) setAudioModeAsShell(prev)
+            if (strategy == STRATEGY_CALL_ASSISTANT_REDIRECT) releaseAudioModeLock()
             sb.appendLine("[$strategy] ${strategyName(strategy)} -> $routed | modeSet=$modeSetNote | modeAfterSet=${modeName(am.mode)} | $note")
         }
 
@@ -463,10 +514,9 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
 
         // 3. Test MODE_COMMUNICATION_REDIRECT(6)
         sb.appendLine("--- 3. MODE_COMMUNICATION_REDIRECT(6) ---")
-        val prevMode = am.mode
         val modeRes = setAudioModeAsShell(6)
         sb.appendLine("setMode(6)=$modeRes | actual=${modeName(am.mode)}")
-        setAudioModeAsShell(prevMode)
+        releaseAudioModeLock()
 
         // 4. Test AudioRecord sources during VoIP
         sb.appendLine("--- 4. AudioRecord VoIP Sources (500ms) ---")
@@ -782,7 +832,7 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
 
         val (track, note) = buildTrack(sampleRate, usage, preferTx)
         if (track == null) {
-            if (needRedirect) setAudioModeAsShell(prevMode)
+            if (needRedirect) releaseAudioModeLock()
             return "FAIL [${strategyName(strategy)}] $modeNote | $note"
         }
 
@@ -827,7 +877,7 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             "ERR ${t.javaClass.simpleName}: ${t.message} [${strategyName(strategy)}]"
         } finally {
             runCatching { track.stop(); track.release() }
-            if (needRedirect) setAudioModeAsShell(prevMode)
+            if (needRedirect) releaseAudioModeLock()
         }
     }
 
@@ -835,10 +885,8 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     override fun startUplink(sampleRate: Int, strategy: Int): Boolean {
         synchronized(audioLock) {
             stopUplinkLocked()
-            val am = audioManager()
             val needRedirect = strategy == STRATEGY_CALL_ASSISTANT_REDIRECT || strategy == STRATEGY_CALL_ASSISTANT_WITH_TX
             if (needRedirect) {
-                uplinkPrevMode = am.mode
                 setAudioModeAsShell(MODE_CALL_REDIRECT)
             }
             val usage = if (strategy == STRATEGY_TELEPHONY_TX_COMM) {
@@ -852,8 +900,7 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             val (track, note) = buildTrack(sampleRate, usage, preferTx)
             if (track == null) {
                 Log.w(TAG, "startUplink failed: $note")
-                uplinkPrevMode?.let { setAudioModeAsShell(it) }
-                uplinkPrevMode = null
+                if (needRedirect) releaseAudioModeLock()
                 return false
             }
             uplinkTrack = track
@@ -884,10 +931,7 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             runCatching { t.stop(); t.release() }
         }
         uplinkTrack = null
-        uplinkPrevMode?.let { prev ->
-            setAudioModeAsShell(prev)
-        }
-        uplinkPrevMode = null
+        releaseAudioModeLock()
     }
 
     @SuppressLint("MissingPermission")
@@ -1282,12 +1326,73 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
         }
     }
 
+    private fun unlinkClientDeathTokenLocked() {
+        val prev = clientDeathToken ?: return
+        clientDeathToken = null
+        runCatching { prev.unlinkToDeath(clientDeathRecipient, 0) }
+    }
+
+    override fun registerClientDeathToken(token: IBinder?) {
+        if (token == null) return
+        synchronized(audioLock) {
+            unlinkClientDeathTokenLocked()
+            clientDeathToken = token
+            try {
+                token.linkToDeath(clientDeathRecipient, 0)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Client token already dead on linkToDeath (${e.message}) — cleaning up")
+                clientDeathToken = null
+                stopAllLocked()
+                exitProcess(0)
+            }
+        }
+    }
+
+    private fun stopAllLocked() {
+        stopUplinkLocked()
+        stopDownlinkLocked()
+        stopVoipUplinkLocked()
+        stopVoipDownlinkLocked()
+        releaseAudioModeLock(force = true)
+    }
+
+    override fun stopAllAudioAndReleaseMode() {
+        synchronized(audioLock) {
+            stopAllLocked()
+        }
+    }
+
+    override fun setSystemSettingToggle(feature: String?, enabled: Boolean): Boolean {
+        val cmd: List<String> = when (feature?.lowercase()) {
+            "wifi" -> listOf("svc", "wifi", if (enabled) "enable" else "disable")
+            "bluetooth" -> listOf("cmd", "bluetooth_manager", if (enabled) "enable" else "disable")
+            "mobile_data" -> listOf("svc", "data", if (enabled) "enable" else "disable")
+            "dark_mode" -> listOf("cmd", "uimode", "night", if (enabled) "yes" else "no")
+            else -> return false
+        }
+        return runCatching {
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val code = proc.waitFor()
+            if (code == 0) {
+                true
+            } else if (feature.equals("bluetooth", ignoreCase = true)) {
+                val fb = ProcessBuilder("svc", "bluetooth", if (enabled) "enable" else "disable")
+                    .redirectErrorStream(true).start()
+                fb.waitFor() == 0
+            } else {
+                false
+            }
+        }.onFailure {
+            Log.w(TAG, "setSystemSettingToggle($feature=$enabled) failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
     override fun destroy() {
         synchronized(audioLock) {
-            stopUplinkLocked()
-            stopDownlinkLocked()
+            unlinkClientDeathTokenLocked()
+            stopAllLocked()
         }
-        Log.i(TAG, "CallAudioInjectionService destroyed")
+        Log.i(TAG, "CallAudioInjectionService destroyed cleanly")
         exitProcess(0)
     }
 }
