@@ -83,6 +83,10 @@ class OtaUpdateManagerTest {
 
         assertTrue(OtaUpdateManager.constantTimeHexEquals(validSha, validSha.uppercase()))
         assertFalse(OtaUpdateManager.constantTimeHexEquals(validSha, validSha.dropLast(1) + "0"))
+
+        assertTrue(OtaUpdateManager.shouldAutoCheck(0L, 1_000_000L, 7_200_000L))
+        assertFalse(OtaUpdateManager.shouldAutoCheck(5_000_000L, 5_100_000L, 7_200_000L))
+        assertTrue(OtaUpdateManager.shouldAutoCheck(1_000_000L, 8_200_000L, 7_200_000L))
     }
 
     @Test

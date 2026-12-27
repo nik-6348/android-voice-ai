@@ -1932,55 +1932,17 @@ private fun ProductionSection(
             }
         }
 
-        Spacer(Modifier.size(Spacing.m))
-        OutlinedTextField(
-            value = otaEndpoint,
-            onValueChange = {
-                otaEndpoint = it
-                OtaUpdateManager.setEndpointUrl(context, it)
-            },
-            label = { Text("OTA Release Endpoint / Manifest URL") },
-            supportingText = {
-                Text("Supports GitHub Releases API (/releases/latest) or self-hosted update-manifest.json")
-            },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-
         Spacer(Modifier.size(Spacing.s))
-        SecretField(
-            value = ghTokenInput,
-            onValueChange = { ghTokenInput = it },
-            label = "Private GitHub OTA Token (Optional)",
-            saved = ghTokenSaved,
-            visible = showGhToken,
-            onToggleVisible = { showGhToken = !showGhToken },
-            onClear = {
-                OtaUpdateManager.setGithubToken(context, null)
-                ghTokenSaved = false
-                ghTokenInput = ""
-                onMessage("Removed GitHub OTA token")
+        val customEndpoint = OtaUpdateManager.isCustomEndpointConfigured(context)
+        Text(
+            if (customEndpoint || ghTokenSaved) {
+                "Custom OTA source active${if (ghTokenSaved) " (encrypted token saved)" else ""}."
+            } else {
+                "Automatic 1-click updates from public GitHub releases — no URL or token needed."
             },
-            error = false
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        if (ghTokenInput.isNotBlank()) {
-            Spacer(Modifier.size(Spacing.xs))
-            FilledTonalButton(
-                onClick = {
-                    val ok = OtaUpdateManager.setGithubToken(context, ghTokenInput)
-                    if (ok) {
-                        ghTokenInput = ""
-                        ghTokenSaved = true
-                        onMessage("GitHub OTA token encrypted & saved")
-                    } else {
-                        onMessage("Could not save token to secure store")
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Save OTA Token")
-            }
-        }
 
         if (!shizukuState.serviceBound && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !canInstallPackages) {
             Spacer(Modifier.size(Spacing.s))
@@ -1996,7 +1958,7 @@ private fun ProductionSection(
             }
         }
 
-        Spacer(Modifier.size(Spacing.m))
+        Spacer(Modifier.size(Spacing.s))
         val busy = otaPhase is OtaUpdateManager.Phase.Checking ||
             otaPhase is OtaUpdateManager.Phase.Downloading ||
             otaPhase is OtaUpdateManager.Phase.Verifying ||
@@ -2004,21 +1966,89 @@ private fun ProductionSection(
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
         ) {
             Button(
-                onClick = { scope.launch { OtaUpdateManager.checkForUpdates(context) } },
+                onClick = { scope.launch { OtaUpdateManager.checkAndUpdateOneClick(context) } },
                 enabled = !busy,
                 modifier = Modifier.weight(1f)
             ) {
-                if (otaPhase is OtaUpdateManager.Phase.Checking) {
+                if (busy) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(Spacing.s))
                 } else {
-                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Outlined.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(Spacing.xs))
                 }
-                Text("Check for Update")
+                Text(if (shizukuState.serviceBound) "Update Now (1-Click)" else "Check & Update")
+            }
+            TextButton(
+                onClick = { scope.launch { OtaUpdateManager.checkForUpdates(context) } },
+                enabled = !busy
+            ) {
+                Text("Check")
+            }
+        }
+
+        var showAdvancedOta by rememberSaveable { mutableStateOf(false) }
+        TextButton(
+            onClick = { showAdvancedOta = !showAdvancedOta },
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+        ) {
+            Text(
+                if (showAdvancedOta) "Hide Advanced OTA Source" else "Advanced OTA Source (Optional)",
+                style = MaterialTheme.typography.labelMedium
+            )
+        }
+        if (showAdvancedOta) {
+            Spacer(Modifier.size(Spacing.xs))
+            OutlinedTextField(
+                value = otaEndpoint,
+                onValueChange = {
+                    otaEndpoint = it
+                    OtaUpdateManager.setEndpointUrl(context, it)
+                },
+                label = { Text("OTA Release Endpoint / Manifest URL") },
+                supportingText = {
+                    Text("Supports GitHub Releases API (/releases/latest) or self-hosted update-manifest.json")
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.size(Spacing.s))
+            SecretField(
+                value = ghTokenInput,
+                onValueChange = { ghTokenInput = it },
+                label = "Private GitHub OTA Token (Optional)",
+                saved = ghTokenSaved,
+                visible = showGhToken,
+                onToggleVisible = { showGhToken = !showGhToken },
+                onClear = {
+                    OtaUpdateManager.setGithubToken(context, null)
+                    ghTokenSaved = false
+                    ghTokenInput = ""
+                    onMessage("Removed GitHub OTA token")
+                },
+                error = false
+            )
+            if (ghTokenInput.isNotBlank()) {
+                Spacer(Modifier.size(Spacing.xs))
+                FilledTonalButton(
+                    onClick = {
+                        val ok = OtaUpdateManager.setGithubToken(context, ghTokenInput)
+                        if (ok) {
+                            ghTokenInput = ""
+                            ghTokenSaved = true
+                            onMessage("GitHub OTA token encrypted & saved")
+                        } else {
+                            onMessage("Could not save token to secure store")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Save OTA Token")
+                }
             }
         }
 

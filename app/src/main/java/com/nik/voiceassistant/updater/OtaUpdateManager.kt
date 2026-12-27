@@ -75,6 +75,16 @@ object OtaUpdateManager {
     private val _phase = MutableStateFlow<Phase>(Phase.Idle)
     val phase: StateFlow<Phase> = _phase.asStateFlow()
 
+    private val _dismissedVersion = MutableStateFlow<String?>(null)
+    val dismissedVersion: StateFlow<String?> = _dismissedVersion.asStateFlow()
+
+    fun dismissBannerFor(versionName: String) {
+        _dismissedVersion.value = versionName
+    }
+
+    fun isCustomEndpointConfigured(context: Context): Boolean =
+        getEndpointUrl(context) != BuildConfig.DEFAULT_OTA_URL
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
@@ -125,9 +135,13 @@ object OtaUpdateManager {
     /** Checks the configured OTA manifest or GitHub Releases API for a newer signed build. */
     suspend fun checkForUpdates(
         context: Context,
-        allowSameVersionReinstall: Boolean = false
+        allowSameVersionReinstall: Boolean = false,
+        silent: Boolean = false
     ): OtaReleaseInfo? = withContext(Dispatchers.IO) {
-        _phase.value = Phase.Checking
+        if (!silent) {
+            _phase.value = Phase.Checking
+            _dismissedVersion.value = null
+        }
         val endpoint = getEndpointUrl(context)
         val token = SecurePrefs.secret(context, SecurePrefs.OTA_GITHUB_TOKEN)
 
@@ -158,14 +172,56 @@ object OtaUpdateManager {
                 _phase.value = Phase.UpdateAvailable(release, isReinstall = true)
                 return@withContext release
             } else {
-                _phase.value = Phase.UpToDate("v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                if (!silent) {
+                    _phase.value = Phase.UpToDate("v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                }
                 return@withContext null
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Update check failed: ${e.message}")
-            _phase.value = Phase.Error(e.message ?: "Update check failed")
+            Log.w(TAG, "Update check failed (silent=$silent): ${e.message}")
+            if (!silent) {
+                _phase.value = Phase.Error(e.message ?: "Update check failed")
+            }
             return@withContext null
         }
+    }
+
+    /**
+     * Silently checks for a newer release in the background at most once per [minIntervalMs]
+     * without disturbing active downloads or showing network error banners.
+     */
+    suspend fun autoCheckIfDue(
+        context: Context,
+        minIntervalMs: Long = 2 * 60 * 60_000L
+    ) {
+        val currentPhase = _phase.value
+        if (currentPhase is Phase.Checking ||
+            currentPhase is Phase.Downloading ||
+            currentPhase is Phase.Verifying ||
+            currentPhase is Phase.Installing ||
+            currentPhase is Phase.UpdateAvailable
+        ) {
+            return
+        }
+        val lastCheck = prefs(context).getLong(KEY_LAST_CHECK_AT, 0L)
+        if (!shouldAutoCheck(lastCheck, System.currentTimeMillis(), minIntervalMs)) return
+        checkForUpdates(context, allowSameVersionReinstall = false, silent = true)
+    }
+
+    /** 1-click flow: checks for updates and immediately downloads, verifies, and installs if newer. */
+    suspend fun checkAndUpdateOneClick(context: Context) {
+        val existing = (_phase.value as? Phase.UpdateAvailable)
+        if (existing != null) {
+            downloadVerifyAndInstall(context, existing.release, allowReinstallOrSameVersion = existing.isReinstall)
+            return
+        }
+        val release = checkForUpdates(context, allowSameVersionReinstall = false, silent = false) ?: return
+        downloadVerifyAndInstall(context, release, allowReinstallOrSameVersion = false)
+    }
+
+    internal fun shouldAutoCheck(lastCheckAtMs: Long, nowMs: Long, minIntervalMs: Long): Boolean {
+        if (lastCheckAtMs <= 0L) return true
+        return (nowMs - lastCheckAtMs) >= minIntervalMs
     }
 
     /**

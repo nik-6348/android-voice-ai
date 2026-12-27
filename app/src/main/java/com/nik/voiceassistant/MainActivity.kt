@@ -15,6 +15,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.nik.voiceassistant.ui.VoiceAssistantScreen
 import com.nik.voiceassistant.ui.theme.NikVoiceTheme
 
@@ -56,6 +60,12 @@ class MainActivity : FragmentActivity() {
         }
         // Track incoming/outgoing calls for the floating "Send to Shiv" pill and Away Mode
         com.nik.voiceassistant.service.CallHandoffController.init(this)
+
+        // Silently check GitHub Releases for a newer signed update once every 2h so 1-click banner can appear
+        lifecycleScope.launch(Dispatchers.IO) {
+            delay(1500L)
+            com.nik.voiceassistant.updater.OtaUpdateManager.autoCheckIfDue(applicationContext)
+        }
 
         setContent {
             NikVoiceTheme {
