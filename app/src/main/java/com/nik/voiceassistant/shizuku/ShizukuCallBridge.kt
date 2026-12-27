@@ -418,6 +418,43 @@ object ShizukuCallBridge {
         return runCatching { svc.callState }.getOrDefault(0)
     }
 
+    /**
+     * Streams a cryptographically verified APK from private internal storage into Android's
+     * PackageInstaller via Shizuku UID 2000 (`cmd package install-*`) using a pinned read-only FD.
+     */
+    suspend fun installVerifiedApk(apkFile: java.io.File): Result<String> = withContext(Dispatchers.IO) {
+        if (!apkFile.exists() || apkFile.length() <= 0L) {
+            return@withContext Result.failure(IllegalArgumentException("Verified APK missing or empty"))
+        }
+        if (!ensureBound(3500L)) {
+            return@withContext Result.failure(IllegalStateException("Shizuku shell service is not bound"))
+        }
+        val svc = getBoundService()
+            ?: return@withContext Result.failure(IllegalStateException("Shizuku binder disconnected"))
+
+        val pfd = try {
+            android.os.ParcelFileDescriptor.open(apkFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        } catch (e: Exception) {
+            return@withContext Result.failure(e)
+        }
+
+        try {
+            val response = svc.installPackageFromFd(pfd, apkFile.length())
+            if (response != null && response.startsWith("OK:")) {
+                Result.success(response.removePrefix("OK:"))
+            } else {
+                Result.failure(RuntimeException(response ?: "Unknown Shizuku install failure"))
+            }
+        } catch (e: android.os.DeadObjectException) {
+            // PackageManagerService may kill the process mid-commit right as the new APK installs
+            Result.success("committed")
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { pfd.close() }
+        }
+    }
+
     /** Simple linear resampler for 16-bit signed mono PCM (used only if 24kHz uplink fails). */
     private fun resamplePcm16Mono(
         src: ByteArray,

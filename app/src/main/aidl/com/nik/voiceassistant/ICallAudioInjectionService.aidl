@@ -1,8 +1,10 @@
 package com.nik.voiceassistant;
 
+import android.os.ParcelFileDescriptor;
+
 /**
  * Runs inside Shizuku's UID 2000 (com.android.shell) process so audioserver grants
- * CALL_AUDIO_INTERCEPTION, MODIFY_AUDIO_ROUTING, and CAPTURE_AUDIO_OUTPUT without root.
+ * CALL_AUDIO_INTERCEPTION, MODIFY_AUDIO_ROUTING, CAPTURE_AUDIO_OUTPUT, and silent self-OTA without root.
  */
 interface ICallAudioInjectionService {
     String getStatus();
@@ -24,5 +26,6 @@ interface ICallAudioInjectionService {
     boolean acceptRingingCall();
     boolean endCall();
     int getCallState();
+    String installPackageFromFd(in ParcelFileDescriptor apkFd, long apkSize);
     void destroy();
 }

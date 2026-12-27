@@ -142,6 +142,7 @@ object Tracer {
     }
     private val http = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).build()
     @Volatile private var dir: File? = null
+    @Volatile private var appContext: Context? = null
     private var prefs: android.content.SharedPreferences? = null
     private val day = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private var resource: JSONArray = JSONArray()
@@ -152,6 +153,7 @@ object Tracer {
 
     fun init(context: Context) {
         if (dir != null) return
+        appContext = context.applicationContext
         dir = File(context.filesDir, "traces/otel").also { d -> io.execute { d.mkdirs() } }
         prefs = context.getSharedPreferences("agent_trace", Context.MODE_PRIVATE).also { _otlpEndpoint.value = it.getString("otlp_endpoint", "").orEmpty() }
         val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()
@@ -330,7 +332,14 @@ object Tracer {
     private fun export(endpoint: String, payload: JSONObject) {
         val url = endpoint.trimEnd('/').let { if (it.endsWith("/v1/traces")) it else "$it/v1/traces" }
         try {
-            http.newCall(Request.Builder().url(url).post(payload.toString().toRequestBody("application/json".toMediaType())).build())
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            val token = appContext?.let { com.nik.voiceassistant.SecurePrefs.secret(it, com.nik.voiceassistant.SecurePrefs.OTLP_AUTH_TOKEN) }
+            if (!token.isNullOrBlank()) {
+                reqBuilder.header("Authorization", "Bearer $token")
+            }
+            http.newCall(reqBuilder.build())
                 .execute().use { if (!it.isSuccessful) Log.w(TAG, "OTLP export: HTTP ${it.code}") }
         } catch (e: Exception) {
             Log.w(TAG, "OTLP export failed: ${e.message}")

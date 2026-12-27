@@ -57,18 +57,28 @@ object CallSummaryStore {
     @Synchronized
     fun save(context: Context, record: CallSummaryRecord) {
         try {
+            // Ensure OTPs and card numbers spoken on calls are masked before persisting to disk
+            val sanitized = record.copy(
+                summary = com.nik.voiceassistant.security.Redactor.forStorage(record.summary),
+                actionItems = record.actionItems.map {
+                    it.copy(text = com.nik.voiceassistant.security.Redactor.forStorage(it.text))
+                },
+                transcript = record.transcript.map {
+                    it.copy(text = com.nik.voiceassistant.security.Redactor.forStorage(it.text))
+                }
+            )
             val targetDir = dir(context)
-            val tmp = File(targetDir, "${record.id}.json.tmp")
-            val dest = File(targetDir, "${record.id}.json")
-            tmp.writeText(gson.toJson(record))
+            val tmp = File(targetDir, "${sanitized.id}.json.tmp")
+            val dest = File(targetDir, "${sanitized.id}.json")
+            tmp.writeText(gson.toJson(sanitized))
             if (!tmp.renameTo(dest)) {
-                dest.writeText(gson.toJson(record))
+                dest.writeText(gson.toJson(sanitized))
                 tmp.delete()
             }
-            if (_latestRecord.value == null || _latestRecord.value?.id == record.id ||
-                record.endedAt >= (_latestRecord.value?.endedAt ?: 0L)
+            if (_latestRecord.value == null || _latestRecord.value?.id == sanitized.id ||
+                sanitized.endedAt >= (_latestRecord.value?.endedAt ?: 0L)
             ) {
-                _latestRecord.value = record
+                _latestRecord.value = sanitized
             }
             _recordsVersion.value = System.currentTimeMillis()
         } catch (e: Exception) {

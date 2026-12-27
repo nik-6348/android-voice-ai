@@ -44,7 +44,8 @@ class MainActivity : ComponentActivity() {
         // recreate the Activity with a saved state well after the user reopens it from the launcher
         // (the system trimmed it in the background), so savedInstanceState alone can't tell "rotated"
         // from "genuinely reopened" — isActive can.
-        autoStart = !VoiceSession.get(this).isActive && com.nik.voiceassistant.security.AgentPolicy.current.autoStartOnOpen
+        val inSafeMode = com.nik.voiceassistant.watchdog.CrashWatchdog.isInSafeMode(this)
+        autoStart = !inSafeMode && !VoiceSession.get(this).isActive && com.nik.voiceassistant.security.AgentPolicy.current.autoStartOnOpen
         checkAndRequestPermissions()
         // Only background "Hi Nik" listening needs this
         if (VoiceSession.get(this).isWakeWordEnabled.value) askToSkipBatteryOptimization()

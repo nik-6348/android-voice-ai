@@ -32,6 +32,12 @@ class BootReceiver : BroadcastReceiver() {
 
         // Screen control switched off for a payment app before the reboot comes back on
         PaymentGuard.restore(context)
+
+        if (com.nik.voiceassistant.watchdog.CrashWatchdog.isInSafeMode(context)) {
+            Log.w(TAG, "Safe Mode is active after repeated crashes — skipping background auto-start until cleared")
+            return
+        }
+
         // AlarmManager clears every armed alarm on reboot: re-arm every Scheduled and Condition macro
         com.nik.voiceassistant.service.ScheduledTriggerMonitor.rescheduleAll(context)
         com.nik.voiceassistant.service.ConditionPollingEngine.rescheduleAll(context)

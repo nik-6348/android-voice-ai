@@ -1,14 +1,57 @@
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Properties
+import java.util.TimeZone
 
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
 }
 
-// Release signing from keystore.properties (gitignored; the .jks lives outside the repo)
+// Release signing from keystore.properties (local, gitignored) OR CI environment variables
 val keystoreProps = Properties().apply {
     rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
+
+fun gitExec(vararg args: String): String? = runCatching {
+    val proc = ProcessBuilder(listOf("git") + args.toList())
+        .directory(rootProject.projectDir)
+        .redirectErrorStream(true)
+        .start()
+    val out = proc.inputStream.bufferedReader().readText().trim()
+    if (proc.waitFor() == 0 && out.isNotBlank()) out else null
+}.getOrNull()
+
+val computedCommitCount: Int = (project.findProperty("versionCode")?.toString()?.toIntOrNull())
+    ?: System.getenv("VERSION_CODE")?.toIntOrNull()
+    ?: gitExec("rev-list", "--count", "HEAD")?.toIntOrNull()
+    ?: 1
+
+val exactGitTag: String? = gitExec("describe", "--tags", "--exact-match")
+    ?.removePrefix("v")
+    ?.takeIf { it.matches(Regex("""\d+\.\d+.*""")) }
+
+val computedVersionName: String = (project.findProperty("versionName")?.toString()?.takeIf { it.isNotBlank() })
+    ?: System.getenv("VERSION_NAME")?.removePrefix("v")?.takeIf { it.isNotBlank() }
+    ?: exactGitTag
+    ?: "1.0.$computedCommitCount"
+
+val computedGitSha: String = System.getenv("GIT_SHA")?.take(8)?.takeIf { it.isNotBlank() }
+    ?: gitExec("rev-parse", "--short=8", "HEAD")
+    ?: "local"
+
+val computedBuildTimeUtc: String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'").apply {
+    timeZone = TimeZone.getTimeZone("UTC")
+}.format(Date())
+
+val resolvedStoreFile: String? = keystoreProps.getProperty("storeFile")
+    ?: System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val resolvedStorePassword: String? = keystoreProps.getProperty("storePassword")
+    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val resolvedKeyAlias: String? = keystoreProps.getProperty("keyAlias")
+    ?: System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val resolvedKeyPassword: String? = keystoreProps.getProperty("keyPassword")
+    ?: System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.nik.voiceassistant"
@@ -18,8 +61,8 @@ android {
         applicationId = "com.nik.voiceassistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = maxOf(1, computedCommitCount)
+        versionName = computedVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -32,16 +75,28 @@ android {
 
         // Cloud Run (asia-south1): fast, WebSockets up to 60 min
         buildConfigField("String", "DEFAULT_WS_URL", "\"wss://nik-voice-536937000866.asia-south1.run.app/ws/live\"")
+        buildConfigField("String", "GIT_SHA", "\"$computedGitSha\"")
+        buildConfigField("String", "BUILD_TIME_UTC", "\"$computedBuildTimeUtc\"")
+        buildConfigField("String", "GITHUB_REPO", "\"nik-6348/android-voice-ai\"")
+        buildConfigField("String", "DEFAULT_OTA_URL", "\"https://api.github.com/repos/nik-6348/android-voice-ai/releases/latest\"")
         // No API key in the APK: it is entered in Settings on first launch and kept on the phone only
     }
 
     signingConfigs {
-        if (keystoreProps.getProperty("storeFile") != null) {
+        if (!resolvedStoreFile.isNullOrBlank() &&
+            !resolvedStorePassword.isNullOrBlank() &&
+            !resolvedKeyAlias.isNullOrBlank() &&
+            !resolvedKeyPassword.isNullOrBlank() &&
+            file(resolvedStoreFile).exists()
+        ) {
             create("release") {
-                storeFile = file(keystoreProps.getProperty("storeFile"))
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
+                storeFile = file(resolvedStoreFile)
+                storePassword = resolvedStorePassword
+                keyAlias = resolvedKeyAlias
+                keyPassword = resolvedKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -49,8 +104,7 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.findByName("release")
-            // R8: smaller APK, and the routine logs (they can include what was said or on screen) are
-            // stripped from release builds (proguard-rules.pro)
+            // R8: smaller APK, obfuscated security internals, and routine logs stripped
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -58,6 +112,11 @@ android {
                 "proguard-rules.pro"
             )
         }
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

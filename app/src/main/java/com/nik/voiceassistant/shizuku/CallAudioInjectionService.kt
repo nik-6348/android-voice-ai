@@ -15,6 +15,8 @@ import android.media.MediaRecorder
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.Parcel
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import com.nik.voiceassistant.ICallAudioInjectionService
@@ -69,6 +71,28 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     private var voipRxPolicy: Any? = null
     private var voipRxRecord: AudioRecord? = null
     private val audioLock = Any()
+    @Volatile private var authorizedAppUid: Int = -1
+
+    private fun resolveAuthorizedUid(): Int {
+        if (authorizedAppUid > 0) return authorizedAppUid
+        val resolved = runCatching {
+            appContext?.packageManager?.getApplicationInfo("com.nik.voiceassistant", 0)?.uid ?: -1
+        }.getOrDefault(-1)
+        if (resolved > 0) authorizedAppUid = resolved
+        return resolved
+    }
+
+    override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+        if (code != IBinder.INTERFACE_TRANSACTION && code != IBinder.PING_TRANSACTION) {
+            val caller = Binder.getCallingUid()
+            val allowed = resolveAuthorizedUid()
+            if (caller != Process.myUid() && caller != 0 && (allowed <= 0 || caller != allowed)) {
+                Log.e(TAG, "Blocked unauthorized binder transaction from UID $caller (expected $allowed)")
+                throw SecurityException("Unauthorized caller UID: $caller")
+            }
+        }
+        return super.onTransact(code, data, reply, flags)
+    }
 
     constructor() {
         Log.i(TAG, "CallAudioInjectionService created (no-arg), uid=${Process.myUid()}")
@@ -1199,6 +1223,63 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
                 if (inCall) 2 else 0
             }.getOrDefault(0)
         )
+    }
+
+    override fun installPackageFromFd(apkFd: ParcelFileDescriptor?, apkSize: Long): String {
+        if (apkFd == null || apkSize <= 0L) {
+            runCatching { apkFd?.close() }
+            return "ERROR: invalid APK descriptor or size ($apkSize)"
+        }
+        return try {
+            val createProc = ProcessBuilder(
+                "cmd", "package", "install-create", "-r", "-d", "-S", apkSize.toString()
+            ).redirectErrorStream(true).start()
+            val createOut = createProc.inputStream.bufferedReader().readText().trim()
+            val createCode = createProc.waitFor()
+            val sessionId = Regex("""\[(\d+)]""").find(createOut)?.groupValues?.getOrNull(1)
+            if (createCode != 0 || sessionId.isNullOrBlank()) {
+                return "ERROR: install-create failed ($createCode): $createOut"
+            }
+
+            var streamedBytes = 0L
+            val writeProc = ProcessBuilder(
+                "cmd", "package", "install-write", "-S", apkSize.toString(), sessionId, "base.apk", "-"
+            ).redirectErrorStream(true).start()
+
+            ParcelFileDescriptor.AutoCloseInputStream(apkFd).use { input ->
+                writeProc.outputStream.use { out ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        streamedBytes += n
+                    }
+                    out.flush()
+                }
+            }
+            val writeOut = writeProc.inputStream.bufferedReader().readText().trim()
+            val writeCode = writeProc.waitFor()
+            if (writeCode != 0 || streamedBytes != apkSize) {
+                runCatching {
+                    ProcessBuilder("cmd", "package", "install-abandon", sessionId).start().waitFor()
+                }
+                return "ERROR: install-write failed ($writeCode, streamed=$streamedBytes/$apkSize): $writeOut"
+            }
+
+            // Detach install-commit slightly so this Binder reply reaches Shiv cleanly before
+            // PackageManagerService swaps and restarts com.nik.voiceassistant.
+            ProcessBuilder(
+                "sh", "-c", "(sleep 0.4; cmd package install-commit $sessionId) >/dev/null 2>&1 &"
+            ).start()
+            Log.i(TAG, "OTA session $sessionId staged ($streamedBytes bytes) and committing")
+            "OK:$sessionId"
+        } catch (t: Throwable) {
+            Log.e(TAG, "installPackageFromFd failed: ${t.message}", t)
+            "ERROR: ${t.javaClass.simpleName}: ${t.message}"
+        } finally {
+            runCatching { apkFd.close() }
+        }
     }
 
     override fun destroy() {

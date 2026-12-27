@@ -17,3 +17,7 @@ local.properties
 # Release signing (password) - never commit
 keystore.properties
 *.jks
+*.keystore
+
+# Local ship.sh release bundles & archived R8 mappings
+dist/

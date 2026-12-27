@@ -1,0 +1,186 @@
+name: Shiv Production Release & OTA
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Release version (e.g. 1.2.0 — leave blank to auto-derive from commit count)'
+        required: false
+        default: ''
+      release_notes:
+        description: 'Optional custom release notes for In-App OTA card'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark GitHub release as pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign, Verify & Publish OTA Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout full Git history (for monotonic versionCode)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Validate Release Signing Secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          K_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          K_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KS_PASS" ] || [ -z "$K_ALIAS" ] || [ -z "$K_PASS" ]; then
+            echo "::error::Missing Android signing secrets! Run './scripts/ship.sh setup-ci-secrets' locally to upload your keystore secrets to GitHub."
+            exit 1
+          fi
+          KEYSTORE_FILE="${RUNNER_TEMP}/shiv-release.jks"
+          echo "$KEYSTORE_B64" | tr -d ' \n\r' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+
+      - name: Compute Deterministic Version & Tag Metadata
+        run: |
+          set -euo pipefail
+          COMMIT_COUNT=$(git rev-list --count HEAD)
+          GIT_SHA=$(git rev-parse --short=8 HEAD)
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+            VER_NAME="${RAW_TAG#v}"
+          elif [ -n "${{ inputs.version_name }}" ]; then
+            VER_NAME="${{ inputs.version_name }}"
+            VER_NAME="${VER_NAME#v}"
+            RAW_TAG="v${VER_NAME}"
+          else
+            VER_NAME="1.0.${COMMIT_COUNT}"
+            RAW_TAG="v${VER_NAME}"
+          fi
+
+          echo "VERSION_CODE=${COMMIT_COUNT}" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=${VER_NAME}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${RAW_TAG}" >> "$GITHUB_ENV"
+          echo "GIT_SHA=${GIT_SHA}" >> "$GITHUB_ENV"
+          echo "Building Shiv ${RAW_TAG} (versionCode=${COMMIT_COUNT}, sha=${GIT_SHA})"
+
+      - name: Run Unit Test Gate
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build R8-Obfuscated & Signed Release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease \
+            -PversionCode="${VERSION_CODE}" \
+            -PversionName="${VERSION_NAME}" \
+            --no-daemon --stacktrace
+
+      - name: Verify APK v2/v3 Cryptographic Signature & Package OTA Bundle
+        run: |
+          set -euo pipefail
+          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RAW_APK" ]; then
+            echo "::error::Signed app-release.apk was not produced!"
+            exit 1
+          fi
+
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$RAW_APK"
+
+          mkdir -p release-bundle
+          APK_FILENAME="Shiv-v${VERSION_NAME}-${GIT_SHA}.apk"
+          OUT_APK="release-bundle/${APK_FILENAME}"
+          cp "$RAW_APK" "$OUT_APK"
+
+          MAPPING_SRC="app/build/outputs/mapping/release/mapping.txt"
+          if [ -f "$MAPPING_SRC" ]; then
+            cp "$MAPPING_SRC" "release-bundle/mapping-v${VERSION_NAME}-${GIT_SHA}.txt"
+          fi
+
+          APK_SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
+          APK_SIZE=$(stat -c%s "$OUT_APK")
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${APK_FILENAME}"
+
+          if [ -n "${{ inputs.release_notes }}" ]; then
+            NOTES="${{ inputs.release_notes }}"
+          else
+            PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+            if [ -n "$PREV_TAG" ]; then
+              NOTES=$(git log "${PREV_TAG}..HEAD" --pretty=format:"• %s (%h)" -n 20)
+            else
+              NOTES=$(git log -n 10 --pretty=format:"• %s (%h)")
+            fi
+          fi
+
+          python3 - <<PY
+          import json, os
+          manifest = {
+              "versionCode": int("${VERSION_CODE}"),
+              "versionName": "${VERSION_NAME}",
+              "gitSha": "${GIT_SHA}",
+              "apkUrl": "${DOWNLOAD_URL}",
+              "sha256": "${APK_SHA256}",
+              "sizeBytes": int("${APK_SIZE}"),
+              "releaseNotes": """${NOTES}""".strip(),
+              "publishedAt": "${PUBLISHED_AT}"
+          }
+          with open("release-bundle/update-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          PY
+
+          (cd release-bundle && sha256sum * > SHA256SUMS.txt)
+
+          cat > release-bundle/RELEASE_BODY.md <<EOF
+          ## Shiv Personal Production Release \`${RELEASE_TAG}\`
+          - **versionName:** \`${VERSION_NAME}\`
+          - **versionCode:** \`${VERSION_CODE}\`
+          - **gitSha:** \`${GIT_SHA}\`
+          - **sha256:** \`${APK_SHA256}\`
+
+          ### Changes
+          ${NOTES}
+          EOF
+
+      - name: Publish Signed Release & OTA Manifest to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Shiv ${{ env.RELEASE_TAG }} (${{ env.GIT_SHA }})
+          body_path: release-bundle/RELEASE_BODY.md
+          prerelease: ${{ inputs.prerelease == true }}
+          files: |
+            release-bundle/Shiv-v*.apk
+            release-bundle/update-manifest.json
+            release-bundle/mapping-v*.txt
+            release-bundle/SHA256SUMS.txt
+
+      - name: Shred Temporary Keystore
+        if: always()
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_PATH:-}" ] && [ -f "${ANDROID_KEYSTORE_PATH}" ]; then
+            shred -u "${ANDROID_KEYSTORE_PATH}" 2>/dev/null || rm -f "${ANDROID_KEYSTORE_PATH}"
+          fi

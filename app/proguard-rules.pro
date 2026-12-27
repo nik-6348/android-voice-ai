@@ -1,8 +1,29 @@
-# Proguard / R8 rules for Nik's voice (release builds)
+# Proguard / R8 rules for Shiv (release builds)
+# Keep line numbers for symbolicated crash reports via archived mapping.txt while hiding source paths
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 
-# App classes are kept whole: Gson reads and writes them by field name (history, automations, tool
-# payloads), and the accessibility service / receivers are named in the manifest
--keep class com.nik.voiceassistant.** { *; }
+# Keep only Gson-serialized data models, AIDL interfaces, and Shizuku's reflective UserService entrypoint.
+# Security, network, audio, and tool-execution internals are obfuscated and shrunk by R8.
+-keep class com.nik.voiceassistant.TranscriptItem { *; }
+-keep class com.nik.voiceassistant.VoiceOption { *; }
+-keep class com.nik.voiceassistant.Choices { *; }
+-keep class com.nik.voiceassistant.data.call.** { *; }
+-keep class com.nik.voiceassistant.data.history.** { *; }
+-keep class com.nik.voiceassistant.data.macro.** { *; }
+-keep class com.nik.voiceassistant.tools.ToolCallResponse { *; }
+-keep class com.nik.voiceassistant.tools.VerifyResult { *; }
+-keep class com.nik.voiceassistant.updater.OtaReleaseInfo { *; }
+-keep class com.nik.voiceassistant.watchdog.CrashReport { *; }
+
+# Shizuku spawns CallAudioInjectionService by class name inside com.android.shell (UID 2000)
+-keep class com.nik.voiceassistant.ICallAudioInjectionService** { *; }
+-keep class com.nik.voiceassistant.shizuku.CallAudioInjectionService {
+    public <init>();
+    public <init>(android.content.Context);
+    *;
+}
+-keep class rikka.shizuku.** { *; }
 
 # Gson
 -keepattributes Signature, *Annotation*, EnclosingMethod, InnerClasses

@@ -58,6 +58,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -104,6 +105,11 @@ import com.nik.voiceassistant.service.PaymentGuard
 import com.nik.voiceassistant.service.WebhookServer
 import com.nik.voiceassistant.shizuku.CallAudioInjectionService
 import com.nik.voiceassistant.shizuku.ShizukuCallBridge
+import com.nik.voiceassistant.BuildConfig
+import com.nik.voiceassistant.updater.OtaUpdateManager
+import com.nik.voiceassistant.watchdog.CrashWatchdog
+import androidx.compose.material.icons.outlined.BugReport
+import androidx.compose.material.icons.outlined.SystemUpdateAlt
 import androidx.compose.material.icons.outlined.Webhook
 import androidx.compose.material.icons.outlined.ContentCopy
 import com.nik.voiceassistant.ui.components.Badge
@@ -1294,6 +1300,13 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     }
                 }
             }
+
+            // ---- Production OTA Updates & Crash Watchdog ----
+            item {
+                ProductionSection(context, resumes) { msg ->
+                    scope.launch { snackbar.showSnackbar(msg) }
+                }
+            }
         }
 
         // Unsaved changes: Save / Discard, above the snackbar
@@ -1698,6 +1711,395 @@ private fun WebhookSection(context: Context) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+private fun ProductionSection(
+    context: Context,
+    resumes: Int,
+    onMessage: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val otaPhase by OtaUpdateManager.phase.collectAsState()
+    val shizukuState by ShizukuCallBridge.state.collectAsState()
+    val inSafeMode by CrashWatchdog.safeMode.collectAsState()
+
+    var otaEndpoint by rememberSaveable { mutableStateOf(OtaUpdateManager.getEndpointUrl(context)) }
+    var ghTokenInput by remember { mutableStateOf("") }
+    var ghTokenSaved by remember(resumes) { mutableStateOf(OtaUpdateManager.hasGithubToken(context)) }
+    var showGhToken by remember { mutableStateOf(false) }
+
+    var otlpTokenInput by remember { mutableStateOf("") }
+    var otlpTokenSaved by remember(resumes) {
+        mutableStateOf(!SecurePrefs.secret(context, SecurePrefs.OTLP_AUTH_TOKEN).isNullOrBlank())
+    }
+    var showOtlpToken by remember { mutableStateOf(false) }
+
+    val canInstallPackages = remember(resumes) {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+    }
+    var crashReports by remember(resumes) { mutableStateOf(CrashWatchdog.getAllReports(context)) }
+
+    SectionCard("Updates & Production Pipeline", Icons.Outlined.SystemUpdateAlt) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Build v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    "SHA ${BuildConfig.GIT_SHA} · ${BuildConfig.BUILD_TIME_UTC}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (shizukuState.serviceBound) {
+                Badge(
+                    "Shizuku Silent OTA",
+                    container = NikTheme.extended.successContainer,
+                    content = NikTheme.extended.onSuccessContainer
+                )
+            } else {
+                Badge("Standard OTA")
+            }
+        }
+
+        if (inSafeMode) {
+            Spacer(Modifier.size(Spacing.s))
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(Spacing.m - 4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.WarningAmber, contentDescription = null)
+                        Spacer(Modifier.width(Spacing.s))
+                        Text("Safe Mode Active (Crash-Loop Guard)", style = MaterialTheme.typography.titleSmall)
+                    }
+                    Spacer(Modifier.size(Spacing.xs))
+                    Text(
+                        "Background auto-start was paused after repeated crashes. Check for an OTA update or clear Safe Mode to resume.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Spacer(Modifier.size(Spacing.s))
+                    Button(
+                        onClick = {
+                            CrashWatchdog.clearSafeMode(context)
+                            onMessage("Safe Mode cleared — background wake word restored")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Exit Safe Mode")
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.size(Spacing.m))
+        OutlinedTextField(
+            value = otaEndpoint,
+            onValueChange = {
+                otaEndpoint = it
+                OtaUpdateManager.setEndpointUrl(context, it)
+            },
+            label = { Text("OTA Release Endpoint / Manifest URL") },
+            supportingText = {
+                Text("Supports GitHub Releases API (/releases/latest) or self-hosted update-manifest.json")
+            },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.size(Spacing.s))
+        SecretField(
+            value = ghTokenInput,
+            onValueChange = { ghTokenInput = it },
+            label = "Private GitHub OTA Token (Optional)",
+            saved = ghTokenSaved,
+            visible = showGhToken,
+            onToggleVisible = { showGhToken = !showGhToken },
+            onClear = {
+                OtaUpdateManager.setGithubToken(context, null)
+                ghTokenSaved = false
+                ghTokenInput = ""
+                onMessage("Removed GitHub OTA token")
+            },
+            error = false
+        )
+        if (ghTokenInput.isNotBlank()) {
+            Spacer(Modifier.size(Spacing.xs))
+            FilledTonalButton(
+                onClick = {
+                    val ok = OtaUpdateManager.setGithubToken(context, ghTokenInput)
+                    if (ok) {
+                        ghTokenInput = ""
+                        ghTokenSaved = true
+                        onMessage("GitHub OTA token encrypted & saved")
+                    } else {
+                        onMessage("Could not save token to secure store")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Save OTA Token")
+            }
+        }
+
+        if (!shizukuState.serviceBound && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !canInstallPackages) {
+            Spacer(Modifier.size(Spacing.s))
+            PermissionRow(
+                "Install OTA updates",
+                "Allow Shiv to install verified self-updates when Shizuku is not active.",
+                granted = false
+            ) {
+                open(
+                    context,
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                )
+            }
+        }
+
+        Spacer(Modifier.size(Spacing.m))
+        val busy = otaPhase is OtaUpdateManager.Phase.Checking ||
+            otaPhase is OtaUpdateManager.Phase.Downloading ||
+            otaPhase is OtaUpdateManager.Phase.Verifying ||
+            otaPhase is OtaUpdateManager.Phase.Installing
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Button(
+                onClick = { scope.launch { OtaUpdateManager.checkForUpdates(context) } },
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) {
+                if (otaPhase is OtaUpdateManager.Phase.Checking) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(Spacing.s))
+                } else {
+                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(Spacing.xs))
+                }
+                Text("Check for Update")
+            }
+        }
+
+        when (val p = otaPhase) {
+            is OtaUpdateManager.Phase.Idle -> {}
+            is OtaUpdateManager.Phase.Checking -> {
+                Spacer(Modifier.size(Spacing.s))
+                Text("Checking release manifest…", style = MaterialTheme.typography.bodySmall)
+            }
+            is OtaUpdateManager.Phase.UpToDate -> {
+                Spacer(Modifier.size(Spacing.s))
+                Text(
+                    "Up to date (${p.checkedVersion})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NikTheme.extended.success
+                )
+            }
+            is OtaUpdateManager.Phase.UpdateAvailable -> {
+                Spacer(Modifier.size(Spacing.s))
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(Spacing.m - 4.dp)) {
+                        Text(
+                            "Update Ready: v${p.release.versionName}" +
+                                (if (p.release.versionCode > 0) " (${p.release.versionCode})" else ""),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            "SHA-256: ${p.release.sha256.take(16)}… · Cert-Pinned",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (p.release.releaseNotes.isNotBlank()) {
+                            Spacer(Modifier.size(Spacing.xs))
+                            Text(
+                                p.release.releaseNotes.trim(),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 6,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.size(Spacing.s))
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    OtaUpdateManager.downloadVerifyAndInstall(
+                                        context = context,
+                                        release = p.release,
+                                        allowReinstallOrSameVersion = p.isReinstall
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (shizukuState.serviceBound) "Verify & Install Silently (Shizuku)"
+                                else "Download, Verify & Update"
+                            )
+                        }
+                    }
+                }
+            }
+            is OtaUpdateManager.Phase.Downloading -> {
+                Spacer(Modifier.size(Spacing.s))
+                Text(
+                    "Downloading v${p.release.versionName} (${p.progressPercent}%)…",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.size(Spacing.xs))
+                LinearProgressIndicator(
+                    progress = { (p.progressPercent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            is OtaUpdateManager.Phase.Verifying -> {
+                Spacer(Modifier.size(Spacing.s))
+                Text(
+                    "Verifying SHA-256 digest & release signing certificate…",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.size(Spacing.xs))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            is OtaUpdateManager.Phase.Installing -> {
+                Spacer(Modifier.size(Spacing.s))
+                Text(
+                    if (p.viaShizuku) "Staging silent install via Shizuku UID 2000…"
+                    else "Staging Android PackageInstaller session…",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.size(Spacing.xs))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            is OtaUpdateManager.Phase.AwaitingUserConfirmation -> {
+                Spacer(Modifier.size(Spacing.s))
+                Text(
+                    "Confirm update in the Android system dialog to complete installation.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            is OtaUpdateManager.Phase.Done -> {
+                Spacer(Modifier.size(Spacing.s))
+                Text(p.detail, style = MaterialTheme.typography.bodySmall, color = NikTheme.extended.success)
+            }
+            is OtaUpdateManager.Phase.Error -> {
+                Spacer(Modifier.size(Spacing.s))
+                Text(p.reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = Spacing.m))
+
+        // Crash Watchdog & Authenticated OTLP Token
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Outlined.BugReport, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(Spacing.s))
+            Text("Crash & Audio Watchdog", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+            if (crashReports.isEmpty()) {
+                Badge(
+                    "0 Crashes",
+                    container = NikTheme.extended.successContainer,
+                    content = NikTheme.extended.onSuccessContainer
+                )
+            } else {
+                Badge("${crashReports.size} Recorded")
+            }
+        }
+
+        val latest = crashReports.firstOrNull()
+        if (latest != null) {
+            Spacer(Modifier.size(Spacing.xs))
+            Text(
+                "Latest (${latest.timeFormatted}): ${latest.exceptionType.substringAfterLast('.')} — ${latest.message.ifBlank { "no message" }}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.size(Spacing.s))
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.s), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = {
+                        clipboard?.setPrimaryClip(
+                            ClipData.newPlainText("Shiv Crash Report", CrashWatchdog.formatReportForClipboard(latest))
+                        )
+                        onMessage("Redacted crash report copied")
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(Spacing.xs))
+                    Text("Copy Crash")
+                }
+                OutlinedButton(
+                    onClick = {
+                        CrashWatchdog.clearReports(context)
+                        crashReports = emptyList()
+                        onMessage("Crash reports cleared")
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Outlined.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(Spacing.xs))
+                    Text("Clear")
+                }
+            }
+        } else {
+            Spacer(Modifier.size(Spacing.xs))
+            Text(
+                "Audio-mode leak protection and redacted crash vault active.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Spacer(Modifier.size(Spacing.m))
+        SecretField(
+            value = otlpTokenInput,
+            onValueChange = { otlpTokenInput = it },
+            label = "OTLP Collector Bearer Token (Optional)",
+            saved = otlpTokenSaved,
+            visible = showOtlpToken,
+            onToggleVisible = { showOtlpToken = !showOtlpToken },
+            onClear = {
+                SecurePrefs.setSecret(context, SecurePrefs.OTLP_AUTH_TOKEN, null)
+                otlpTokenSaved = false
+                otlpTokenInput = ""
+                onMessage("Removed OTLP token")
+            },
+            error = false
+        )
+        if (otlpTokenInput.isNotBlank()) {
+            Spacer(Modifier.size(Spacing.xs))
+            FilledTonalButton(
+                onClick = {
+                    val ok = SecurePrefs.setSecret(context, SecurePrefs.OTLP_AUTH_TOKEN, otlpTokenInput)
+                    if (ok) {
+                        otlpTokenInput = ""
+                        otlpTokenSaved = true
+                        onMessage("OTLP auth token encrypted & saved")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Save OTLP Token")
+            }
         }
     }
 }

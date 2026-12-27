@@ -99,10 +99,12 @@ object SecurePrefs {
     fun pattern(context: Context): List<Int>? =
         prefs(context)?.getString(KEY_PATTERN, null)?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.takeIf { it.isNotEmpty() }
 
-    // ---- API keys (Gemini Live, LLM gateway): encrypted like the PIN, never kept in plain text ----
+    // ---- API keys (Gemini Live, LLM gateway, OTA & OTLP tokens): encrypted like the PIN ----
 
     const val GEMINI_API_KEY = "gemini_api_key"
     const val LLM_API_KEY = "llm_api_key"
+    const val OTA_GITHUB_TOKEN = "ota_github_token"
+    const val OTLP_AUTH_TOKEN = "otlp_auth_token"
 
     /** A saved secret, or null. */
     fun secret(context: Context, name: String): String? = prefs(context)?.getString(name, null)?.takeIf { it.isNotBlank() }

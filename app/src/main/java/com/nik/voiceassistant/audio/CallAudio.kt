@@ -56,6 +56,7 @@ class CallAudio(
             active = true
             inCallMode = callMode
             if (callMode) {
+                com.nik.voiceassistant.watchdog.CrashWatchdog.markAudioModeModified(context, true)
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
                 routeToSpeakerUnlessHeadset(am)
             }
@@ -129,6 +130,7 @@ class CallAudio(
                 // Always reset our own PID's mode to MODE_NORMAL: AudioService tracks setMode per PID,
                 // so even if a real phone call was active briefly, skipping this leaks MODE_IN_COMMUNICATION.
                 am.mode = AudioManager.MODE_NORMAL
+                com.nik.voiceassistant.watchdog.CrashWatchdog.markAudioModeModified(context, false)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't restore audio: ${e.message}")
