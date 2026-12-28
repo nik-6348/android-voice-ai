@@ -142,6 +142,12 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
         }
 
         if (shown.isEmpty() && runningMacro == null) {
+            if (!favoritesOnly) {
+                com.nik.voiceassistant.ui.components.CallAutomationManagerBlock(
+                    initiallyExpanded = true,
+                    modifier = Modifier.padding(bottom = Spacing.s)
+                )
+            }
             EmptyState(
                 icon = Icons.Outlined.Bolt,
                 title = stringResource(if (favoritesOnly) R.string.automations_no_favorites else R.string.automations_empty_title),
@@ -156,6 +162,14 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
                 verticalArrangement = Arrangement.spacedBy(Spacing.s),
                 contentPadding = PaddingValues(bottom = Spacing.l)
             ) {
+                if (!favoritesOnly) {
+                    item(key = "call_automation_block") {
+                        com.nik.voiceassistant.ui.components.CallAutomationManagerBlock(
+                            initiallyExpanded = false,
+                            modifier = Modifier.padding(bottom = Spacing.xs)
+                        )
+                    }
+                }
                 runningMacro?.let { macro ->
                     item(key = "running_${macro.id}") {
                         AutomationRunCard(

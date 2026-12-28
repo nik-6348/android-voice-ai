@@ -38,9 +38,10 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
 
-        // AlarmManager clears every armed alarm on reboot: re-arm every Scheduled and Condition macro
+        // AlarmManager clears every armed alarm on reboot: re-arm every Scheduled, Condition macro & Scheduled AI call
         com.nik.voiceassistant.service.ScheduledTriggerMonitor.rescheduleAll(context)
         com.nik.voiceassistant.service.ConditionPollingEngine.rescheduleAll(context)
+        com.nik.voiceassistant.service.CallAutomationScheduler.rescheduleAll(context)
 
         val prefs = context.getSharedPreferences("voice_assistant_settings", Context.MODE_PRIVATE)
         val isWakeWordEnabled = prefs.getBoolean("wake_word", false)

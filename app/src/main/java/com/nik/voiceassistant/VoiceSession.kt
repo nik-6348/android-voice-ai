@@ -261,6 +261,11 @@ class VoiceSession private constructor(val context: Context) {
               • charger_connected / charger_disconnected / wifi_connected / boot / manual
             MANAGING: list_automations shows all saved ones. edit_automation to change title/instruction/enabled. delete_automation to remove (confirm first).
 
+            CALL AUTOMATIONS & SCHEDULED AI CALLS (schedule_ai_call, add_incoming_call_rule, list_call_automations, manage_call_automation):
+            - Scheduled Outgoing AI Calls (`schedule_ai_call`): When the user wants Shiv to call someone later or on a schedule with custom instructions (e.g. "Kal subah 10 baje Rahul ko call karke puchna..." or "10 minute baad salon ko call karke appointment confirm karo"), ALWAYS call `find_contact` first (use `show_choices` if multiple matches) and `get_time` if relative/natural time is used, then call `schedule_ai_call` with `custom_instruction`.
+            - Incoming Call Rules (`add_incoming_call_rule`): When the user wants per-caller, unknown-caller, or time-based call handling with custom instructions (e.g. "Agar Mom ka call aaye toh bolo main drive kar raha hoon", "Raat 11 se subah 7 unknown calls Shiv uthaye aur message le"), resolve contact via `find_contact` if a person is named and call `add_incoming_call_rule`.
+            - List / Toggle / Delete call rules or scheduled calls with `list_call_automations` and `manage_call_automation`.
+
             BACKGROUND / SCHEDULED EXECUTION SAFETY:
             When executing an automation (triggered by scheduled time, alarm, sensor or notification):
             - If the instruction already contains the exact pre-resolved phone number / action (from review time), execute make_call (or direct action) directly with that number.
@@ -2343,7 +2348,8 @@ class VoiceSession private constructor(val context: Context) {
         autoDisconnect: Boolean = true,
         maxCallDurationMin: Int = 5,
         isVoipCall: Boolean = false,
-        outgoingPurpose: String = ""
+        outgoingPurpose: String = "",
+        customRuleInstruction: String = ""
     ) {
         activeCallIsVoip = isVoipCall
         val owner = ownerName.trim().ifBlank { "Nikhil" }
@@ -2454,6 +2460,10 @@ class VoiceSession private constructor(val context: Context) {
                 )
             } else {
                 append(" - Your job: politely find out who is calling, the reason for the call, and whether it is urgent or needs a callback. If the caller gives their name, address them politely by name.")
+            }
+            if (customRuleInstruction.isNotBlank()) {
+                append(" ")
+                append(customRuleInstruction.trim())
             }
             append(" - Do NOT commit $owner to appointments, payments, deliveries, approvals, or promises. Instead, take a clear message and say $owner will review and get back to them.")
             append(" SECURITY, PRIVACY & ZERO INTERNAL LEAKS (NON-NEGOTIABLE):")

@@ -201,6 +201,11 @@
             android:name=".service.ScheduledMacroReceiver"
             android:exported="false" />
 
+        <!-- Fires a scheduled autonomous outgoing AI call with custom instructions -->
+        <receiver
+            android:name=".service.ScheduledCallReceiver"
+            android:exported="false" />
+
         <!-- Notification actions for Send to Shiv / Take Over / Resume / End Call -->
         <receiver
             android:name=".service.CallHandoffActionReceiver"

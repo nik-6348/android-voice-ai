@@ -143,6 +143,7 @@ object CallHandoffController {
     @Volatile private var voipAnswerIntent: PendingIntent? = null
     @Volatile private var voipEndIntent: PendingIntent? = null
     @Volatile private var voipPackage: String? = null
+    @Volatile private var activeMatchedRule: com.nik.voiceassistant.data.call.IncomingCallRule? = null
     private var autoAnswerJob: Job? = null
 
     fun init(context: Context) {
@@ -152,6 +153,8 @@ object CallHandoffController {
         initialized = true
         createNotificationChannel(app)
         ShizukuCallBridge.init(app)
+        com.nik.voiceassistant.data.call.CallAutomationStore.ensureLoaded(app)
+        CallAutomationScheduler.rescheduleAll(app)
 
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _state.value = _state.value.copy(
@@ -461,27 +464,47 @@ object CallHandoffController {
             TelephonyManager.CALL_STATE_RINGING -> {
                 val cur = _state.value
                 val alreadyRinging = cur.phase == Phase.RINGING
-                if (!alreadyRinging) shivHandledThisCall = false
+                if (!alreadyRinging) {
+                    shivHandledThisCall = false
+                    activeMatchedRule = null
+                }
                 val effectiveNumber = number ?: cur.callerNumber
+                val effectiveName = contactName ?: cur.callerName
                 val excluded = isNumberExcluded(effectiveNumber)
+                val matchedRule = if (!excluded) {
+                    com.nik.voiceassistant.data.call.CallAutomationStore.findMatchingIncomingRule(
+                        context,
+                        effectiveNumber,
+                        effectiveName
+                    )
+                } else null
+                activeMatchedRule = matchedRule
+                val shouldAutoAnswer = !excluded && (matchedRule?.autoAnswer ?: cur.awayMode)
+                val delaySec = (matchedRule?.autoAnswerDelaySec ?: cur.autoAnswerDelaySec).coerceIn(3, 45)
                 _state.value = cur.copy(
                     phase = Phase.RINGING,
                     callerNumber = effectiveNumber,
-                    callerName = contactName ?: cur.callerName,
+                    callerName = effectiveName,
                     isIncoming = true,
                     statusNote = when {
                         excluded -> "Excluded from AI"
+                        matchedRule != null && matchedRule.autoAnswer ->
+                            "Rule: ${matchedRule.title} (${delaySec}s)"
+                        matchedRule != null -> "Rule ready: ${matchedRule.title}"
                         alreadyRinging -> cur.statusNote
-                        cur.awayMode -> "Auto-answer in ${cur.autoAnswerDelaySec}s"
+                        cur.awayMode -> "Auto-answer in ${delaySec}s"
                         else -> "Tap Send to Shiv"
                     }
                 )
-                Log.i(TAG, "CALL_STATE_RINGING (${_state.value.callerLabel}, away=${cur.awayMode}, excluded=$excluded, repeat=$alreadyRinging)")
+                Log.i(
+                    TAG,
+                    "CALL_STATE_RINGING (${_state.value.callerLabel}, away=${cur.awayMode}, excluded=$excluded, rule=${matchedRule?.title}, repeat=$alreadyRinging)"
+                )
                 updateNotification(context)
-                if (excluded) {
+                if (excluded || !shouldAutoAnswer) {
                     cancelAutoAnswer()
-                } else if (cur.awayMode && !alreadyRinging) {
-                    startAutoAnswerCountdown()
+                } else if (autoAnswerJob == null) {
+                    startAutoAnswerCountdown(delaySec, ruleTitle = matchedRule?.title)
                 }
             }
 
@@ -578,6 +601,7 @@ object CallHandoffController {
                     openSummary(context, record.id)
                 }
                 shivHandledThisCall = false
+                activeMatchedRule = null
                 _state.value = prev.copy(
                     phase = Phase.IDLE,
                     callerNumber = null,
@@ -594,20 +618,24 @@ object CallHandoffController {
         }
     }
 
-    private fun startAutoAnswerCountdown() {
+    private fun startAutoAnswerCountdown(
+        delaySec: Int = _state.value.autoAnswerDelaySec,
+        ruleTitle: String? = null
+    ) {
         cancelAutoAnswer()
-        val total = _state.value.autoAnswerDelaySec
+        val total = delaySec.coerceIn(3, 45)
         autoAnswerJob = scope.launch {
             for (rem in total downTo 1) {
-                if (!isActive || _state.value.phase != Phase.RINGING || !_state.value.awayMode) return@launch
+                if (!isActive || _state.value.phase != Phase.RINGING) return@launch
+                if (ruleTitle == null && !_state.value.awayMode && activeMatchedRule?.autoAnswer != true) return@launch
                 _state.value = _state.value.copy(
                     autoAnswerRemainingSec = rem,
-                    statusNote = "Shiv answers in ${rem}s"
+                    statusNote = if (!ruleTitle.isNullOrBlank()) "$ruleTitle • ${rem}s" else "Shiv answers in ${rem}s"
                 )
                 delay(1000L)
             }
-            if (_state.value.phase == Phase.RINGING && _state.value.awayMode) {
-                Log.i(TAG, "Away mode countdown reached 0 — sending ringing call to Shiv")
+            if (_state.value.phase == Phase.RINGING && (_state.value.awayMode || activeMatchedRule?.autoAnswer == true)) {
+                Log.i(TAG, "Auto-answer countdown reached 0 (rule=$ruleTitle) — sending ringing call to Shiv")
                 sendToShiv()
             }
         }
@@ -641,16 +669,29 @@ object CallHandoffController {
         if (isIncoming && cur.phase != Phase.SHIV_ACTIVE && cur.phase != Phase.SHIV_PAUSED) {
             val alreadyRinging = cur.phase == Phase.RINGING && cur.isVoipCall
             if (!alreadyRinging) shivHandledThisCall = false
+            val matchedRule = com.nik.voiceassistant.data.call.CallAutomationStore.findMatchingIncomingRule(
+                context,
+                null,
+                displayCaller
+            )
+            activeMatchedRule = matchedRule
+            val shouldAutoAnswer = matchedRule?.autoAnswer ?: cur.awayMode
+            val delaySec = (matchedRule?.autoAnswerDelaySec ?: cur.autoAnswerDelaySec).coerceIn(3, 45)
             _state.value = cur.copy(
                 phase = Phase.RINGING,
                 callerName = displayCaller,
                 callerNumber = null,
                 isIncoming = true,
                 isVoipCall = true,
-                statusNote = if (cur.awayMode && !alreadyRinging) "Auto-answer in ${cur.autoAnswerDelaySec}s" else "Tap Send to Shiv"
+                statusNote = when {
+                    matchedRule != null && matchedRule.autoAnswer -> "Rule: ${matchedRule.title} (${delaySec}s)"
+                    matchedRule != null -> "Rule ready: ${matchedRule.title}"
+                    cur.awayMode && !alreadyRinging -> "Auto-answer in ${delaySec}s"
+                    else -> "Tap Send to Shiv"
+                }
             )
-            Log.i(TAG, "VoIP RINGING: $displayCaller (away=${cur.awayMode}, repeat=$alreadyRinging)")
-            if (cur.awayMode && !alreadyRinging) startAutoAnswerCountdown()
+            Log.i(TAG, "VoIP RINGING: $displayCaller (away=${cur.awayMode}, rule=${matchedRule?.title}, repeat=$alreadyRinging)")
+            if (shouldAutoAnswer && autoAnswerJob == null) startAutoAnswerCountdown(delaySec, matchedRule?.title)
         } else if (!isIncoming && cur.phase == Phase.IDLE) {
             shivHandledThisCall = false
             _state.value = cur.copy(
@@ -686,6 +727,7 @@ object CallHandoffController {
             openSummary(context, record.id)
         }
         shivHandledThisCall = false
+        activeMatchedRule = null
         voipAnswerIntent = null
         voipEndIntent = null
         voipPackage = null
@@ -787,6 +829,17 @@ object CallHandoffController {
                 updateNotification(ctx)
             }
 
+            val matchedRule = activeMatchedRule ?: com.nik.voiceassistant.data.call.CallAutomationStore.findMatchingIncomingRule(
+                ctx,
+                _state.value.callerNumber,
+                _state.value.callerName
+            )
+            val effectiveLanguage = matchedRule?.languageKey
+                ?.takeIf { it.isNotBlank() }
+                ?.let { CallLanguage.fromKey(it) }
+                ?: _state.value.initialLanguage
+            val customRuleClause = com.nik.voiceassistant.data.call.CallAutomationLogic.buildIncomingRulePromptClause(matchedRule)
+
             session.setCallLocalMonitor(false)
             _state.value = _state.value.copy(callStartedAtMs = System.currentTimeMillis())
             openLiveFullScreen(ctx)
@@ -797,14 +850,15 @@ object CallHandoffController {
                 ownerName = getOwnerName(ctx),
                 ownerNote = getCallGreetingNote(ctx),
                 muteUserMic = _state.value.muteUserMic,
-                initialLanguage = _state.value.initialLanguage,
+                initialLanguage = effectiveLanguage,
                 autoMatchLanguage = _state.value.autoMatchLanguage,
                 waitForCallerHello = _state.value.waitForCallerHello,
                 neverShareNumber = _state.value.neverShareNumber,
                 blockSensitiveCalls = _state.value.blockSensitiveCalls,
                 autoDisconnect = _state.value.autoDisconnect,
                 maxCallDurationMin = _state.value.maxCallDurationMin,
-                isVoipCall = isVoip
+                isVoipCall = isVoip,
+                customRuleInstruction = customRuleClause
             )
             _state.value = _state.value.copy(statusNote = "Shiv is talking")
             updateNotification(ctx)

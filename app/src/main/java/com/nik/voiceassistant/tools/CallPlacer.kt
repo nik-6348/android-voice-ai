@@ -1,17 +1,21 @@
 package com.nik.voiceassistant.tools
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Bundle
+import android.telecom.TelecomManager
 import androidx.core.content.ContextCompat
 import com.nik.voiceassistant.service.PhoneAgentService
 
 /**
- * Places phone calls for the `make_call` tool.
- * Handles ACTION_CALL with ACTION_DIAL fallback when permission is missing, and turns on speakerphone.
+ * Places phone calls for the `make_call` tool and scheduled/outgoing AI calls.
+ * Uses TelecomManager.placeCall when possible so background/scheduled alarms can dial reliably,
+ * with ACTION_CALL / ACTION_DIAL fallbacks.
  */
 object CallPlacer {
 
@@ -22,11 +26,13 @@ object CallPlacer {
         val error: String? = null
     )
 
+    @SuppressLint("MissingPermission")
     fun place(context: Context, number: String?, speaker: Boolean): Result {
         if (number.isNullOrBlank()) {
             return Result(success = false, error = "Give a phone number (use find_contact for a name)")
         }
-        val tel = Uri.fromParts("tel", number.replace(Regex("[\\s()-]"), ""), null)
+        val clean = number.replace(Regex("[\\s()-]"), "")
+        val tel = Uri.fromParts("tel", clean, null)
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
             // Without the permission the dialer can only be opened with the number filled in
             context.startActivity(Intent(Intent.ACTION_DIAL, tel).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -36,7 +42,16 @@ object CallPlacer {
             )
         }
 
-        context.startActivity(Intent(Intent.ACTION_CALL, tel).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        // TelecomManager.placeCall works cleanly even when triggered from background AlarmManager receivers
+        val placedViaTelecom = runCatching {
+            val tm = context.getSystemService(TelecomManager::class.java) ?: return@runCatching false
+            tm.placeCall(tel, Bundle())
+            true
+        }.getOrDefault(false)
+
+        if (!placedViaTelecom) {
+            context.startActivity(Intent(Intent.ACTION_CALL, tel).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
         var onSpeaker = false
         if (speaker) {
             Thread.sleep(2500) // let the call screen come up

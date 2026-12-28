@@ -782,6 +782,10 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                             }
                         )
                     }
+                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                    com.nik.voiceassistant.ui.components.CallAutomationManagerBlock(
+                        initiallyExpanded = true
+                    )
                     Spacer(Modifier.size(Spacing.xs))
                     Row(
                         modifier = Modifier.fillMaxWidth(),

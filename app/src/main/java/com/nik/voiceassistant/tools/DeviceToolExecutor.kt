@@ -379,7 +379,7 @@ class DeviceToolExecutor(
         ),
         function(
             "call_and_talk",
-            "Places an outgoing phone call AND hands the live voice conversation over to Shiv so Shiv talks directly with the recipient on the user's behalf (e.g. confirm an appointment, ask shop hours, deliver a message). Always resolve contact via find_contact first if no phone number was given.",
+            "Places an outgoing phone call immediately AND hands the live voice conversation over to Shiv so Shiv talks directly with the recipient on the user's behalf (e.g. confirm an appointment, ask shop hours, deliver a message). Always resolve contact via find_contact first if no phone number was given.",
             required = listOf(
                 "number" to param("string", "Destination phone number, e.g. +919876543210"),
                 "purpose" to param("string", "Exact objective or message for Shiv to handle on the call")
@@ -387,6 +387,60 @@ class DeviceToolExecutor(
             optional = listOf(
                 "contact_name" to param("string", "Recipient name for display and greeting"),
                 "language" to param("string", "Opening call language", enum = listOf("english", "hindi", "hinglish"))
+            )
+        ),
+        function(
+            "schedule_ai_call",
+            "Schedules an autonomous outgoing AI call for a future time/date or recurring days where Shiv dials the contact and speaks using custom_instruction. Always resolve contact via find_contact and call get_time first if relative/natural date-time is given. Shows a 3-pillar Review UI before saving unless confirmed=true.",
+            required = listOf(
+                "number" to param("string", "Destination phone number (resolved via find_contact)"),
+                "custom_instruction" to param("string", "Exact custom instructions for what Shiv must say, ask, or confirm on the call")
+            ),
+            optional = listOf(
+                "contact_name" to param("string", "Recipient display name"),
+                "in_minutes" to param("integer", "Minutes from now (1..43200) if scheduling relative to now"),
+                "hour" to param("integer", "Target hour 0-23 (use with minute and optional year/month/day/repeat_days)"),
+                "minute" to param("integer", "Target minute 0-59"),
+                "year" to param("integer", "Optional target year e.g. 2026 for one-off date"),
+                "month" to param("integer", "Optional target month 1-12 for one-off date"),
+                "day" to param("integer", "Optional target day-of-month 1-31 for one-off date"),
+                "repeat_days" to param("string", "Optional comma-separated Calendar days 1=Sun..7=Sat (empty = one-time)"),
+                "language" to param("string", "Opening call language", enum = listOf("english", "hindi", "hinglish")),
+                "confirmed" to param("boolean", "Set to true once user approved in Review UI or said approve")
+            )
+        ),
+        function(
+            "add_incoming_call_rule",
+            "Creates or updates a per-caller, unknown-caller, or time-based Incoming Call Rule with custom instructions for Shiv (e.g. 'If Mom calls, tell her...', 'Auto-answer unknown numbers from 11 PM to 7 AM and ask who is calling'). If a specific contact is named, call find_contact first. Shows Review UI unless confirmed=true.",
+            required = listOf(
+                "title" to param("string", "Short rule name, e.g. 'Mom Calls' or 'Delivery Gate Rule'"),
+                "matcher_type" to param("string", "Which callers match", enum = listOf("number_or_name", "unknown_only", "contacts_only", "all")),
+                "custom_instruction" to param("string", "Custom instruction Shiv follows when this caller rings")
+            ),
+            optional = listOf(
+                "contact_filter" to param("string", "Phone number or contact name filter (required when matcher_type=number_or_name)"),
+                "contact_label" to param("string", "Display name for caller filter"),
+                "auto_answer" to param("boolean", "Whether Shiv auto-answers matching calls automatically (default true)"),
+                "delay_sec" to param("integer", "Seconds before auto-answering (3-45)"),
+                "start_hour" to param("integer", "Optional active window start hour 0-23"),
+                "start_minute" to param("integer", "Optional active window start minute 0-59"),
+                "end_hour" to param("integer", "Optional active window end hour 0-23"),
+                "end_minute" to param("integer", "Optional active window end minute 0-59"),
+                "language" to param("string", "Optional override language", enum = listOf("english", "hindi", "hinglish")),
+                "confirmed" to param("boolean", "Set to true once user approved in Review UI or said approve")
+            )
+        ),
+        function(
+            "list_call_automations",
+            "Lists all configured Scheduled Outgoing AI Calls and Incoming Call Rules with their IDs, schedules, filters, and custom instructions."
+        ),
+        function(
+            "manage_call_automation",
+            "Enables, disables, or deletes a Scheduled Outgoing AI Call or Incoming Call Rule by ID (from list_call_automations).",
+            required = listOf(
+                "kind" to param("string", "Target type", enum = listOf("scheduled_call", "incoming_rule")),
+                "id" to param("string", "Item id from list_call_automations"),
+                "action" to param("string", "Action to perform", enum = listOf("enable", "disable", "delete"))
             )
         ),
         function(
@@ -584,6 +638,7 @@ class DeviceToolExecutor(
         "web_search", "research", "get_time", "show_choices",
         "remember_fact", "recall_memory", "forget_fact",
         "create_automation", "edit_automation", "delete_automation",
+        "schedule_ai_call", "add_incoming_call_rule", "list_call_automations", "manage_call_automation",
         "end_conversation", "wait"
     )
 
@@ -943,6 +998,14 @@ class DeviceToolExecutor(
                     gate(risk, "call_ai:${digits(number)}", "Have Shiv call $display", trusted)
                         ?: callAndTalk(number, contactName, purpose, str("language"))
                 }
+
+                "schedule_ai_call" -> handleScheduleAiCall(args, trusted)
+
+                "add_incoming_call_rule" -> handleAddIncomingCallRule(args)
+
+                "list_call_automations" -> handleListCallAutomations()
+
+                "manage_call_automation" -> handleManageCallAutomation(args)
 
                 "remember_fact" -> {
                     val key = str("key") ?: return mapOf("error" to "Give a short key/label for this memory")
@@ -2246,5 +2309,286 @@ class DeviceToolExecutor(
             "purpose" to purpose,
             "next" to "Outgoing AI call is dialing now and Shiv will automatically speak once answered. Give a brief 1-line acknowledgment ('Calling now, main baat kar loonga') and stop talking."
         )
+    }
+
+    private fun handleScheduleAiCall(args: Map<String, Any?>, trusted: Boolean): Map<String, Any?> {
+        val number = args["number"]?.toString()?.trim().orEmpty()
+        val instruction = args["custom_instruction"]?.toString()?.trim().orEmpty()
+        if (number.isBlank()) return mapOf("error" to "Give destination phone number (resolve via find_contact first)")
+        if (instruction.isBlank()) return mapOf("error" to "Give custom_instruction for what Shiv should say or do on the call")
+        if (ActionGuard.isDialCode(number)) return mapOf("error" to "Cannot schedule USSD/dial codes with * or #")
+
+        val contactName = args["contact_name"]?.toString()?.trim()?.ifBlank { null } ?: number
+        val languageKey = args["language"]?.toString()?.trim()?.lowercase()
+            ?.takeIf { it in setOf("english", "hindi", "hinglish") } ?: "hinglish"
+        val inMinutes = args["in_minutes"]?.toString()?.toIntOrNull()
+        val repeatDays = args["repeat_days"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            ?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.filter { it in 1..7 }?.toSet().orEmpty()
+        val hour = args["hour"]?.toString()?.toIntOrNull()
+        val minute = args["minute"]?.toString()?.toIntOrNull() ?: 0
+        val year = args["year"]?.toString()?.toIntOrNull()
+        val month = args["month"]?.toString()?.toIntOrNull()
+        val day = args["day"]?.toString()?.toIntOrNull()
+
+        val now = System.currentTimeMillis()
+        val triggerAtMs = when {
+            inMinutes != null -> {
+                val safeMin = inMinutes.coerceIn(1, 43_200)
+                now + safeMin * 60_000L
+            }
+            hour != null -> {
+                if (year != null && month != null && day != null && repeatDays.isEmpty()) {
+                    val exact = com.nik.voiceassistant.data.call.CallAutomationLogic.computeOneShotTriggerMs(
+                        year, month, day, hour, minute
+                    )
+                    if (exact <= now) return mapOf("error" to "Scheduled date/time is in the past. Call get_time and choose a future time.")
+                    exact
+                } else {
+                    com.nik.voiceassistant.data.call.CallAutomationLogic.nextRepeatOccurrenceMs(
+                        hour = hour,
+                        minute = minute,
+                        repeatDays = repeatDays,
+                        afterMs = now
+                    )
+                }
+            }
+            else -> return mapOf("error" to "Provide either in_minutes OR hour/minute (plus optional year/month/day or repeat_days)")
+        }
+
+        val timeFmt = java.text.SimpleDateFormat("EEE d MMM, hh:mm a", java.util.Locale.ENGLISH).format(java.util.Date(triggerAtMs))
+        val repeatLabel = com.nik.voiceassistant.data.call.CallAutomationLogic.describeRepeatDays(repeatDays)
+        val triggerSummary = if (repeatDays.isEmpty()) "Once at $timeFmt" else "$repeatLabel (next: $timeFmt)"
+
+        val key = "sched_call:${digits(number)}:${triggerAtMs / 60_000L}"
+        val confirmed = args["confirmed"] == true || args["confirmed"]?.toString().equals("true", ignoreCase = true) ||
+            (pendingReviewKey == key && System.currentTimeMillis() - pendingReviewAt < CONFIRM_WINDOW_MS && confirmedSince(pendingReviewAt))
+
+        val scheduled = com.nik.voiceassistant.data.call.ScheduledOutgoingCall(
+            contactName = contactName,
+            phoneNumber = number,
+            customInstruction = instruction,
+            languageKey = languageKey,
+            triggerAtMs = triggerAtMs,
+            repeatDays = repeatDays,
+            enabled = true
+        )
+
+        if (!confirmed && !trusted) {
+            pendingReviewKey = key
+            pendingReviewAt = System.currentTimeMillis()
+            val title = "AI Call -> $contactName"
+            val review = com.nik.voiceassistant.data.macro.AutomationReview(
+                title = title,
+                triggerSummary = triggerSummary,
+                actionSummary = "Shiv calls $contactName ($number) [$languageKey]: \"$instruction\"",
+                constraintsSummary = repeatLabel,
+                onApprove = {
+                    pendingReviewKey = null
+                    val saved = com.nik.voiceassistant.data.call.CallAutomationStore.upsertScheduledCall(context, scheduled)
+                    com.nik.voiceassistant.service.CallAutomationScheduler.scheduleOne(context, saved)
+                    onReviewApproved("Scheduled AI call to $contactName ($triggerSummary) is armed.")
+                },
+                onCancel = {
+                    pendingReviewKey = null
+                    onReviewApproved("Scheduled AI call to $contactName cancelled.")
+                }
+            )
+            onShowAutomationReview(review)
+            onShowChoices("📞 Review Scheduled AI Call: $contactName", listOf("✅ Approve & Schedule", "❌ Cancel"))
+            return mapOf(
+                "status" to "needs_review",
+                "review_displayed" to true,
+                "trigger" to triggerSummary,
+                "action" to instruction,
+                "message" to "Review card is shown on screen. Ask user to tap Approve or say Approve."
+            )
+        }
+
+        pendingReviewKey = null
+        val saved = com.nik.voiceassistant.data.call.CallAutomationStore.upsertScheduledCall(context, scheduled)
+        com.nik.voiceassistant.service.CallAutomationScheduler.scheduleOne(context, saved)
+        return mapOf(
+            "success" to true,
+            "id" to saved.id,
+            "contact" to saved.contactName,
+            "number" to saved.phoneNumber,
+            "scheduled_for" to triggerSummary,
+            "custom_instruction" to saved.customInstruction,
+            "next" to "Scheduled outgoing AI call is saved and armed. Confirm briefly to the user."
+        )
+    }
+
+    private fun handleAddIncomingCallRule(args: Map<String, Any?>): Map<String, Any?> {
+        val title = args["title"]?.toString()?.trim().orEmpty()
+        val matcherKey = args["matcher_type"]?.toString()?.trim().orEmpty()
+        val instruction = args["custom_instruction"]?.toString()?.trim().orEmpty()
+        if (title.isBlank()) return mapOf("error" to "Give a short rule title")
+        if (instruction.isBlank()) return mapOf("error" to "Give custom_instruction for Shiv to follow when this caller rings")
+
+        val matcherType = com.nik.voiceassistant.data.call.IncomingMatcherType.fromKey(matcherKey)
+        val contactFilter = args["contact_filter"]?.toString()?.trim().orEmpty()
+        val contactLabel = args["contact_label"]?.toString()?.trim().orEmpty()
+        if (matcherType == com.nik.voiceassistant.data.call.IncomingMatcherType.NUMBER_OR_NAME &&
+            contactFilter.isBlank() && contactLabel.isBlank()
+        ) {
+            return mapOf("error" to "Provide contact_filter or contact_label for number_or_name rule")
+        }
+
+        val autoAnswer = args["auto_answer"]?.let { it == true || it.toString().equals("true", ignoreCase = true) } ?: true
+        val delaySec = args["delay_sec"]?.toString()?.toIntOrNull()?.coerceIn(3, 45)
+        val startHour = args["start_hour"]?.toString()?.toIntOrNull()?.coerceIn(0, 23)
+        val startMinute = args["start_minute"]?.toString()?.toIntOrNull()?.coerceIn(0, 59)
+        val endHour = args["end_hour"]?.toString()?.toIntOrNull()?.coerceIn(0, 23)
+        val endMinute = args["end_minute"]?.toString()?.toIntOrNull()?.coerceIn(0, 59)
+        val lang = args["language"]?.toString()?.trim()?.lowercase()
+            ?.takeIf { it in setOf("english", "hindi", "hinglish") }
+
+        val rule = com.nik.voiceassistant.data.call.IncomingCallRule(
+            title = title,
+            enabled = true,
+            matcherType = matcherType,
+            contactFilter = contactFilter,
+            contactLabel = contactLabel,
+            startHour = startHour,
+            startMinute = startMinute,
+            endHour = endHour,
+            endMinute = endMinute,
+            autoAnswer = autoAnswer,
+            autoAnswerDelaySec = delaySec,
+            customInstruction = instruction,
+            languageKey = lang
+        )
+
+        val matcherDesc = com.nik.voiceassistant.data.call.CallAutomationLogic.describeRuleMatcher(rule)
+        val windowDesc = com.nik.voiceassistant.data.call.CallAutomationLogic.describeTimeWindow(rule)
+        val triggerDesc = "Incoming call: $matcherDesc ($windowDesc)"
+        val key = "in_rule:$title:$matcherKey"
+        val confirmed = args["confirmed"] == true || args["confirmed"]?.toString().equals("true", ignoreCase = true) ||
+            (pendingReviewKey == key && System.currentTimeMillis() - pendingReviewAt < CONFIRM_WINDOW_MS && confirmedSince(pendingReviewAt))
+
+        if (!confirmed) {
+            pendingReviewKey = key
+            pendingReviewAt = System.currentTimeMillis()
+            val review = com.nik.voiceassistant.data.macro.AutomationReview(
+                title = "Call Rule: $title",
+                triggerSummary = triggerDesc,
+                actionSummary = "${if (autoAnswer) "Auto-answer & follow" else "Use when sent to Shiv"}: \"$instruction\"",
+                constraintsSummary = buildString {
+                    append(if (autoAnswer) "Auto-answer ON" else "Manual Send-to-Shiv")
+                    delaySec?.let { append(" (${it}s)") }
+                    lang?.let { append(" • $it") }
+                },
+                onApprove = {
+                    pendingReviewKey = null
+                    com.nik.voiceassistant.data.call.CallAutomationStore.upsertIncomingRule(context, rule)
+                    onReviewApproved("Incoming call rule '$title' saved and enabled.")
+                },
+                onCancel = {
+                    pendingReviewKey = null
+                    onReviewApproved("Incoming call rule '$title' cancelled.")
+                }
+            )
+            onShowAutomationReview(review)
+            onShowChoices("📲 Review Call Rule: $title", listOf("✅ Approve & Save", "❌ Cancel"))
+            return mapOf(
+                "status" to "needs_review",
+                "review_displayed" to true,
+                "trigger" to triggerDesc,
+                "action" to instruction,
+                "message" to "Review card is shown on screen. Ask user to tap Approve or say Approve."
+            )
+        }
+
+        pendingReviewKey = null
+        val saved = com.nik.voiceassistant.data.call.CallAutomationStore.upsertIncomingRule(context, rule)
+        return mapOf(
+            "success" to true,
+            "id" to saved.id,
+            "title" to saved.title,
+            "matcher" to matcherDesc,
+            "window" to windowDesc,
+            "next" to "Incoming call rule '${saved.title}' is saved and active."
+        )
+    }
+
+    private fun handleListCallAutomations(): Map<String, Any?> {
+        val scheduled = com.nik.voiceassistant.data.call.CallAutomationStore.getScheduledCalls(context)
+        val rules = com.nik.voiceassistant.data.call.CallAutomationStore.getIncomingRules(context)
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ENGLISH)
+        return mapOf(
+            "scheduled_calls_count" to scheduled.size,
+            "scheduled_calls" to scheduled.map { c ->
+                mapOf(
+                    "id" to c.id,
+                    "contact" to c.contactName,
+                    "number" to c.phoneNumber,
+                    "when" to fmt.format(java.util.Date(c.triggerAtMs)),
+                    "repeat" to com.nik.voiceassistant.data.call.CallAutomationLogic.describeRepeatDays(c.repeatDays),
+                    "instruction" to c.customInstruction,
+                    "language" to c.languageKey,
+                    "enabled" to c.enabled,
+                    "last_status" to c.lastStatus
+                )
+            },
+            "incoming_rules_count" to rules.size,
+            "incoming_rules" to rules.map { r ->
+                mapOf(
+                    "id" to r.id,
+                    "title" to r.title,
+                    "matcher" to com.nik.voiceassistant.data.call.CallAutomationLogic.describeRuleMatcher(r),
+                    "window" to com.nik.voiceassistant.data.call.CallAutomationLogic.describeTimeWindow(r),
+                    "auto_answer" to r.autoAnswer,
+                    "instruction" to r.customInstruction,
+                    "enabled" to r.enabled
+                )
+            }
+        )
+    }
+
+    private fun handleManageCallAutomation(args: Map<String, Any?>): Map<String, Any?> {
+        val kind = args["kind"]?.toString()?.trim()?.lowercase().orEmpty()
+        val id = args["id"]?.toString()?.trim().orEmpty()
+        val action = args["action"]?.toString()?.trim()?.lowercase().orEmpty()
+        if (id.isBlank()) return mapOf("error" to "Give id from list_call_automations")
+        return when (kind) {
+            "scheduled_call" -> when (action) {
+                "enable" -> {
+                    val updated = com.nik.voiceassistant.data.call.CallAutomationStore.toggleScheduledCall(context, id, true)
+                        ?: return mapOf("error" to "Scheduled call not found")
+                    com.nik.voiceassistant.service.CallAutomationScheduler.scheduleOne(context, updated)
+                    mapOf("success" to true, "id" to id, "enabled" to true)
+                }
+                "disable" -> {
+                    com.nik.voiceassistant.data.call.CallAutomationStore.toggleScheduledCall(context, id, false)
+                        ?: return mapOf("error" to "Scheduled call not found")
+                    com.nik.voiceassistant.service.CallAutomationScheduler.cancel(context, id)
+                    mapOf("success" to true, "id" to id, "enabled" to false)
+                }
+                "delete" -> {
+                    com.nik.voiceassistant.service.CallAutomationScheduler.cancel(context, id)
+                    val ok = com.nik.voiceassistant.data.call.CallAutomationStore.deleteScheduledCall(context, id)
+                    mapOf("success" to ok)
+                }
+                else -> mapOf("error" to "Unknown action '$action'")
+            }
+            "incoming_rule" -> when (action) {
+                "enable" -> {
+                    val updated = com.nik.voiceassistant.data.call.CallAutomationStore.toggleIncomingRule(context, id, true)
+                        ?: return mapOf("error" to "Incoming rule not found")
+                    mapOf("success" to true, "id" to updated.id, "enabled" to true)
+                }
+                "disable" -> {
+                    val updated = com.nik.voiceassistant.data.call.CallAutomationStore.toggleIncomingRule(context, id, false)
+                        ?: return mapOf("error" to "Incoming rule not found")
+                    mapOf("success" to true, "id" to updated.id, "enabled" to false)
+                }
+                "delete" -> {
+                    val ok = com.nik.voiceassistant.data.call.CallAutomationStore.deleteIncomingRule(context, id)
+                    mapOf("success" to ok)
+                }
+                else -> mapOf("error" to "Unknown action '$action'")
+            }
+            else -> mapOf("error" to "Unknown kind '$kind'; use scheduled_call or incoming_rule")
+        }
     }
 }

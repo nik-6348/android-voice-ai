@@ -103,9 +103,10 @@ class TaintTracker(private val ownPackageName: String = "com.nik.voiceassistant"
             "make_call", "call_and_talk" -> if (!askedCall) "Place call (untrusted content was read from $src)" else null
             "unlock_phone" -> "Unlock device after reading $src"
             "remember_fact", "forget_fact" -> if (!askedMemory) "Modify saved AI memory after reading $src" else null
-            "register_webhook", "create_automation", "edit_automation", "schedule_followup" ->
-                "Modify automation/webhook after reading $src"
-            "delete_automation" -> if (!askedDelete) "Delete automation after reading $src" else null
+            "register_webhook", "create_automation", "edit_automation", "schedule_followup",
+            "schedule_ai_call", "add_incoming_call_rule" ->
+                "Modify automation/webhook/call rule after reading $src"
+            "delete_automation", "manage_call_automation" -> if (!askedDelete) "Delete/modify call automation after reading $src" else null
             "launch_intent" -> {
                 val uri = args["uri"]?.toString()?.lowercase().orEmpty()
                 val action = args["action"]?.toString()?.uppercase().orEmpty()

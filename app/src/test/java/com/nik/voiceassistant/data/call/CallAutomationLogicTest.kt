@@ -1,0 +1,161 @@
+package com.nik.voiceassistant.data.call
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Calendar
+
+class CallAutomationLogicTest {
+
+    private fun timeAt(year: Int, month1Based: Int, day: Int, hour: Int, minute: Int): Long =
+        CallAutomationLogic.computeOneShotTriggerMs(year, month1Based, day, hour, minute)
+
+    @Test
+    fun `specific caller rule beats unknown and all rules regardless of list order`() {
+        val allRule = IncomingCallRule(
+            id = "all",
+            title = "General Busy",
+            matcherType = IncomingMatcherType.ALL,
+            customInstruction = "Tell them Nikhil is busy",
+            createdAtMs = 300L
+        )
+        val contactsRule = IncomingCallRule(
+            id = "contacts",
+            title = "Contacts",
+            matcherType = IncomingMatcherType.CONTACTS_ONLY,
+            customInstruction = "Say I'll call back soon",
+            createdAtMs = 400L
+        )
+        val momRule = IncomingCallRule(
+            id = "mom",
+            title = "Mom VIP",
+            matcherType = IncomingMatcherType.NUMBER_OR_NAME,
+            contactFilter = "+919876543210",
+            contactLabel = "Mom",
+            customInstruction = "Tell Mom I'm driving safely and will call in 15 mins",
+            createdAtMs = 100L
+        )
+
+        val now = timeAt(2026, 12, 28, 14, 0)
+        val matched = CallAutomationLogic.matchBestIncomingRule(
+            rules = listOf(allRule, contactsRule, momRule),
+            number = "09876543210",
+            contactName = "Mom",
+            nowMs = now
+        )
+        assertNotNull(matched)
+        assertEquals("mom", matched?.id)
+    }
+
+    @Test
+    fun `unknown rule matches unsaved numbers and skips saved contacts`() {
+        val unknownRule = IncomingCallRule(
+            id = "unk",
+            title = "Unknown Filter",
+            matcherType = IncomingMatcherType.UNKNOWN_ONLY,
+            customInstruction = "Ask purpose and name before disturbing Nikhil"
+        )
+        val now = timeAt(2026, 12, 28, 11, 0)
+
+        assertEquals(
+            "unk",
+            CallAutomationLogic.matchBestIncomingRule(listOf(unknownRule), "+911122334455", null, now)?.id
+        )
+        assertNull(
+            CallAutomationLogic.matchBestIncomingRule(listOf(unknownRule), "+911122334455", "Rahul", now)
+        )
+    }
+
+    @Test
+    fun `overnight time window matches late night and early morning cleanly`() {
+        val nightRule = IncomingCallRule(
+            id = "night",
+            title = "Night Mode",
+            matcherType = IncomingMatcherType.ALL,
+            startHour = 23,
+            startMinute = 0,
+            endHour = 7,
+            endMinute = 0,
+            customInstruction = "Say Nikhil is sleeping"
+        )
+
+        assertNotNull(
+            CallAutomationLogic.matchBestIncomingRule(
+                listOf(nightRule),
+                "+919999999999",
+                null,
+                timeAt(2026, 12, 28, 23, 30)
+            )
+        )
+        assertNotNull(
+            CallAutomationLogic.matchBestIncomingRule(
+                listOf(nightRule),
+                "+919999999999",
+                null,
+                timeAt(2026, 12, 29, 6, 45)
+            )
+        )
+        assertNull(
+            CallAutomationLogic.matchBestIncomingRule(
+                listOf(nightRule),
+                "+919999999999",
+                null,
+                timeAt(2026, 12, 28, 15, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `disabled rule never matches even when caller and time match`() {
+        val disabled = IncomingCallRule(
+            id = "off",
+            title = "Off Rule",
+            enabled = false,
+            matcherType = IncomingMatcherType.ALL,
+            customInstruction = "Disabled"
+        )
+        assertNull(
+            CallAutomationLogic.matchBestIncomingRule(
+                listOf(disabled),
+                "+919876543210",
+                "Test",
+                timeAt(2026, 12, 28, 12, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `nextRepeatOccurrenceMs advances to next matching weekday when today passed`() {
+        // 2026-12-28 is a Monday (Calendar.MONDAY = 2)
+        val mondayEvening = timeAt(2026, 12, 28, 18, 0)
+        val nextMs = CallAutomationLogic.nextRepeatOccurrenceMs(
+            hour = 9,
+            minute = 30,
+            repeatDays = setOf(Calendar.MONDAY, Calendar.WEDNESDAY),
+            afterMs = mondayEvening
+        )
+        val cal = Calendar.getInstance().apply { timeInMillis = nextMs }
+        assertEquals(Calendar.WEDNESDAY, cal.get(Calendar.DAY_OF_WEEK))
+        assertEquals(30, cal.get(Calendar.DAY_OF_MONTH))
+        assertEquals(9, cal.get(Calendar.HOUR_OF_DAY))
+        assertEquals(30, cal.get(Calendar.MINUTE))
+        assertTrue(nextMs > mondayEvening)
+    }
+
+    @Test
+    fun `buildIncomingRulePromptClause wraps custom instruction and ignores blank`() {
+        val rule = IncomingCallRule(
+            title = "Delivery Rule",
+            customInstruction = "Leave parcel with security guard"
+        )
+        val clause = CallAutomationLogic.buildIncomingRulePromptClause(rule)
+        assertTrue(clause.contains("Delivery Rule"))
+        assertTrue(clause.contains("Leave parcel with security guard"))
+
+        val blankRule = rule.copy(customInstruction = "   ")
+        assertFalse(CallAutomationLogic.buildIncomingRulePromptClause(blankRule).isNotBlank())
+    }
+}
