@@ -56,7 +56,10 @@ class AudioTrackManager(
     @Volatile var localMonitorEnabled: Boolean = false
     // Optional tap invoked with every played 24 kHz PCM16 chunk (used by CallRecorder during calls)
     @Volatile var onAudioChunkPlayed: ((ByteArray, Int) -> Unit)? = null
+    // Invoked once if externalUplinkWriter repeatedly fails so VoiceSession can rescue-fallback to speaker
+    @Volatile var onExternalUplinkFailed: (() -> Unit)? = null
     @Volatile private var lastExternalWriteAt: Long = 0L
+    private var consecutiveExternalFailures: Int = 0
 
     // Frames written since the track was last flushed, and whether reply audio is audible now
     private val framesWritten = AtomicLong(0)
@@ -234,6 +237,7 @@ class AudioTrackManager(
                     setAudible(true)
                     val written = runCatching { extWriter(chunk, 0, chunk.size) }.getOrDefault(-1)
                     if (written > 0) {
+                        consecutiveExternalFailures = 0
                         lastExternalWriteAt = System.currentTimeMillis()
                         val safeLen = minOf(written, chunk.size)
                         onAudioChunkPlayed?.invoke(chunk, safeLen)
@@ -243,6 +247,16 @@ class AudioTrackManager(
                         }
                     } else {
                         Log.w(TAG, "External uplink write failed ($written)")
+                        consecutiveExternalFailures++
+                        if (consecutiveExternalFailures >= 4) {
+                            consecutiveExternalFailures = 0
+                            externalUplinkActive = false
+                            externalUplinkWriter = null
+                            onExternalUplinkFailed?.invoke()
+                            // Fall through to local AudioTrack playback below for this chunk so audio isn't dropped
+                        } else {
+                            continue
+                        }
                     }
                     // Optional local monitor so the user can also hear Shiv speak while caller hears via IN_CALL_MUSIC
                     if (localMonitorEnabled) {
@@ -256,7 +270,7 @@ class AudioTrackManager(
                             }
                         }
                     }
-                    continue
+                    if (externalUplinkActive) continue
                 }
                 val track = audioTrack ?: rebuildTrack(null) ?: continue
 

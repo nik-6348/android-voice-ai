@@ -479,7 +479,11 @@ object CallHandoffController {
                     )
                 } else null
                 activeMatchedRule = matchedRule
-                val shouldAutoAnswer = !excluded && (matchedRule?.autoAnswer ?: cur.awayMode)
+                val shouldAutoAnswer = com.nik.voiceassistant.data.call.CallAutomationLogic.shouldAutoAnswerIncoming(
+                    excluded = excluded,
+                    awayMode = cur.awayMode,
+                    matchedRule = matchedRule
+                )
                 val delaySec = (matchedRule?.autoAnswerDelaySec ?: cur.autoAnswerDelaySec).coerceIn(3, 45)
                 _state.value = cur.copy(
                     phase = Phase.RINGING,
@@ -511,8 +515,12 @@ object CallHandoffController {
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 cancelAutoAnswer()
                 val cur = _state.value
-                val amMode = runCatching { context.getSystemService(android.media.AudioManager::class.java)?.mode }.getOrNull()
-                val detectedVoip = cur.isVoipCall || amMode == android.media.AudioManager.MODE_IN_COMMUNICATION
+                val amMode = runCatching { context.getSystemService(android.media.AudioManager::class.java)?.mode }.getOrNull() ?: 0
+                val detectedVoip = com.nik.voiceassistant.data.call.CallAutomationLogic.shouldTreatCallAsVoip(
+                    hasExplicitVoipNotification = cur.isVoipCall && voipPackage != null,
+                    telephonyCallState = TelephonyManager.CALL_STATE_OFFHOOK,
+                    audioMode = amMode
+                )
                 val pendingOut = pendingOutgoingAiCall?.takeIf {
                     OutgoingAiCallLogic.isPendingValid(it, System.currentTimeMillis())
                 }
@@ -534,9 +542,6 @@ object CallHandoffController {
                     Log.i(TAG, "CALL_STATE_OFFHOOK -> auto-attaching Shiv to outgoing AI call (${pendingOut.contactLabel})")
                     scope.launch {
                         val session = VoiceSession.get(context)
-                        if (!session.allowAssistantDuringCalls.value) {
-                            session.setAllowAssistantDuringCalls(true)
-                        }
                         ShizukuCallBridge.ensureBound(2500L)
                         delay(700L)
                         if (_state.value.phase != Phase.SHIV_ACTIVE) return@launch
@@ -602,11 +607,15 @@ object CallHandoffController {
                 }
                 shivHandledThisCall = false
                 activeMatchedRule = null
+                voipPackage = null
+                voipAnswerIntent = null
+                voipEndIntent = null
                 _state.value = prev.copy(
                     phase = Phase.IDLE,
                     callerNumber = null,
                     callerName = null,
                     isIncoming = false,
+                    isVoipCall = false,
                     callStartedAtMs = 0L,
                     autoAnswerRemainingSec = 0,
                     sensitiveWarning = "",
@@ -797,9 +806,6 @@ object CallHandoffController {
             return
         }
         val session = VoiceSession.get(ctx)
-        if (!session.allowAssistantDuringCalls.value) {
-            session.setAllowAssistantDuringCalls(true)
-        }
         scope.launch {
             shivHandledThisCall = true
             val isVoip = cur.isVoipCall

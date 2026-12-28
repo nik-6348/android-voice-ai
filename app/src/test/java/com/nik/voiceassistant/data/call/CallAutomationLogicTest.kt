@@ -158,4 +158,37 @@ class CallAutomationLogicTest {
         val blankRule = rule.copy(customInstruction = "   ")
         assertFalse(CallAutomationLogic.buildIncomingRulePromptClause(blankRule).isNotBlank())
     }
+
+    @Test
+    fun `shouldAutoAnswerIncoming never auto-answers when excluded or rule forbids`() {
+        val ruleNoAuto = IncomingCallRule(title = "Manual Rule", autoAnswer = false, customInstruction = "Hi")
+        val ruleAuto = IncomingCallRule(title = "Auto Rule", autoAnswer = true, customInstruction = "Hi")
+
+        // Excluded always wins even if awayMode or auto rule matches
+        assertFalse(CallAutomationLogic.shouldAutoAnswerIncoming(excluded = true, awayMode = true, matchedRule = ruleAuto))
+        // Rule with autoAnswer=false suppresses auto-answer even when awayMode is true
+        assertFalse(CallAutomationLogic.shouldAutoAnswerIncoming(excluded = false, awayMode = true, matchedRule = ruleNoAuto))
+        // Default off: awayMode false and no rule -> false
+        assertFalse(CallAutomationLogic.shouldAutoAnswerIncoming(excluded = false, awayMode = false, matchedRule = null))
+        // Rule with autoAnswer=true enables auto-answer
+        assertTrue(CallAutomationLogic.shouldAutoAnswerIncoming(excluded = false, awayMode = false, matchedRule = ruleAuto))
+    }
+
+    @Test
+    fun `shouldTreatCallAsVoip never misclassifies active cellular call during MODE_IN_COMMUNICATION`() {
+        // Telephony OFFHOOK(2) or RINGING(1) with MODE_IN_COMMUNICATION(3) and no VoIP notif -> NOT VoIP
+        assertFalse(CallAutomationLogic.shouldTreatCallAsVoip(hasExplicitVoipNotification = false, telephonyCallState = 2, audioMode = 3))
+        assertFalse(CallAutomationLogic.shouldTreatCallAsVoip(hasExplicitVoipNotification = false, telephonyCallState = 1, audioMode = 3))
+        // Telephony IDLE(0) + MODE_IN_COMMUNICATION(3) -> VoIP
+        assertTrue(CallAutomationLogic.shouldTreatCallAsVoip(hasExplicitVoipNotification = false, telephonyCallState = 0, audioMode = 3))
+        // Explicit WhatsApp notification always VoIP
+        assertTrue(CallAutomationLogic.shouldTreatCallAsVoip(hasExplicitVoipNotification = true, telephonyCallState = 2, audioMode = 2))
+    }
+
+    @Test
+    fun `shouldMutePhysicalMic unmutes when direct downlink unavailable or call paused`() {
+        assertTrue(CallAutomationLogic.shouldMutePhysicalMic(muteUserMicPref = true, callHandoffPaused = false, directDownlinkActive = true))
+        assertFalse(CallAutomationLogic.shouldMutePhysicalMic(muteUserMicPref = true, callHandoffPaused = false, directDownlinkActive = false))
+        assertFalse(CallAutomationLogic.shouldMutePhysicalMic(muteUserMicPref = true, callHandoffPaused = true, directDownlinkActive = true))
+    }
 }

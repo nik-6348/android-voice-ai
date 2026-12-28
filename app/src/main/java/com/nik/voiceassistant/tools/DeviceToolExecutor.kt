@@ -420,7 +420,7 @@ class DeviceToolExecutor(
             optional = listOf(
                 "contact_filter" to param("string", "Phone number or contact name filter (required when matcher_type=number_or_name)"),
                 "contact_label" to param("string", "Display name for caller filter"),
-                "auto_answer" to param("boolean", "Whether Shiv auto-answers matching calls automatically (default true)"),
+                "auto_answer" to param("boolean", "Whether Shiv auto-answers matching calls automatically (default false; only true when user explicitly asks to auto-answer)"),
                 "delay_sec" to param("integer", "Seconds before auto-answering (3-45)"),
                 "start_hour" to param("integer", "Optional active window start hour 0-23"),
                 "start_minute" to param("integer", "Optional active window start minute 0-59"),
@@ -2434,7 +2434,7 @@ class DeviceToolExecutor(
             return mapOf("error" to "Provide contact_filter or contact_label for number_or_name rule")
         }
 
-        val autoAnswer = args["auto_answer"]?.let { it == true || it.toString().equals("true", ignoreCase = true) } ?: true
+        val autoAnswer = args["auto_answer"]?.let { it == true || it.toString().equals("true", ignoreCase = true) } ?: false
         val delaySec = args["delay_sec"]?.toString()?.toIntOrNull()?.coerceIn(3, 45)
         val startHour = args["start_hour"]?.toString()?.toIntOrNull()?.coerceIn(0, 23)
         val startMinute = args["start_minute"]?.toString()?.toIntOrNull()?.coerceIn(0, 59)

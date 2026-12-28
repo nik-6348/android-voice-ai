@@ -680,7 +680,7 @@ private fun IncomingCallRuleDialog(
     var startMin by remember { mutableStateOf(String.format(Locale.US, "%02d", initial?.startMinute ?: 0)) }
     var endHour by remember { mutableStateOf(String.format(Locale.US, "%02d", initial?.endHour ?: 7)) }
     var endMin by remember { mutableStateOf(String.format(Locale.US, "%02d", initial?.endMinute ?: 0)) }
-    var autoAnswer by remember { mutableStateOf(initial?.autoAnswer ?: true) }
+    var autoAnswer by remember { mutableStateOf(initial?.autoAnswer ?: false) }
     var delaySec by remember { mutableStateOf(initial?.autoAnswerDelaySec) }
     var languageKey by remember { mutableStateOf(initial?.languageKey) }
     var instruction by remember { mutableStateOf(initial?.customInstruction.orEmpty()) }

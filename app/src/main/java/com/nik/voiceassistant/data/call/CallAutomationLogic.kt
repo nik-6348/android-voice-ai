@@ -227,4 +227,44 @@ object CallAutomationLogic {
         val names = listOf("", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
         return days.filter { it in 1..7 }.sorted().joinToString(", ") { names[it] }
     }
+
+    /**
+     * Strict incoming auto-answer guard:
+     * - Excluded numbers NEVER auto-answer.
+     * - If an explicit IncomingCallRule matches, obey THAT rule's `autoAnswer` toggle.
+     * - Otherwise only auto-answer when global `awayMode` is ON.
+     */
+    fun shouldAutoAnswerIncoming(
+        excluded: Boolean,
+        awayMode: Boolean,
+        matchedRule: IncomingCallRule?
+    ): Boolean {
+        if (excluded) return false
+        return matchedRule?.autoAnswer ?: awayMode
+    }
+
+    /**
+     * Prevents active cellular calls from being misclassified as VoIP AudioPolicy calls simply
+     * because AudioManager briefly reported MODE_IN_COMMUNICATION(3).
+     */
+    fun shouldTreatCallAsVoip(
+        hasExplicitVoipNotification: Boolean,
+        telephonyCallState: Int,
+        audioMode: Int
+    ): Boolean {
+        if (hasExplicitVoipNotification) return true
+        // CALL_STATE_IDLE == 0; while cellular telephony is RINGING(1) or OFFHOOK(2), never treat as VoIP
+        if (telephonyCallState != 0) return false
+        return audioMode == 3 // AudioManager.MODE_IN_COMMUNICATION
+    }
+
+    /**
+     * Only mute the physical handset mic when direct call RX downlink (VOICE_DOWNLINK / VOICE_CALL /
+     * VoIP AudioPolicy) is actively capturing caller speech; otherwise muting silences local AudioRecord.
+     */
+    fun shouldMutePhysicalMic(
+        muteUserMicPref: Boolean,
+        callHandoffPaused: Boolean,
+        directDownlinkActive: Boolean
+    ): Boolean = muteUserMicPref && !callHandoffPaused && directDownlinkActive
 }

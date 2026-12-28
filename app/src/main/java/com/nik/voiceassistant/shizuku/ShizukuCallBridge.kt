@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Client-side manager for Shizuku's UID 2000 CallAudioInjectionService.
@@ -41,6 +43,12 @@ object ShizukuCallBridge {
 
     private val _state = MutableStateFlow(BridgeState())
     val state: StateFlow<BridgeState> = _state.asStateFlow()
+
+    // Serializes all Shizuku stream start/stop transitions so an async exitCallCoupling()
+    // can never race ahead/behind a subsequent enterCallCoupling() during rapid handover.
+    private val streamExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "shizuku-stream-ctrl").apply { isDaemon = true }
+    }
 
     @Volatile private var service: ICallAudioInjectionService? = null
     private val clientDeathToken: IBinder = android.os.Binder()
@@ -266,10 +274,12 @@ object ShizukuCallBridge {
 
     fun startVoipUplink(): Boolean {
         val svc = getBoundService() ?: return false
-        val ok = runCatching { svc.startVoipUplink(DOWNLINK_RATE) }.getOrDefault(false)
-        voipUplinkActive = ok
-        if (ok) Log.i(TAG, "VoIP AudioPolicy uplink started (rate=$DOWNLINK_RATE)")
-        return ok
+        return runOnStreamExecutor(default = false) {
+            val ok = runCatching { svc.startVoipUplink(DOWNLINK_RATE) }.getOrDefault(false)
+            voipUplinkActive = ok
+            if (ok) Log.i(TAG, "VoIP AudioPolicy uplink started (rate=$DOWNLINK_RATE)")
+            ok
+        }
     }
 
     /** Downsamples Gemini 24 kHz PCM16 -> 16 kHz and writes to VoIP AudioPolicy TX virtual mic. */
@@ -301,10 +311,12 @@ object ShizukuCallBridge {
 
     fun startVoipDownlink(): Boolean {
         val svc = getBoundService() ?: return false
-        val ok = runCatching { svc.startVoipDownlink(DOWNLINK_RATE) }.getOrDefault(false)
-        voipDownlinkActive = ok
-        if (ok) Log.i(TAG, "VoIP AudioPolicy downlink started (rate=$DOWNLINK_RATE)")
-        return ok
+        return runOnStreamExecutor(default = false) {
+            val ok = runCatching { svc.startVoipDownlink(DOWNLINK_RATE) }.getOrDefault(false)
+            voipDownlinkActive = ok
+            if (ok) Log.i(TAG, "VoIP AudioPolicy downlink started (rate=$DOWNLINK_RATE)")
+            ok
+        }
     }
 
     fun readVoipDownlinkPcm(maxBytes: Int = 1024): ByteArray {
@@ -314,6 +326,12 @@ object ShizukuCallBridge {
     }
 
     fun stopVoipStreams() {
+        runOnStreamExecutor(default = Unit) {
+            stopVoipStreamsInternal()
+        }
+    }
+
+    private fun stopVoipStreamsInternal() {
         val svc = getBoundService()
         val hadUp = voipUplinkActive
         val hadDl = voipDownlinkActive
@@ -346,22 +364,25 @@ object ShizukuCallBridge {
 
     /**
      * Starts Shizuku IN_CALL_MUSIC uplink (USAGE_VOICE_COMMUNICATION -> TELEPHONY_TX)
-     * in MODE_IN_CALL. Tries Gemini's native 24kHz first, then falls back to 16kHz with resampling.
+     * in MODE_IN_CALL. Tries 16 kHz first (proven native wideband rate on Moto/Qualcomm HALs),
+     * then falls back to 24 kHz.
      */
     fun startCallUplink(strategy: Int = STRATEGY_IN_CALL_MUSIC): Boolean {
         val svc = getBoundService() ?: return false
-        for (rate in listOf(GEMINI_OUT_RATE, DOWNLINK_RATE)) {
-            val ok = runCatching { svc.startUplink(rate, strategy) }.getOrDefault(false)
-            if (ok) {
-                activeUplinkRate = rate
-                uplinkActive = true
-                Log.i(TAG, "Direct call uplink started (strategy=$strategy, rate=$rate)")
-                return true
+        return runOnStreamExecutor(default = false) {
+            for (rate in listOf(DOWNLINK_RATE, GEMINI_OUT_RATE)) {
+                val ok = runCatching { svc.startUplink(rate, strategy) }.getOrDefault(false)
+                if (ok) {
+                    activeUplinkRate = rate
+                    uplinkActive = true
+                    Log.i(TAG, "Direct call uplink started (strategy=$strategy, rate=$rate)")
+                    return@runOnStreamExecutor true
+                }
             }
+            uplinkActive = false
+            Log.w(TAG, "Failed to start direct call uplink (strategy=$strategy)")
+            false
         }
-        uplinkActive = false
-        Log.w(TAG, "Failed to start direct call uplink (strategy=$strategy)")
-        return false
     }
 
     /** Writes 24kHz 16-bit mono PCM from Gemini into the active Shizuku IN_CALL_MUSIC uplink. */
@@ -396,25 +417,35 @@ object ShizukuCallBridge {
 
     /**
      * Starts caller downlink capture at 16kHz mono PCM.
-     * Prefers VOICE_DOWNLINK (caller-only, enables clean full-duplex barge-in);
-     * falls back to VOICE_CALL (mixed TX+RX) if downlink is unavailable.
+     * Prefers VOICE_DOWNLINK (caller-only, enables clean full-duplex barge-in) unless [preferSource]
+     * requests VOICE_CALL (mixed TX+RX) directly; falls back automatically on failure.
      * Returns the chosen source (3 or 4), or -1 on failure.
      */
-    fun startCallDownlink(sampleRate: Int = DOWNLINK_RATE): Int {
+    fun startCallDownlink(
+        sampleRate: Int = DOWNLINK_RATE,
+        preferSource: Int = SOURCE_VOICE_DOWNLINK
+    ): Int {
         val svc = getBoundService() ?: return -1
-        for (src in listOf(SOURCE_VOICE_DOWNLINK, SOURCE_VOICE_CALL)) {
-            val ok = runCatching { svc.startDownlink(sampleRate, src) }.getOrDefault(false)
-            if (ok) {
-                activeDownlinkSource = src
-                downlinkActive = true
-                Log.i(TAG, "Direct call downlink started (source=$src, rate=$sampleRate)")
-                return src
+        return runOnStreamExecutor(default = -1) {
+            val order = if (preferSource == SOURCE_VOICE_CALL) {
+                listOf(SOURCE_VOICE_CALL, SOURCE_VOICE_DOWNLINK)
+            } else {
+                listOf(SOURCE_VOICE_DOWNLINK, SOURCE_VOICE_CALL)
             }
+            for (src in order) {
+                val ok = runCatching { svc.startDownlink(sampleRate, src) }.getOrDefault(false)
+                if (ok) {
+                    activeDownlinkSource = src
+                    downlinkActive = true
+                    Log.i(TAG, "Direct call downlink started (source=$src, rate=$sampleRate)")
+                    return@runOnStreamExecutor src
+                }
+            }
+            activeDownlinkSource = -1
+            downlinkActive = false
+            Log.w(TAG, "Failed to start direct call downlink")
+            -1
         }
-        activeDownlinkSource = -1
-        downlinkActive = false
-        Log.w(TAG, "Failed to start direct call downlink")
-        return -1
     }
 
     fun readCallDownlinkPcm(maxBytes: Int = 1024): ByteArray {
@@ -426,6 +457,19 @@ object ShizukuCallBridge {
     fun activeDownlinkSource(): Int = activeDownlinkSource
 
     fun stopCallStreams() {
+        runOnStreamExecutor(default = Unit) {
+            stopCallStreamsInternal()
+        }
+    }
+
+    fun stopAllStreamsBlocking() {
+        runOnStreamExecutor(default = Unit) {
+            stopCallStreamsInternal()
+            stopVoipStreamsInternal()
+        }
+    }
+
+    private fun stopCallStreamsInternal() {
         val svc = getBoundService()
         if (uplinkActive || downlinkActive) {
             Log.i(TAG, "Stopping direct call streams (uplink=$uplinkActive, downlink=$downlinkActive)")
@@ -436,6 +480,15 @@ object ShizukuCallBridge {
         if (svc != null) {
             runCatching { svc.stopUplink() }
             runCatching { svc.stopDownlink() }
+        }
+    }
+
+    private fun <T> runOnStreamExecutor(default: T, block: () -> T): T {
+        return try {
+            streamExecutor.submit<T> { block() }.get(4, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            Log.w(TAG, "Stream control call failed/timed out: ${e.message}")
+            default
         }
     }
 
