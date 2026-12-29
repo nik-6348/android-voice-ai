@@ -16,6 +16,11 @@ enum class IncomingMatcherType(val key: String, val label: String) {
     }
 }
 
+data class CallContactTarget(
+    val name: String = "",
+    val number: String = ""
+)
+
 data class IncomingCallRule(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -23,16 +28,34 @@ data class IncomingCallRule(
     val matcherType: IncomingMatcherType = IncomingMatcherType.ALL,
     val contactFilter: String = "",
     val contactLabel: String = "",
+    val contactTargets: List<CallContactTarget> = emptyList(),
     val startHour: Int? = null,
     val startMinute: Int? = null,
     val endHour: Int? = null,
     val endMinute: Int? = null,
-    val autoAnswer: Boolean = true,
+    val autoAnswer: Boolean = false,
     val autoAnswerDelaySec: Int? = null,
     val customInstruction: String,
     val languageKey: String? = null,
     val createdAtMs: Long = System.currentTimeMillis()
-)
+) {
+    /** Unified target list combining new multi-contact targets with legacy single-contact fields. */
+    fun resolvedTargets(): List<CallContactTarget> {
+        val list = contactTargets.orEmpty().filter { it.number.isNotBlank() || it.name.isNotBlank() }.toMutableList()
+        if (contactFilter.isNotBlank() || contactLabel.isNotBlank()) {
+            val fDigits = CallAutomationLogic.normalizeDigits(contactFilter)
+            val alreadyPresent = list.any { t ->
+                val tDigits = CallAutomationLogic.normalizeDigits(t.number)
+                (fDigits.length >= 3 && tDigits == fDigits) ||
+                    (contactLabel.isNotBlank() && t.name.equals(contactLabel, ignoreCase = true))
+            }
+            if (!alreadyPresent) {
+                list.add(CallContactTarget(name = contactLabel.trim(), number = contactFilter.trim()))
+            }
+        }
+        return list
+    }
+}
 
 data class ScheduledOutgoingCall(
     val id: String = UUID.randomUUID().toString(),
@@ -102,19 +125,26 @@ object CallAutomationLogic {
             IncomingMatcherType.UNKNOWN_ONLY -> contactName.isNullOrBlank()
             IncomingMatcherType.CONTACTS_ONLY -> !contactName.isNullOrBlank()
             IncomingMatcherType.NUMBER_OR_NAME -> {
-                val filter = rule.contactFilter.trim()
-                val label = rule.contactLabel.trim()
-                if (filter.isEmpty() && label.isEmpty()) return false
-                val filterDigits = normalizeDigits(filter)
+                val targets = rule.resolvedTargets()
+                if (targets.isEmpty()) return false
                 val callerDigits = normalizeDigits(number)
-                val digitMatch = filterDigits.length >= 3 && callerDigits.isNotEmpty() &&
-                    (callerDigits == filterDigits || callerDigits.endsWith(filterDigits) || filterDigits.endsWith(callerDigits))
-                val nameTarget = filter.ifBlank { label }
-                val nameMatch = nameTarget.isNotEmpty() && (
-                    contactName?.contains(nameTarget, ignoreCase = true) == true ||
-                        (label.isNotEmpty() && contactName?.contains(label, ignoreCase = true) == true)
-                    )
-                digitMatch || nameMatch
+                val callerName = contactName?.trim().orEmpty()
+                targets.any { target ->
+                    val filterDigits = normalizeDigits(target.number)
+                    val digitMatch = filterDigits.length >= 3 && callerDigits.isNotEmpty() &&
+                        (callerDigits == filterDigits || callerDigits.endsWith(filterDigits) || filterDigits.endsWith(callerDigits))
+                    val targetName = target.name.trim()
+                    val fallbackText = target.number.trim().takeIf { normalizeDigits(it).length < 3 }.orEmpty()
+                    val nameMatch = callerName.isNotEmpty() && (
+                        (targetName.isNotEmpty() && (
+                            callerName.equals(targetName, ignoreCase = true) ||
+                                callerName.contains(targetName, ignoreCase = true) ||
+                                targetName.contains(callerName, ignoreCase = true)
+                            )) ||
+                            (fallbackText.isNotEmpty() && callerName.contains(fallbackText, ignoreCase = true))
+                        )
+                    digitMatch || nameMatch
+                }
             }
         }
     }
@@ -155,7 +185,7 @@ object CallAutomationLogic {
         if (rule == null) return ""
         val custom = rule.customInstruction.trim()
         if (custom.isEmpty()) return ""
-        return "ACTIVE CALL RULE (\"${rule.title}\"): Follow this specific custom instruction from the owner for this caller: \"$custom\""
+        return "HIGH-PRIORITY CUSTOM CALL RULE (\"${rule.title}\") — THIS OVERRIDES DEFAULT CALL BEHAVIOR: $custom"
     }
 
     fun describeTimeWindow(rule: IncomingCallRule): String {
@@ -167,8 +197,15 @@ object CallAutomationLogic {
     }
 
     fun describeRuleMatcher(rule: IncomingCallRule): String = when (rule.matcherType) {
-        IncomingMatcherType.NUMBER_OR_NAME ->
-            rule.contactLabel.ifBlank { rule.contactFilter }.ifBlank { "Specific caller" }
+        IncomingMatcherType.NUMBER_OR_NAME -> {
+            val targets = rule.resolvedTargets()
+            when {
+                targets.isEmpty() -> "Specific caller"
+                targets.size == 1 -> targets.first().let { it.name.ifBlank { it.number } }
+                targets.size == 2 -> targets.joinToString(", ") { it.name.ifBlank { it.number } }
+                else -> "${targets.first().let { it.name.ifBlank { it.number } }} +${targets.size - 1} more"
+            }
+        }
         IncomingMatcherType.UNKNOWN_ONLY -> "Unknown numbers"
         IncomingMatcherType.CONTACTS_ONLY -> "Saved contacts"
         IncomingMatcherType.ALL -> "All calls"

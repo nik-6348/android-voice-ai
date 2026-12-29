@@ -1411,6 +1411,70 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
         }.getOrDefault(false)
     }
 
+    @SuppressLint("PrivateApi")
+    override fun setMicMute(muted: Boolean): Boolean {
+        val aidlOk = runCatching {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val binder = smClass.getMethod("getService", String::class.java).invoke(null, Context.AUDIO_SERVICE) as IBinder
+            val stubClass = Class.forName("android.media.IAudioService\$Stub")
+            val svc = stubClass.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+            // Try newer Android 14/15/16 signatures first, then older 3-arg signature
+            val invoked = runCatching {
+                svc.javaClass.getMethod(
+                    "setMicrophoneMute",
+                    Boolean::class.javaPrimitiveType,
+                    String::class.java,
+                    Int::class.javaPrimitiveType,
+                    String::class.java
+                ).invoke(svc, muted, "com.android.shell", 0, null)
+                true
+            }.getOrDefault(false)
+            if (invoked) return@runCatching true
+            svc.javaClass.getMethod(
+                "setMicrophoneMute",
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                Int::class.javaPrimitiveType
+            ).invoke(svc, muted, "com.android.shell", 0)
+            true
+        }.getOrDefault(false)
+        if (aidlOk) {
+            Log.i(TAG, "setMicMute($muted) OK via IAudioService")
+            return true
+        }
+        return runCatching {
+            audioManager().isMicrophoneMute = muted
+            Log.i(TAG, "setMicMute($muted) OK via AudioManager (actual=${audioManager().isMicrophoneMute})")
+            true
+        }.onFailure {
+            Log.w(TAG, "setMicMute($muted) failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    override fun getCallVolume(): Int {
+        return runCatching {
+            audioManager().getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+        }.getOrDefault(-1)
+    }
+
+    override fun setCallVolume(index: Int): Boolean {
+        return runCatching {
+            val am = audioManager()
+            val min = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(0)
+            } else {
+                0
+            }
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+            val safe = index.coerceIn(min, max)
+            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, safe, 0)
+            Log.i(TAG, "setCallVolume($safe/$max, min=$min) OK")
+            true
+        }.onFailure {
+            Log.w(TAG, "setCallVolume($index) failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
     override fun destroy() {
         synchronized(audioLock) {
             unlinkClientDeathTokenLocked()

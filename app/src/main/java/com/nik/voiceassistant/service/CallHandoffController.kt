@@ -48,6 +48,7 @@ object CallHandoffController {
     private const val PREF_CALL_GREETING = "call_greeting_note"
     private const val PREF_OWNER_NAME = "call_owner_name"
     private const val PREF_MUTE_USER_MIC = "call_mute_user_mic"
+    private const val PREF_SILENT_CALLER_VOL = "call_silent_caller_volume"
     private const val PREF_CALL_INITIAL_LANG = "call_initial_language"
     private const val PREF_CALL_AUTO_MATCH_LANG = "call_auto_match_language"
     private const val PREF_WAIT_FOR_HELLO = "call_wait_for_hello"
@@ -97,6 +98,9 @@ object CallHandoffController {
         val callStartedAtMs: Long = 0L,
         val autoAnswerRemainingSec: Int = 0,
         val muteUserMic: Boolean = true,
+        val silentCallerVolume: Boolean = true,
+        val callerVolumeMutedNow: Boolean = false,
+        val activeRuleTitle: String = "",
         val awayMode: Boolean = false,
         val autoAnswerDelaySec: Int = 12,
         val ownerName: String = DEFAULT_OWNER_NAME,
@@ -161,6 +165,7 @@ object CallHandoffController {
             awayMode = prefs.getBoolean(PREF_AWAY_MODE, false),
             autoAnswerDelaySec = prefs.getInt(PREF_AUTO_ANSWER_SEC, 12).coerceIn(3, 45),
             muteUserMic = prefs.getBoolean(PREF_MUTE_USER_MIC, true),
+            silentCallerVolume = prefs.getBoolean(PREF_SILENT_CALLER_VOL, true),
             ownerName = prefs.getString(PREF_OWNER_NAME, DEFAULT_OWNER_NAME)?.ifBlank { DEFAULT_OWNER_NAME } ?: DEFAULT_OWNER_NAME,
             initialLanguage = CallLanguage.fromKey(prefs.getString(PREF_CALL_INITIAL_LANG, CallLanguage.ENGLISH.key)),
             autoMatchLanguage = prefs.getBoolean(PREF_CALL_AUTO_MATCH_LANG, true),
@@ -239,6 +244,29 @@ object CallHandoffController {
     }
 
     fun toggleMuteUserMic() = setMuteUserMic(!_state.value.muteUserMic)
+
+    fun setSilentCallerVolume(enabled: Boolean) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_SILENT_CALLER_VOL, enabled).apply()
+        _state.value = _state.value.copy(silentCallerVolume = enabled)
+        if (_state.value.phase == Phase.SHIV_ACTIVE) {
+            VoiceSession.get(ctx).setCallCallerVolumeSilent(enabled)
+            _state.value = _state.value.copy(callerVolumeMutedNow = enabled)
+        }
+    }
+
+    fun toggleSilentCallerVolumeNow() {
+        val ctx = appContext ?: return
+        if (_state.value.phase != Phase.SHIV_ACTIVE) return
+        val next = !_state.value.callerVolumeMutedNow
+        VoiceSession.get(ctx).setCallCallerVolumeSilent(next)
+        _state.value = _state.value.copy(callerVolumeMutedNow = next)
+    }
+
+    fun setCallerVolumeMutedNow(muted: Boolean) {
+        _state.value = _state.value.copy(callerVolumeMutedNow = muted)
+    }
 
     fun setInitialLanguage(language: CallLanguage) {
         val ctx = appContext ?: return
@@ -616,6 +644,8 @@ object CallHandoffController {
                     callerName = null,
                     isIncoming = false,
                     isVoipCall = false,
+                    callerVolumeMutedNow = false,
+                    activeRuleTitle = "",
                     callStartedAtMs = 0L,
                     autoAnswerRemainingSec = 0,
                     sensitiveWarning = "",
@@ -847,7 +877,11 @@ object CallHandoffController {
             val customRuleClause = com.nik.voiceassistant.data.call.CallAutomationLogic.buildIncomingRulePromptClause(matchedRule)
 
             session.setCallLocalMonitor(false)
-            _state.value = _state.value.copy(callStartedAtMs = System.currentTimeMillis())
+            _state.value = _state.value.copy(
+                callStartedAtMs = System.currentTimeMillis(),
+                activeRuleTitle = matchedRule?.title.orEmpty(),
+                callerVolumeMutedNow = _state.value.silentCallerVolume
+            )
             openLiveFullScreen(ctx)
             session.startCallHandoffSession(
                 callerLabel = _state.value.callerLabel,
@@ -856,6 +890,7 @@ object CallHandoffController {
                 ownerName = getOwnerName(ctx),
                 ownerNote = getCallGreetingNote(ctx),
                 muteUserMic = _state.value.muteUserMic,
+                silentCallerVolume = _state.value.silentCallerVolume,
                 initialLanguage = effectiveLanguage,
                 autoMatchLanguage = _state.value.autoMatchLanguage,
                 waitForCallerHello = _state.value.waitForCallerHello,
@@ -866,21 +901,31 @@ object CallHandoffController {
                 isVoipCall = isVoip,
                 customRuleInstruction = customRuleClause
             )
-            _state.value = _state.value.copy(statusNote = "Shiv is talking")
+            _state.value = _state.value.copy(
+                statusNote = if (matchedRule != null) "Rule: ${matchedRule.title}" else "Shiv is talking"
+            )
             updateNotification(ctx)
         }
     }
 
-    /** Pauses Shiv's voice so you can talk directly with the caller while keeping the live session ready. */
+    /** Pauses Shiv's voice, restores mic & call volume, and returns to the native phone call screen. */
     fun takeOver() {
         val ctx = appContext ?: return
         if (_state.value.phase != Phase.SHIV_ACTIVE) return
         VoiceSession.get(ctx).pauseCallHandoff()
         _state.value = _state.value.copy(
             phase = Phase.SHIV_PAUSED,
+            callerVolumeMutedNow = false,
             statusNote = "You are live on the call"
         )
         updateNotification(ctx)
+        // Return user straight back to Android's real in-call dialer screen so it's unmistakable they're talking
+        if (!_state.value.isVoipCall) {
+            runCatching {
+                val tm = ctx.getSystemService(TelecomManager::class.java)
+                tm?.showInCallScreen(false)
+            }
+        }
     }
 
     /** Hands the active call back to Shiv after Take Over. */
@@ -890,8 +935,9 @@ object CallHandoffController {
         VoiceSession.get(ctx).resumeCallHandoff(_state.value.muteUserMic)
         _state.value = _state.value.copy(
             phase = Phase.SHIV_ACTIVE,
+            callerVolumeMutedNow = _state.value.silentCallerVolume,
             sensitiveWarning = "",
-            statusNote = "Shiv is talking again"
+            statusNote = if (_state.value.activeRuleTitle.isNotBlank()) "Rule: ${_state.value.activeRuleTitle}" else "Shiv is talking again"
         )
         updateNotification(ctx)
     }

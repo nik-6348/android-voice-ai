@@ -53,10 +53,17 @@ object CallAutomationStore {
     @Synchronized
     fun upsertIncomingRule(context: Context, rule: IncomingCallRule): IncomingCallRule {
         ensureLoaded(context)
+        val cleanTargets = rule.resolvedTargets().map {
+            CallContactTarget(
+                name = Redactor.forStorage(it.name.trim()),
+                number = it.number.trim()
+            )
+        }
         val clean = rule.copy(
             title = Redactor.forStorage(rule.title.trim()).ifBlank { "Call Rule" },
-            contactFilter = rule.contactFilter.trim(),
-            contactLabel = Redactor.forStorage(rule.contactLabel.trim()),
+            contactFilter = rule.contactFilter.trim().ifBlank { cleanTargets.firstOrNull()?.number.orEmpty() },
+            contactLabel = Redactor.forStorage(rule.contactLabel.trim()).ifBlank { cleanTargets.firstOrNull()?.name.orEmpty() },
+            contactTargets = cleanTargets,
             customInstruction = Redactor.forStorage(rule.customInstruction.trim())
         )
         val updated = listOf(clean) + _incomingRules.value.filterNot { it.id == clean.id }

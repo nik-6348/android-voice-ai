@@ -673,8 +673,10 @@ private fun IncomingCallRuleDialog(
     val context = LocalContext.current
     var title by remember { mutableStateOf(initial?.title.orEmpty()) }
     var matcherType by remember { mutableStateOf(initial?.matcherType ?: IncomingMatcherType.NUMBER_OR_NAME) }
-    var contactFilter by remember { mutableStateOf(initial?.contactFilter.orEmpty()) }
-    var contactLabel by remember { mutableStateOf(initial?.contactLabel.orEmpty()) }
+    var attachedTargets by remember {
+        mutableStateOf(initial?.resolvedTargets().orEmpty())
+    }
+    var manualEntry by remember { mutableStateOf("") }
     var useTimeWindow by remember { mutableStateOf(initial?.startHour != null && initial.endHour != null) }
     var startHour by remember { mutableStateOf(String.format(Locale.US, "%02d", initial?.startHour ?: 23)) }
     var startMin by remember { mutableStateOf(String.format(Locale.US, "%02d", initial?.startMinute ?: 0)) }
@@ -684,13 +686,13 @@ private fun IncomingCallRuleDialog(
     var delaySec by remember { mutableStateOf(initial?.autoAnswerDelaySec) }
     var languageKey by remember { mutableStateOf(initial?.languageKey) }
     var instruction by remember { mutableStateOf(initial?.customInstruction.orEmpty()) }
-    var showContactPicker by remember { mutableStateOf(false) }
+    var showMultiContactPicker by remember { mutableStateOf(false) }
 
     val contactsPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) showContactPicker = true
-        else Toast.makeText(context, "Allow Contacts permission to pick contact", Toast.LENGTH_SHORT).show()
+        if (granted) showMultiContactPicker = true
+        else Toast.makeText(context, "Allow Contacts permission to pick contacts", Toast.LENGTH_SHORT).show()
     }
 
     AlertDialog(
@@ -707,7 +709,7 @@ private fun IncomingCallRuleDialog(
                     value = title,
                     onValueChange = { title = it },
                     label = { Text("Rule title") },
-                    placeholder = { Text("e.g. Delivery / Mom / Night Guard") },
+                    placeholder = { Text("e.g. Delivery / Family / Night Guard") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -724,20 +726,61 @@ private fun IncomingCallRuleDialog(
                 }
 
                 if (matcherType == IncomingMatcherType.NUMBER_OR_NAME) {
+                    OutlinedButton(
+                        onClick = {
+                            val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+                            if (ok) showMultiContactPicker = true else contactsPermLauncher.launch(Manifest.permission.READ_CONTACTS)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Filled.Contacts, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (attachedTargets.isEmpty()) "Pick Contacts (Multi-Select)"
+                            else "Edit Contacts (${attachedTargets.size} selected)"
+                        )
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                         OutlinedTextField(
-                            value = contactFilter,
-                            onValueChange = { contactFilter = it },
-                            label = { Text("Caller name or number") },
+                            value = manualEntry,
+                            onValueChange = { manualEntry = it },
+                            label = { Text("Or add name / number manually") },
                             placeholder = { Text("Zomato or +9198...") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
-                        IconButton(onClick = {
-                            val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
-                            if (ok) showContactPicker = true else contactsPermLauncher.launch(Manifest.permission.READ_CONTACTS)
-                        }) {
-                            Icon(Icons.Filled.Contacts, contentDescription = "Pick contact")
+                        TextButton(
+                            enabled = manualEntry.isNotBlank(),
+                            onClick = {
+                                val raw = manualEntry.trim()
+                                val hasDigits = raw.count(Char::isDigit) >= 3
+                                val newTarget = com.nik.voiceassistant.data.call.CallContactTarget(
+                                    name = if (hasDigits) "" else raw,
+                                    number = raw
+                                )
+                                val exists = attachedTargets.any {
+                                    it.number.equals(raw, ignoreCase = true) ||
+                                        (it.name.isNotBlank() && it.name.equals(raw, ignoreCase = true))
+                                }
+                                if (!exists) attachedTargets = attachedTargets + newTarget
+                                manualEntry = ""
+                            }
+                        ) {
+                            Text("+ Add")
+                        }
+                    }
+                    if (attachedTargets.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            attachedTargets.forEach { t ->
+                                val chipLabel = t.name.ifBlank { t.number }
+                                FilterChip(
+                                    selected = true,
+                                    onClick = {
+                                        attachedTargets = attachedTargets.filterNot { it == t }
+                                    },
+                                    label = { Text("$chipLabel ×") }
+                                )
+                            }
                         }
                     }
                 }
@@ -834,21 +877,56 @@ private fun IncomingCallRuleDialog(
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "Delivery Gate" to "Tell the delivery partner to leave the parcel at the gate with security and not wait.",
+                        "In Meeting" to "Say Nikhil is currently in a meeting and will call back once free. Ask if it's urgent.",
+                        "Driving" to "Politely say Nikhil is driving right now and will call back safely in 15 minutes.",
+                        "Night Screen" to "Say Nikhil is sleeping right now. Only take a short message unless it is an emergency."
+                    ).forEach { (presetLabel, presetText) ->
+                        FilterChip(
+                            selected = instruction == presetText,
+                            onClick = {
+                                instruction = presetText
+                                if (title.isBlank()) title = presetLabel
+                            },
+                            label = { Text(presetLabel) }
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
-            val needFilter = matcherType == IncomingMatcherType.NUMBER_OR_NAME && contactFilter.isBlank()
+            val needFilter = matcherType == IncomingMatcherType.NUMBER_OR_NAME &&
+                attachedTargets.isEmpty() && manualEntry.isBlank()
             Button(
                 enabled = title.isNotBlank() && instruction.isNotBlank() && !needFilter,
                 onClick = {
+                    val finalTargets = buildList {
+                        addAll(attachedTargets)
+                        if (manualEntry.isNotBlank()) {
+                            val raw = manualEntry.trim()
+                            val hasDigits = raw.count(Char::isDigit) >= 3
+                            add(
+                                com.nik.voiceassistant.data.call.CallContactTarget(
+                                    name = if (hasDigits) "" else raw,
+                                    number = raw
+                                )
+                            )
+                        }
+                    }
                     onSave(
                         IncomingCallRule(
                             id = initial?.id ?: UUID.randomUUID().toString(),
                             title = title.trim(),
                             enabled = true,
                             matcherType = matcherType,
-                            contactFilter = contactFilter.trim(),
-                            contactLabel = contactLabel.trim(),
+                            contactFilter = finalTargets.firstOrNull()?.number.orEmpty(),
+                            contactLabel = finalTargets.firstOrNull()?.name.orEmpty(),
+                            contactTargets = finalTargets,
                             startHour = if (useTimeWindow) startHour.toIntOrNull()?.coerceIn(0, 23) else null,
                             startMinute = if (useTimeWindow) startMin.toIntOrNull()?.coerceIn(0, 59) ?: 0 else null,
                             endHour = if (useTimeWindow) endHour.toIntOrNull()?.coerceIn(0, 23) else null,
@@ -870,14 +948,28 @@ private fun IncomingCallRuleDialog(
         }
     )
 
-    if (showContactPicker) {
-        SingleContactPickerDialog(
-            onDismiss = { showContactPicker = false },
-            onSelect = { picked ->
-                contactFilter = picked.number
-                contactLabel = picked.name
-                if (title.isBlank()) title = "${picked.name} Rule"
-                showContactPicker = false
+    if (showMultiContactPicker) {
+        val initNums = attachedTargets.mapNotNull { it.number.takeIf(String::isNotBlank) }.toSet()
+        val initLabels = attachedTargets
+            .filter { it.number.isNotBlank() && it.name.isNotBlank() }
+            .associate { CallHandoffController.normalizePhoneKey(it.number) to it.name }
+        ContactMultiSelectDialog(
+            initialExcludedNumbers = initNums,
+            initialExcludedLabels = initLabels,
+            onDismiss = { showMultiContactPicker = false },
+            onConfirm = { picked ->
+                val manualOnly = attachedTargets.filter { it.number.count(Char::isDigit) < 3 }
+                val pickedTargets = picked.map { (num, name) ->
+                    com.nik.voiceassistant.data.call.CallContactTarget(name = name, number = num)
+                }
+                attachedTargets = (manualOnly + pickedTargets).distinctBy {
+                    val d = CallAutomationLogic.normalizeDigits(it.number)
+                    if (d.length >= 3) "num:$d" else "txt:${it.name.ifBlank { it.number }.lowercase()}"
+                }
+                if (title.isBlank() && pickedTargets.size == 1) {
+                    title = "${pickedTargets.first().name.ifBlank { pickedTargets.first().number }} Rule"
+                }
+                showMultiContactPicker = false
             }
         )
     }

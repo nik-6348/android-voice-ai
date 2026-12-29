@@ -1355,7 +1355,9 @@ class VoiceSession private constructor(val context: Context) {
     private var savedMusicVolume: Int? = null
     private var savedCallVolume: Int? = null
     @Volatile private var savedMicMuted: Boolean? = null
+    @Volatile private var savedUserCallVolumeForSilent: Int? = null
     @Volatile private var desiredCallMuteUserMic: Boolean = true
+    @Volatile private var desiredSilentCallerVolume: Boolean = true
 
     private fun handleIncomingPcmChunk(
         chunk: ByteArray,
@@ -2458,6 +2460,7 @@ class VoiceSession private constructor(val context: Context) {
         ownerName: String = "Nikhil",
         ownerNote: String = "",
         muteUserMic: Boolean = true,
+        silentCallerVolume: Boolean = true,
         initialLanguage: CallHandoffController.CallLanguage = CallHandoffController.CallLanguage.ENGLISH,
         autoMatchLanguage: Boolean = true,
         waitForCallerHello: Boolean = true,
@@ -2576,12 +2579,12 @@ class VoiceSession private constructor(val context: Context) {
                         purpose = outgoingPurpose
                     )
                 )
-            } else {
-                append(" - Your job: politely find out who is calling, the reason for the call, and whether it is urgent or needs a callback. If the caller gives their name, address them politely by name.")
-            }
-            if (customRuleInstruction.isNotBlank()) {
+            } else if (customRuleInstruction.isNotBlank()) {
                 append(" ")
                 append(customRuleInstruction.trim())
+                append(" - IMPORTANT: Follow the custom call rule above as your PRIMARY objective instead of the generic unavailability script. Do NOT ignore it or say a generic default message that contradicts the rule.")
+            } else {
+                append(" - Your job: politely find out who is calling, the reason for the call, and whether it is urgent or needs a callback. If the caller gives their name, address them politely by name.")
             }
             append(" - Do NOT commit $owner to appointments, payments, deliveries, approvals, or promises. Instead, take a clear message and say $owner will review and get back to them.")
             append(" SECURITY, PRIVACY & ZERO INTERNAL LEAKS (NON-NEGOTIABLE):")
@@ -2606,19 +2609,25 @@ class VoiceSession private constructor(val context: Context) {
                 append(" 2) If the caller speaks first, respond naturally to them right away (skip waiting).")
                 if (isAutonomousOutgoing) {
                     append(" 3) Only AFTER the person replies, briefly introduce yourself as ${_assistantName.value}, calling on behalf of $owner, and directly carry out the outgoing call mission.")
+                } else if (customRuleInstruction.isNotBlank()) {
+                    append(" 3) Only AFTER the caller replies, briefly introduce yourself as ${_assistantName.value}, $owner's assistant, and IMMEDIATELY follow the custom call rule instruction above (do NOT give a generic unavailability message unless the rule says so).")
                 } else {
                     append(" 3) Only AFTER the caller replies, briefly introduce yourself as ${_assistantName.value}, $owner's assistant, politely mention $owner is currently unavailable, and ask how you can help or take a message (caller's name & reason if unknown).")
                 }
                 append(" 4) If prompted that the caller is silent, say one short check-in like \"$hearCheckLine\" and wait.")
-            } else if (!isAutonomousOutgoing) {
+            } else if (!isAutonomousOutgoing && customRuleInstruction.isBlank()) {
                 append(" On the greeting, introduce yourself briefly as ${_assistantName.value}, $owner's assistant, politely mention $owner is currently unavailable to talk, and ask how you can help or take a message (caller's name & reason if unknown).")
+            } else if (!isAutonomousOutgoing) {
+                append(" On the greeting, introduce yourself briefly as ${_assistantName.value}, $owner's assistant, and IMMEDIATELY execute the custom call rule above.")
             }
-            if (!isAutonomousOutgoing) append(notePart)
+            if (!isAutonomousOutgoing && customRuleInstruction.isBlank()) append(notePart)
         }
         audioTrackManager.externalUplinkMuted = false
         desiredCallMuteUserMic = muteUserMic
+        desiredSilentCallerVolume = silentCallerVolume
         // Unmute while coupling initializes; enterCallCoupling applies mute ONLY if direct RX is active
         setCallUserMicMuted(false)
+        setCallCallerVolumeSilent(silentCallerVolume)
         addTranscript("system", "Started fresh call session: $callTitle")
 
         val greetTrigger = if (waitForCallerHello) {
@@ -2631,6 +2640,8 @@ class VoiceSession private constructor(val context: Context) {
             }
             if (isAutonomousOutgoing) {
                 "Your outgoing call to $callerLabel$numberPart just connected. Greet them right now in $greetLang — briefly introduce yourself as ${_assistantName.value}, calling on behalf of $owner, and proceed with: \"$outgoingPurpose\"."
+            } else if (customRuleInstruction.isNotBlank()) {
+                "A $dir $callerLabel$numberPart is now connected to you. Greet them right now in $greetLang as ${_assistantName.value}, $owner's assistant, and IMMEDIATELY carry out this custom rule instruction: ${customRuleInstruction.trim()}"
             } else {
                 "A $dir $callerLabel$numberPart is now connected to you. Greet the caller right now in $greetLang — briefly introduce yourself as ${_assistantName.value}, $owner's assistant, mention $owner isn't available right now, and ask how you can help or take a message."
             }
@@ -2711,7 +2722,7 @@ class VoiceSession private constructor(val context: Context) {
         }
     }
 
-    /** Mutes/unmutes the phone's physical mic during a call so room noise doesn't leak while Shiv talks. */
+    /** Mutes/unmutes the phone's physical mic during a call via BOTH AudioManager and Shizuku UID 2000. */
     fun setCallUserMicMuted(mute: Boolean) {
         desiredCallMuteUserMic = mute
         val am = audioManager ?: return
@@ -2724,13 +2735,67 @@ class VoiceSession private constructor(val context: Context) {
             if (shouldMute) {
                 if (savedMicMuted == null) savedMicMuted = am.isMicrophoneMute
                 am.isMicrophoneMute = true
+                scope.launch(Dispatchers.IO) {
+                    com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
+                }
                 Log.i(TAG, "Call user mic MUTED (was=${savedMicMuted})")
             } else {
                 am.isMicrophoneMute = false
+                scope.launch(Dispatchers.IO) {
+                    com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(false)
+                }
                 Log.i(TAG, "Call user mic UNMUTED")
             }
         }.onFailure {
             Log.w(TAG, "Could not set microphone mute=$shouldMute: ${it.message}")
+        }
+    }
+
+    /**
+     * Lowers STREAM_VOICE_CALL volume to minimum while Shiv handles the call so nearby people
+     * don't hear the caller; restores the saved volume immediately on Take Over or call end.
+     */
+    fun setCallCallerVolumeSilent(silent: Boolean) {
+        desiredSilentCallerVolume = silent
+        val am = audioManager ?: return
+        runCatching {
+            if (silent) {
+                if (savedUserCallVolumeForSilent == null) {
+                    val shizukuVol = com.nik.voiceassistant.shizuku.ShizukuCallBridge.getCallVolume()
+                    savedUserCallVolumeForSilent = if (shizukuVol >= 0) shizukuVol
+                    else am.getStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL)
+                }
+                val minVol = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    runCatching { am.getStreamMinVolume(android.media.AudioManager.STREAM_VOICE_CALL) }.getOrDefault(0)
+                } else 0
+                am.setStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL, minVol, 0)
+                scope.launch(Dispatchers.IO) {
+                    com.nik.voiceassistant.shizuku.ShizukuCallBridge.setCallVolume(minVol)
+                }
+                Log.i(TAG, "Caller volume silenced -> $minVol (saved=${savedUserCallVolumeForSilent})")
+            } else {
+                val restoreTo = savedUserCallVolumeForSilent ?: return@runCatching
+                am.setStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL, restoreTo, 0)
+                scope.launch(Dispatchers.IO) {
+                    com.nik.voiceassistant.shizuku.ShizukuCallBridge.setCallVolume(restoreTo)
+                }
+                Log.i(TAG, "Caller volume restored -> $restoreTo")
+            }
+        }.onFailure {
+            Log.w(TAG, "Could not set caller volume silent=$silent: ${it.message}")
+        }
+    }
+
+    private fun restoreCallUserVolume() {
+        val restoreTo = savedUserCallVolumeForSilent ?: return
+        savedUserCallVolumeForSilent = null
+        val am = audioManager ?: return
+        runCatching {
+            am.setStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL, restoreTo, 0)
+            scope.launch(Dispatchers.IO) {
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.setCallVolume(restoreTo)
+            }
+            Log.i(TAG, "Restored call volume -> $restoreTo")
         }
     }
 
@@ -2740,11 +2805,14 @@ class VoiceSession private constructor(val context: Context) {
         if (prev == null) return
         runCatching {
             audioManager?.isMicrophoneMute = prev
+            scope.launch(Dispatchers.IO) {
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(prev)
+            }
             Log.i(TAG, "Restored call user mic mute -> $prev")
         }
     }
 
-    /** Temporarily releases Shiv's call audio streams and unmutes the user's mic so the human has clean stock call audio. */
+    /** Temporarily releases Shiv's call audio streams, unmutes the user's mic, and restores call volume so the human has clean stock call audio. */
     fun pauseCallHandoff() {
         callHandoffPaused = true
         callEndJob?.cancel()
@@ -2755,7 +2823,8 @@ class VoiceSession private constructor(val context: Context) {
         audioRecordManager.stopRecording()
         exitCallCoupling(restoreMicMute = false)
         setCallUserMicMuted(false)
-        addTranscript("system", "Paused Shiv — your mic is live, talk directly.")
+        setCallCallerVolumeSilent(false)
+        addTranscript("system", "Paused Shiv — your mic & call volume restored.")
     }
 
     /** Re-attaches Shiv's call streams and resumes listening/speaking after Take Over. */
@@ -2768,6 +2837,7 @@ class VoiceSession private constructor(val context: Context) {
             if (callHandoffActive && !callHandoffPaused) {
                 enterCallCoupling(restartMicIfRunning = _isRecording.value)
                 setCallUserMicMuted(muteUserMic)
+                setCallCallerVolumeSilent(desiredSilentCallerVolume)
                 if (_isRecording.value && _connectionStatus.value == ConnectionStatus.CONNECTED) {
                     sendTextNow("(The user just handed the call back to you. Continue naturally from the conversation without repeating your introduction.)")
                 }
@@ -3024,6 +3094,7 @@ class VoiceSession private constructor(val context: Context) {
         audioTrackManager.externalUplinkMuted = false
         audioTrackManager.localMonitorEnabled = false
         restoreCallUserMicMute()
+        restoreCallUserVolume()
         if (_isRecording.value) {
             stop()
         }

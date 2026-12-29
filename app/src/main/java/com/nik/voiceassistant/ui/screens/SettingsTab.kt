@@ -576,7 +576,13 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         "Auto-mute my mic when Shiv talks",
                         handoffState.muteUserMic,
                         { com.nik.voiceassistant.service.CallHandoffController.setMuteUserMic(it) },
-                        description = "Recommended: mutes your phone mic while Shiv handles the call so room noise doesn't leak to the caller. Auto-unmutes when you tap Take Over."
+                        description = "Recommended: mutes your phone mic (via AudioManager + Shizuku) while Shiv handles the call so room noise doesn't leak to the caller. Auto-unmutes when you tap Take Over."
+                    )
+                    SwitchRow(
+                        "Silent caller volume while Shiv talks",
+                        handoffState.silentCallerVolume,
+                        { com.nik.voiceassistant.service.CallHandoffController.setSilentCallerVolume(it) },
+                        description = "Lowers in-call earpiece/speaker volume to minimum while Shiv handles the call so nearby people can't hear the caller. Auto-restores when you take over or hang up."
                     )
                     Text(
                         "Initial call language",

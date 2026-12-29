@@ -231,6 +231,25 @@ object ShizukuCallBridge {
             .getOrDefault(false)
     }
 
+    fun setMicMute(muted: Boolean): Boolean {
+        val svc = getBoundService() ?: return false
+        return runCatching { svc.setMicMute(muted) }
+            .onFailure { Log.w(TAG, "setMicMute($muted) failed: ${it.message}") }
+            .getOrDefault(false)
+    }
+
+    fun getCallVolume(): Int {
+        val svc = getBoundService() ?: return -1
+        return runCatching { svc.callVolume }.getOrDefault(-1)
+    }
+
+    fun setCallVolume(index: Int): Boolean {
+        val svc = getBoundService() ?: return false
+        return runCatching { svc.setCallVolume(index) }
+            .onFailure { Log.w(TAG, "setCallVolume($index) failed: ${it.message}") }
+            .getOrDefault(false)
+    }
+
     suspend fun runProbe(): String = withContext(Dispatchers.IO) {
         val svc = service ?: return@withContext "Service not bound. Tap 'Connect Shell Service' first."
         val out = runCatching { svc.probeCapabilities() }

@@ -397,15 +397,15 @@ class CallHandoffOverlay(private val session: VoiceSession) {
 
         when (callState.phase) {
             Phase.IDLE -> Unit
-            Phase.RINGING, Phase.USER_CALL -> {
+            Phase.RINGING, Phase.USER_CALL, Phase.SHIV_PAUSED -> {
                 IncomingCallPill(
                     callState = callState,
                     maxWidth = maxCardWidth,
                     onSendToShiv = { CallHandoffController.sendToShiv() }
                 )
             }
-            Phase.SHIV_ACTIVE, Phase.SHIV_PAUSED -> {
-                val isActive = callState.phase == Phase.SHIV_ACTIVE
+            Phase.SHIV_ACTIVE -> {
+                val isActive = true
                 val recentLines = transcripts
                     .filter { it.sender == "user" || it.sender == "assistant" }
                     .takeLast(16)
@@ -465,7 +465,12 @@ class CallHandoffOverlay(private val session: VoiceSession) {
     ) {
         val scheme = MaterialTheme.colorScheme
         val isRinging = callState.phase == Phase.RINGING
-        val accent = if (isRinging) scheme.primary else LIVE_GREEN
+        val isPausedTakeOver = callState.phase == Phase.SHIV_PAUSED
+        val accent = when {
+            isPausedTakeOver -> PAUSED_AMBER
+            isRinging -> scheme.primary
+            else -> LIVE_GREEN
+        }
         val infinite = rememberInfiniteTransition(label = "ringPulse")
         val pulse by infinite.animateFloat(
             initialValue = 1f,
@@ -553,6 +558,7 @@ class CallHandoffOverlay(private val session: VoiceSession) {
                             )
                             Text(
                                 text = when {
+                                    isPausedTakeOver -> "Your call • Shiv paused"
                                     callState.autoAnswerRemainingSec > 0 ->
                                         "Shiv in ${callState.autoAnswerRemainingSec}s"
                                     isRinging -> "Ringing"
@@ -721,12 +727,14 @@ class CallHandoffOverlay(private val session: VoiceSession) {
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            val subText = callState.statusNote.ifBlank {
-                                if (isActive) {
-                                    if (callState.muteUserMic) "Shiv live • Your mic muted" else "Shiv live • Mic open"
+                            val subText = buildString {
+                                if (callState.activeRuleTitle.isNotBlank()) {
+                                    append("Rule: ${callState.activeRuleTitle}")
                                 } else {
-                                    "You're talking • Shiv paused"
+                                    append("SHIV ACTIVE")
                                 }
+                                if (callState.muteUserMic) append(" • Mic muted")
+                                if (callState.callerVolumeMutedNow) append(" • Vol silent")
                             }
                             Text(
                                 text = subText,

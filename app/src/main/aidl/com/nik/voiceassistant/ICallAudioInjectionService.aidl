@@ -32,5 +32,8 @@ interface ICallAudioInjectionService {
     boolean setSystemSettingToggle(String feature, boolean enabled);
     boolean setScreenBrightness(int percent);
     boolean injectInput(String action, int x1, int y1, int x2, int y2, String text);
+    boolean setMicMute(boolean muted);
+    int getCallVolume();
+    boolean setCallVolume(int index);
     void destroy();
 }

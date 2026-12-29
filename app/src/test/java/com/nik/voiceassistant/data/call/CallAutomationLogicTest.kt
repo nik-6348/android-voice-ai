@@ -191,4 +191,25 @@ class CallAutomationLogicTest {
         assertFalse(CallAutomationLogic.shouldMutePhysicalMic(muteUserMicPref = true, callHandoffPaused = false, directDownlinkActive = false))
         assertFalse(CallAutomationLogic.shouldMutePhysicalMic(muteUserMicPref = true, callHandoffPaused = true, directDownlinkActive = true))
     }
+
+    @Test
+    fun `multi-contact rule matches any attached number or name and formats summary`() {
+        val familyRule = IncomingCallRule(
+            id = "fam",
+            title = "Family Rule",
+            matcherType = IncomingMatcherType.NUMBER_OR_NAME,
+            contactTargets = listOf(
+                CallContactTarget(name = "Mom", number = "+91 98765 00001"),
+                CallContactTarget(name = "Dad", number = "+91 98765 00002"),
+                CallContactTarget(name = "Brother", number = "+91 98765 00003")
+            ),
+            customInstruction = "Tell them I am in office and will call back at 7 PM"
+        )
+        val now = timeAt(2026, 12, 29, 15, 0)
+
+        assertEquals("fam", CallAutomationLogic.matchBestIncomingRule(listOf(familyRule), "09876500002", null, now)?.id)
+        assertEquals("fam", CallAutomationLogic.matchBestIncomingRule(listOf(familyRule), null, "Brother", now)?.id)
+        assertNull(CallAutomationLogic.matchBestIncomingRule(listOf(familyRule), "+911111122222", "Stranger", now))
+        assertEquals("Mom +2 more", CallAutomationLogic.describeRuleMatcher(familyRule))
+    }
 }

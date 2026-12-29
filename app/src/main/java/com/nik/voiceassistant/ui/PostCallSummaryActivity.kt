@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -58,6 +60,8 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SupportAgent
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.TaskAlt
@@ -341,6 +345,39 @@ private fun LiveCallFullScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // Quick 1-tap whisper chips
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            "5 min mein call" to "Tell the caller politely that Nikhil will call them back in 5 minutes.",
+                            "Gate pe rakh do" to "Tell them to leave the delivery at the gate with the security guard.",
+                            "Message le lo" to "Ask for their name and short message, then confirm you will pass it to Nikhil.",
+                            "Urgent?" to "Ask if this is urgent right now or if it can wait until later.",
+                            "Bye bol do" to "Politely wrap up the call right now, say thank you and goodbye."
+                        ).forEach { (label, prompt) ->
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { CallHandoffController.whisperToShiv(prompt) },
+                                shape = RoundedCornerShape(16.dp),
+                                color = scheme.surfaceContainerHigh,
+                                border = BorderStroke(0.5.dp, scheme.outlineVariant.copy(alpha = 0.6f))
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = scheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
                     // Whisper input
                     Row(
                         modifier = Modifier
@@ -432,8 +469,13 @@ private fun LiveCallFullScreen(
 
                         Button(
                             onClick = {
-                                if (isActive) CallHandoffController.takeOver()
-                                else CallHandoffController.resumeShiv()
+                                if (isActive) {
+                                    CallHandoffController.takeOver()
+                                    // Immediately return user to the real phone call screen (overlay collapses to compact amber pill)
+                                    onClose()
+                                } else {
+                                    CallHandoffController.resumeShiv()
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -447,7 +489,7 @@ private fun LiveCallFullScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = if (isActive) "Take Over Call" else "Resume Shiv",
+                                text = if (isActive) "Take Over (Talk)" else "Resume Shiv",
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -479,6 +521,84 @@ private fun LiveCallFullScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            // Live Status Pills (Rule + Mic Mute + Caller Volume Silent toggle)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (callState.activeRuleTitle.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = scheme.primaryContainer
+                    ) {
+                        Text(
+                            text = "Rule: ${callState.activeRuleTitle}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = scheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                if (isActive) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { CallHandoffController.toggleMuteUserMic() },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (callState.muteUserMic) Color(0xFF22C55E).copy(alpha = 0.16f) else scheme.surfaceContainerHigh
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                if (callState.muteUserMic) Icons.Filled.MicOff else Icons.Filled.Mic,
+                                contentDescription = null,
+                                tint = if (callState.muteUserMic) Color(0xFF22C55E) else scheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = if (callState.muteUserMic) "Mic Muted" else "Mic Open",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (callState.muteUserMic) Color(0xFF22C55E) else scheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { CallHandoffController.toggleSilentCallerVolumeNow() },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (callState.callerVolumeMutedNow) Color(0xFF3B82F6).copy(alpha = 0.16f) else scheme.surfaceContainerHigh
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                if (callState.callerVolumeMutedNow) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                                contentDescription = null,
+                                tint = if (callState.callerVolumeMutedNow) Color(0xFF3B82F6) else scheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = if (callState.callerVolumeMutedNow) "Caller Vol Silent" else "Caller Vol On",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (callState.callerVolumeMutedNow) Color(0xFF3B82F6) else scheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
             AnimatedVisibility(visible = callState.sensitiveWarning.isNotBlank()) {
                 Surface(
                     modifier = Modifier
