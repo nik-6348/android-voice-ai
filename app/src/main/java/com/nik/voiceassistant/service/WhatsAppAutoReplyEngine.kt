@@ -51,6 +51,7 @@ object WhatsAppAutoReplyEngine {
     private data class PendingDraft(
         val id: String,
         val notifId: Int,
+        val notificationKey: String,
         val packageName: String,
         val chatTitle: String,
         val senderName: String,
@@ -97,6 +98,12 @@ object WhatsAppAutoReplyEngine {
 
         if (!WhatsAppRuleStore.isMasterEnabled(app)) return
         if (cleanChat.isBlank() || cleanMsg.isBlank()) return
+        // Skip generic app-level summary titles ("WhatsApp" / "WhatsApp Business")
+        if (cleanChat.equals("WhatsApp", ignoreCase = true) ||
+            cleanChat.equals("WhatsApp Business", ignoreCase = true)
+        ) {
+            return
+        }
 
         // 1. Deduplicate identical re-posted notification within 5s (still allow real repeat messages later!)
         val now = System.currentTimeMillis()
@@ -178,6 +185,7 @@ object WhatsAppAutoReplyEngine {
                 val draft = PendingDraft(
                     id = draftId,
                     notifId = notifId,
+                    notificationKey = notificationKey,
                     packageName = packageName,
                     chatTitle = cleanChat,
                     senderName = cleanSender,
@@ -206,6 +214,7 @@ object WhatsAppAutoReplyEngine {
             // Auto-send headlessly via DirectReplyManager
             dispatchReplyAndRecord(
                 context = app,
+                notificationKey = notificationKey,
                 chatKey = chatKey,
                 packageName = packageName,
                 chatTitle = cleanChat,
@@ -229,6 +238,7 @@ object WhatsAppAutoReplyEngine {
             scope.launch {
                 dispatchReplyAndRecord(
                     context = context.applicationContext,
+                    notificationKey = draft.notificationKey,
                     chatKey = chatKey,
                     packageName = draft.packageName,
                     chatTitle = draft.chatTitle,
@@ -244,6 +254,7 @@ object WhatsAppAutoReplyEngine {
 
     private fun dispatchReplyAndRecord(
         context: Context,
+        notificationKey: String,
         chatKey: String,
         packageName: String,
         chatTitle: String,
@@ -258,7 +269,8 @@ object WhatsAppAutoReplyEngine {
             context = context,
             packageName = packageName,
             senderQuery = chatTitle,
-            replyText = replyText
+            replyText = replyText,
+            preferredNotificationKey = notificationKey
         )
         val ok = res["success"] == true
         if (ok) {

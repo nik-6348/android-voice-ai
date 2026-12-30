@@ -153,7 +153,13 @@ object DirectReplyManager {
      * [senderQuery]: optional contact/sender name filter (e.g. "Papa" or "Rahul")
      * [replyText]: the text to reply
      */
-    fun reply(context: Context, packageName: String?, senderQuery: String?, replyText: String): Map<String, Any?> {
+    fun reply(
+        context: Context,
+        packageName: String?,
+        senderQuery: String?,
+        replyText: String,
+        preferredNotificationKey: String? = null
+    ): Map<String, Any?> {
         val validationError = validate(replyText)
         if (validationError != null) {
             return mapOf("success" to false, "error" to validationError)
@@ -172,14 +178,18 @@ object DirectReplyManager {
             )
         }
 
-        val target = activeList.firstOrNull { session ->
-            val matchPkg = packageName.isNullOrBlank() ||
-                session.packageName.contains(packageName, ignoreCase = true) ||
-                session.appLabel.contains(packageName, ignoreCase = true)
-            val matchSender = senderQuery.isNullOrBlank() ||
-                session.sender.contains(senderQuery, ignoreCase = true)
-            matchPkg && matchSender
-        } ?: return mapOf(
+        val target = preferredNotificationKey
+            ?.takeIf { it.isNotBlank() }
+            ?.let { key -> activeList.firstOrNull { it.notificationKey == key } }
+            ?: activeList.firstOrNull { session ->
+                val matchPkg = packageName.isNullOrBlank() ||
+                    session.packageName.contains(packageName, ignoreCase = true) ||
+                    session.appLabel.contains(packageName, ignoreCase = true)
+                val matchSender = senderQuery.isNullOrBlank() ||
+                    session.sender.contains(senderQuery, ignoreCase = true)
+                matchPkg && matchSender
+            }
+            ?: return mapOf(
             "success" to false,
             "error" to "No matching incoming message found for ${listOfNotNull(packageName, senderQuery).joinToString(", ")}. Available senders: ${activeList.map { it.sender }.distinct().joinToString()}"
         )

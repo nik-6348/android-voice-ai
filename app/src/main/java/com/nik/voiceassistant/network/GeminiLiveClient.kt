@@ -201,8 +201,20 @@ class GeminiLiveClient(
             // key, model…): retrying can't fix it, so stop and show Gemini's own message
             val refusedAgain = !socketReady && reason.isNotBlank() && reason == lastRefusal
             if (!socketReady && reason.isNotBlank()) lastRefusal = reason
+            val expiredResume = resumeHandle != null && (
+                code == 1008 ||
+                    reason.contains("not found", ignoreCase = true) ||
+                    reason.contains("expired", ignoreCase = true)
+                )
             when {
                 userClosed -> listener.onDisconnected(reason)
+                expiredResume -> {
+                    Log.w(TAG, "Stale Gemini resumeHandle rejected ($code: $reason) — clearing handle and reconnecting fresh")
+                    resumeHandle = null
+                    listener.onResumeHandle(null)
+                    lastRefusal = ""
+                    scheduleReconnect("expired resume handle — starting fresh")
+                }
                 isFatal(code, null) || refusedAgain -> fail("Gemini refused the session ($code): $reason")
                 else -> scheduleReconnect("closed ($code ${reason.take(120)})")
             }
