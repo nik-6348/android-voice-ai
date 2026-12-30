@@ -375,10 +375,8 @@ class VoiceSession private constructor(val context: Context) {
     private val _hasGeminiKey = MutableStateFlow(SecurePrefs.secret(context, SecurePrefs.GEMINI_API_KEY) != null)
     val hasGeminiKey: StateFlow<Boolean> = _hasGeminiKey.asStateFlow()
 
-    // How to reach the model: straight to Gemini Live (fastest), or through the gateway server
-    private val _connectionMode = MutableStateFlow(
-        prefs.getString("connection_mode", null) ?: if (_hasGeminiKey.value) MODE_DIRECT else MODE_SERVER
-    )
+    // Direct Gemini Live connection (with optional custom Text AI Gateway for WhatsApp/Vision)
+    private val _connectionMode = MutableStateFlow(MODE_DIRECT)
     val connectionMode: StateFlow<String> = _connectionMode.asStateFlow()
 
     // The LLM gateway (OpenAI-compatible) for research and screen descriptions
@@ -586,6 +584,7 @@ class VoiceSession private constructor(val context: Context) {
     @Volatile private var callSilenceCheckJob: Job? = null
     @Volatile private var callMaxDurationJob: Job? = null
     @Volatile private var callEndJob: Job? = null
+    @Volatile private var callMuteGuardJob: Job? = null
 
     // Set when a background macro runs silently: watchdog ends session as soon as work+speech done
     @Volatile private var silentMacroRun = false
@@ -1579,7 +1578,8 @@ class VoiceSession private constructor(val context: Context) {
                 }
                 if (vUp || vDl) {
                     if (vDl && callHandoffActive && !callHandoffPaused && desiredCallMuteUserMic) {
-                        setCallUserMicMuted(true)
+                        setCallUserMicMuted(true, forceApply = true)
+                        startCallMuteGuard()
                     } else if (!vDl) {
                         setCallUserMicMuted(false)
                     }
@@ -1639,7 +1639,8 @@ class VoiceSession private constructor(val context: Context) {
                         )
                     }
                 } else if (callHandoffActive && !callHandoffPaused && desiredCallMuteUserMic) {
-                    setCallUserMicMuted(true)
+                    setCallUserMicMuted(true, forceApply = true)
+                    startCallMuteGuard()
                 }
                 return
             }
@@ -2732,6 +2733,7 @@ class VoiceSession private constructor(val context: Context) {
             if (shouldMute) {
                 if (savedMicMuted == null) savedMicMuted = am.isMicrophoneMute
                 am.isMicrophoneMute = true
+                startCallMuteGuard()
                 scope.launch(Dispatchers.IO) {
                     val ok = com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
                     if (!ok && am.isMicrophoneMute != true) {
@@ -2740,6 +2742,8 @@ class VoiceSession private constructor(val context: Context) {
                 }
                 Log.i(TAG, "Call user mic MUTED (was=${savedMicMuted}, actual=${am.isMicrophoneMute}, force=$forceApply)")
             } else {
+                callMuteGuardJob?.cancel()
+                callMuteGuardJob = null
                 am.isMicrophoneMute = false
                 scope.launch(Dispatchers.IO) {
                     com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(false)
@@ -2748,6 +2752,21 @@ class VoiceSession private constructor(val context: Context) {
             }
         }.onFailure {
             Log.w(TAG, "Could not set microphone mute=$shouldMute: ${it.message}")
+        }
+    }
+
+    /** Re-asserts mic mute periodically during VoIP/cellular calls in case WhatsApp or AudioFocus resets it. */
+    private fun startCallMuteGuard() {
+        callMuteGuardJob?.cancel()
+        callMuteGuardJob = scope.launch(Dispatchers.IO) {
+            while (isActive && callHandoffActive && !callHandoffPaused && desiredCallMuteUserMic) {
+                val am = audioManager
+                if (am != null && !am.isMicrophoneMute) {
+                    runCatching { am.isMicrophoneMute = true }
+                }
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
+                delay(1200L)
+            }
         }
     }
 
@@ -2819,6 +2838,8 @@ class VoiceSession private constructor(val context: Context) {
     /** Temporarily releases Shiv's call audio streams, unmutes the user's mic, and restores call volume so the human has clean stock call audio. */
     fun pauseCallHandoff() {
         callHandoffPaused = true
+        callMuteGuardJob?.cancel()
+        callMuteGuardJob = null
         callEndJob?.cancel()
         callEndJob = null
         callEndScheduled = false
@@ -3078,6 +3099,8 @@ class VoiceSession private constructor(val context: Context) {
         callMaxDurationJob = null
         callEndJob?.cancel()
         callEndJob = null
+        callMuteGuardJob?.cancel()
+        callMuteGuardJob = null
         CallRecorder.stop()
         audioTrackManager.onAudioChunkPlayed = null
         callHandoffActive = false
@@ -3186,9 +3209,7 @@ class VoiceSession private constructor(val context: Context) {
         mediaResolution: String = _mediaResolution.value,
         responseSpeed: String = _responseSpeed.value
     ): SaveResult {
-        val serverUrl = url.trim()
-        val serverOk = isSecureUrl(serverUrl, "wss://")
-        if (mode == MODE_SERVER && !serverOk) return SaveResult.INVALID_SERVER_URL
+        val effectiveMode = MODE_DIRECT
         val llmBase = llmBaseUrl.trim().ifBlank { DEFAULT_LLM_BASE_URL }
         if (!isSecureUrl(llmBase, "https://")) return SaveResult.INVALID_LLM_URL
         val newGeminiKey = geminiKey?.let(::cleanKey)?.ifEmpty { null }
@@ -3216,9 +3237,7 @@ class VoiceSession private constructor(val context: Context) {
         _toolsEnabled.value = toolsEnabled
         _mediaResolution.value = mediaResolution
         _responseSpeed.value = responseSpeed
-        // In direct mode the server URL isn't used: a half-typed one keeps the saved value
-        if (serverOk) _serverUrl.value = serverUrl
-        _connectionMode.value = mode
+        _connectionMode.value = effectiveMode
         _llmBaseUrl.value = llmBase
         _visionFrames.value = vision
 
@@ -3230,13 +3249,12 @@ class VoiceSession private constructor(val context: Context) {
             .putBoolean("tools_enabled", toolsEnabled)
             .putString("media_resolution", mediaResolution)
             .putString("response_speed", responseSpeed)
-            .putString("server_url", _serverUrl.value)
-            .putString("connection_mode", mode)
+            .putString("connection_mode", effectiveMode)
             .putString("llm_base_url", _llmBaseUrl.value)
             .putBoolean("vision_frames", vision)
             .apply()
 
-        addTranscript("system", "Settings updated: $model ($voice), thinking=$thinkingMode, tools=$toolsEnabled, speed=$responseSpeed, ${if (mode == MODE_DIRECT) "direct" else "via server"}, Search: $searchEnabled")
+        addTranscript("system", "Settings updated: $model ($voice), thinking=$thinkingMode, tools=$toolsEnabled, speed=$responseSpeed, Gemini Direct, Search: $searchEnabled")
         if (wasActive) start()
         return if (stored) SaveResult.OK else SaveResult.KEY_NOT_STORED
     }

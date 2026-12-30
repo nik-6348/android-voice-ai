@@ -1415,6 +1415,13 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     override fun setMicMute(muted: Boolean): Boolean {
         val am = audioManager()
         val before = runCatching { am.isMicrophoneMute }.getOrDefault(false)
+        // 1. Hardware/AudioFlinger mute (works even during WhatsApp / VoIP PAL_STREAM_VOIP_TX!)
+        val audioSysOk = runCatching {
+            val sysCls = Class.forName("android.media.AudioSystem")
+            val m = sysCls.getMethod("muteMicrophone", Boolean::class.javaPrimitiveType)
+            (m.invoke(null, muted) as? Int)?.let { it == 0 } ?: true
+        }.getOrDefault(false)
+        // 2. Framework AudioService mute
         val aidlOk = runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
             val binder = smClass.getMethod("getService", String::class.java).invoke(null, Context.AUDIO_SERVICE) as IBinder
@@ -1441,19 +1448,19 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             true
         }.getOrDefault(false)
         var after = runCatching { am.isMicrophoneMute }.getOrDefault(false)
-        if (aidlOk && after == muted) {
-            Log.i(TAG, "setMicMute($muted) VERIFIED via IAudioService (before=$before -> after=$after)")
+        if ((audioSysOk || aidlOk) && after == muted) {
+            Log.i(TAG, "setMicMute($muted) VERIFIED (audioSys=$audioSysOk aidl=$aidlOk $before->$after)")
             return true
         }
-        // Fallback if IAudioService threw or silently ignored the shell call
+        // 3. AudioManager direct fallback
         runCatching {
             am.isMicrophoneMute = muted
         }.onFailure {
             Log.w(TAG, "AudioManager.isMicrophoneMute=$muted failed: ${it.message}")
         }
         after = runCatching { am.isMicrophoneMute }.getOrDefault(false)
-        Log.i(TAG, "setMicMute($muted) fallback AudioManager (aidlOk=$aidlOk before=$before -> after=$after)")
-        return after == muted || aidlOk
+        Log.i(TAG, "setMicMute($muted) done (audioSys=$audioSysOk aidl=$aidlOk $before->$after)")
+        return after == muted || audioSysOk || aidlOk
     }
 
     override fun getCallVolume(): Int {

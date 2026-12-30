@@ -132,7 +132,10 @@ import kotlinx.coroutines.withContext
  * user's edits when saving fails, with a message saying what to fix.
  */
 @Composable
-fun SettingsTab(viewModel: VoiceAssistantViewModel) {
+fun SettingsTab(
+    viewModel: VoiceAssistantViewModel,
+    onNavigateToAutomations: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -289,7 +292,13 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
 
     // Permission rows are read again whenever the user comes back (e.g. from system settings)
     val resumes = rememberResumeCount()
-    LaunchedEffect(resumes) { viewModel.refreshAgentStatus() }
+    LaunchedEffect(resumes) {
+        viewModel.refreshAgentStatus()
+        withContext(Dispatchers.IO) {
+            com.nik.voiceassistant.data.call.CallAutomationStore.ensureLoaded(context)
+            com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.ensureLoaded(context)
+        }
+    }
 
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
@@ -297,10 +306,27 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
             contentPadding = PaddingValues(start = Spacing.m, end = Spacing.m, bottom = if (dirty) 120.dp else Spacing.l),
             verticalArrangement = Arrangement.spacedBy(Spacing.m)
         ) {
-            item { ScreenHeader(stringResource(R.string.settings_title), stringResource(R.string.settings_subtitle)) }
+            item(key = "header") {
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                    ScreenHeader(stringResource(R.string.settings_title), stringResource(R.string.settings_subtitle))
+                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                        Badge("v${BuildConfig.VERSION_NAME}")
+                        Badge(
+                            "Gemini Direct",
+                            container = MaterialTheme.colorScheme.primaryContainer,
+                            content = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Badge(
+                            if (shizukuState.serviceBound) "Shizuku HAL Ready" else "Shizuku Off",
+                            container = if (shizukuState.serviceBound) NikTheme.extended.successContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            content = if (shizukuState.serviceBound) NikTheme.extended.onSuccessContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
 
             // ---- Assistant ----
-            item {
+            item(key = "assistant") {
                 SectionCard(stringResource(R.string.section_assistant), Icons.Outlined.RecordVoiceOver) {
                     var nameInput by rememberSaveable { mutableStateOf(assistantName) }
                     OutlinedTextField(
@@ -508,7 +534,12 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                             Text(if (showAllVoices) "Show fewer voices" else "Show all ${filteredVoices.size} voices")
                         }
                     }
-                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                }
+            }
+
+            // ---- Voice & Automation Behavior ----
+            item(key = "behavior") {
+                SectionCard("Voice & Performance", Icons.Outlined.Psychology) {
                     SwitchRow(
                         stringResource(R.string.wake_word_title, assistantName), isWakeWordEnabled, { viewModel.setWakeWordEnabled(it) },
                         description = stringResource(R.string.wake_word_desc)
@@ -546,6 +577,12 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         { viewModel.setAllowAssistantDuringCalls(it) },
                         description = "Experimental: keeps assistant active during a cellular call (uses Shizuku IN_CALL_MUSIC uplink when connected)."
                     )
+                }
+            }
+
+            // ---- AI Call Handoff & Privacy ----
+            item(key = "call_assistant") {
+                SectionCard("Call Assistant & Privacy", Icons.Outlined.RecordVoiceOver) {
                     SwitchRow(
                         "Away Mode (auto-answer ringing calls)",
                         handoffState.awayMode,
@@ -679,14 +716,17 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     )
                     HorizontalDivider(Modifier.padding(vertical = Spacing.s))
-                    Text("Call Recordings & AI Rules", style = MaterialTheme.typography.labelLarge)
+                    Text("Call Recordings & History", style = MaterialTheme.typography.labelLarge)
                     val recordsVersion by com.nik.voiceassistant.data.call.CallSummaryStore.recordsVersion.collectAsState()
-                    val callCount = remember(recordsVersion) {
-                        com.nik.voiceassistant.data.call.CallSummaryStore.getAll(context).size
+                    val callStats by produceState(0 to 0L, recordsVersion) {
+                        withContext(Dispatchers.IO) {
+                            val count = com.nik.voiceassistant.data.call.CallSummaryStore.getAll(context).size
+                            val bytes = com.nik.voiceassistant.data.call.CallSummaryStore.totalStorageBytes(context)
+                            value = count to bytes
+                        }
                     }
-                    val storageBytes = remember(recordsVersion) {
-                        com.nik.voiceassistant.data.call.CallSummaryStore.totalStorageBytes(context)
-                    }
+                    val callCount = callStats.first
+                    val storageBytes = callStats.second
                     val storageLabel = remember(storageBytes) {
                         when {
                             storageBytes < 1024L -> "$storageBytes B"
@@ -788,79 +828,124 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                             }
                         )
                     }
-                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
-                    com.nik.voiceassistant.ui.components.CallAutomationManagerBlock(
-                        initiallyExpanded = false
+                }
+            }
+
+            // ---- Quick Call & WhatsApp Rules Hub (links straight to Automations Tab) ----
+            item(key = "rules_hub") {
+                val waEnabled by com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.masterEnabled.collectAsState()
+                val waRules by com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.rules.collectAsState()
+                val callRules by com.nik.voiceassistant.data.call.CallAutomationStore.incomingRules.collectAsState()
+                val scheduledCalls by com.nik.voiceassistant.data.call.CallAutomationStore.scheduledCalls.collectAsState()
+                SectionCard(
+                    "Call & WhatsApp Rules",
+                    Icons.Outlined.SystemUpdateAlt,
+                    subtitle = "Configure per-caller rules, scheduled outgoing calls, personal WhatsApp auto-replies & opt-in groups."
+                ) {
+                    SwitchRow(
+                        "WhatsApp Auto-Reply Bot",
+                        waEnabled,
+                        { com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.setMasterEnabled(context, it) },
+                        description = "Personal chats only by default; groups stay blocked unless you add an explicit group rule."
                     )
-                    Spacer(Modifier.size(Spacing.s))
-                    com.nik.voiceassistant.ui.components.WhatsAppAutomationManagerBlock(
-                        initiallyExpanded = false
-                    )
-                    Spacer(Modifier.size(Spacing.xs))
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                if (micProbeRunning) return@OutlinedButton
-                                micProbeRunning = true
-                                scope.launch {
-                                    micProbeReport = viewModel.runInCallMicProbe()
-                                    micProbeRunning = false
-                                }
-                            },
-                            enabled = !micProbeRunning,
-                            modifier = Modifier.weight(1f)
+                        Badge("${callRules.count { it.enabled }} Call Rules")
+                        Badge("${scheduledCalls.count { it.enabled }} Scheduled")
+                        Badge("${waRules.count { it.enabled }} WA Rules")
+                    }
+                    Spacer(Modifier.size(Spacing.s))
+                    FilledTonalButton(
+                        onClick = onNavigateToAutomations,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Open Full Rules & Automations Hub")
+                    }
+                }
+            }
+
+            // ---- Shizuku Audio HAL & Probes (Collapsed by default for instant Settings load) ----
+            item(key = "shizuku_probes") {
+                var showShizukuDiagnostics by rememberSaveable { mutableStateOf(false) }
+                SectionCard(
+                    "Shizuku Audio HAL & Probes",
+                    Icons.Outlined.Security,
+                    subtitle = if (shizukuState.serviceBound) "UID 2000 shell connected — 24kHz call audio active" else "Not connected — tap to configure or run diagnostics"
+                ) {
+                    TextButton(
+                        onClick = { showShizukuDiagnostics = !showShizukuDiagnostics },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                    ) {
+                        Text(if (showShizukuDiagnostics) "Hide Diagnostics & Probes" else "Show Diagnostics, HAL Probe & Webhook")
+                    }
+                    if (showShizukuDiagnostics) {
+                        Spacer(Modifier.size(Spacing.xs))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.s)
                         ) {
-                            if (micProbeRunning) {
-                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(Spacing.s))
-                                Text("Testing mic sources…")
-                            } else {
-                                Text("Test In-Call Mic (Moto / Device Check)")
+                            OutlinedButton(
+                                onClick = {
+                                    if (micProbeRunning) return@OutlinedButton
+                                    micProbeRunning = true
+                                    scope.launch {
+                                        micProbeReport = viewModel.runInCallMicProbe()
+                                        micProbeRunning = false
+                                    }
+                                },
+                                enabled = !micProbeRunning,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (micProbeRunning) {
+                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(Spacing.s))
+                                    Text("Testing mic sources…")
+                                } else {
+                                    Text("Test In-Call Mic (Moto / Device Check)")
+                                }
                             }
                         }
-                    }
-                    Text(
-                        "Tip: Place or answer a phone call first, then tap this button during the call to verify if your device lets the app capture mic audio.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    micProbeReport?.let { report ->
-                        Spacer(Modifier.size(Spacing.xs))
-                        Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(Modifier.padding(Spacing.m), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        report.summary,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    IconButton(onClick = {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("InCallMicProbe", report.rawReport))
-                                        scope.launch { snackbar.showSnackbar("Probe report copied") }
-                                    }) {
-                                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy report")
+                        Text(
+                            "Tip: Place or answer a phone call first, then tap this button during the call to verify if your device lets the app capture mic audio.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        micProbeReport?.let { report ->
+                            Spacer(Modifier.size(Spacing.xs))
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(Spacing.m), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            report.summary,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("InCallMicProbe", report.rawReport))
+                                            scope.launch { snackbar.showSnackbar("Probe report copied") }
+                                        }) {
+                                            Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy report")
+                                        }
+                                    }
+                                    SelectionContainer {
+                                        Text(
+                                            report.rawReport,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
                                     }
                                 }
-                                SelectionContainer {
-                                    Text(
-                                        report.rawReport,
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
                             }
                         }
-                    }
-                    HorizontalDivider(Modifier.padding(vertical = Spacing.s))
+                        HorizontalDivider(Modifier.padding(vertical = Spacing.s))
                     Text("Shizuku Direct Call Audio (Non-Root Test)", style = MaterialTheme.typography.labelLarge)
                     Text(
                         "Uses UID 2000 (com.android.shell) via Shizuku to test MODE_CALL_REDIRECT / USAGE_CALL_ASSISTANT uplink injection and bypass hardware AEC.",
@@ -1035,11 +1120,12 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                         { com.nik.voiceassistant.service.WebhookServer.setRequireSecret(context, it) },
                         description = "Rejects any webhook macro with a blank secret (403 Forbidden) to prevent unauthorized LAN triggers."
                     )
+                    } // end showShizukuDiagnostics
                 }
             }
 
             // ---- AI model & search ----
-            item {
+            item(key = "ai_model") {
                 SectionCard(stringResource(R.string.section_model), Icons.Outlined.Psychology) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.model_live), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
@@ -1171,47 +1257,30 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                 }
             }
 
-            // ---- Connection & keys ----
-            item {
-                SectionCard(stringResource(R.string.section_connection), Icons.Outlined.Cloud) {
-                    Text(stringResource(R.string.connection_how), style = MaterialTheme.typography.labelLarge)
-                    RadioRow(
-                        stringResource(R.string.mode_direct), mode == VoiceSession.MODE_DIRECT, { mode = VoiceSession.MODE_DIRECT },
-                        description = stringResource(R.string.mode_direct_desc)
-                    )
-                    RadioRow(
-                        stringResource(R.string.mode_server), mode == VoiceSession.MODE_SERVER, { mode = VoiceSession.MODE_SERVER },
-                        description = stringResource(R.string.mode_server_desc)
+            // ---- Connection & keys (Gemini Direct Voice + Text AI Gateway) ----
+            item(key = "connection_keys") {
+                SectionCard("Gemini Voice & AI Keys", Icons.Outlined.Cloud) {
+                    Text(
+                        "Gemini Voice runs directly via Google Gemini Live API using your encrypted Gemini API Key (ultra-low latency, no proxy server).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.size(Spacing.s))
-                    if (mode == VoiceSession.MODE_DIRECT) {
-                        SecretField(
-                            value = geminiKey, onValueChange = { geminiKey = it; saveError = null }, label = stringResource(R.string.gemini_key),
-                            saved = hasGeminiKey, visible = showKeys && securityUnlocked,
-                            onToggleVisible = {
-                                if (!showKeys && !securityUnlocked) {
-                                    withSecurityAuth("Reveal API Key") { showKeys = true }
-                                } else {
-                                    showKeys = !showKeys
-                                }
-                            },
-                            onClear = { withSecurityAuth("Clear Gemini API Key") { viewModel.clearKey(SecurePrefs.GEMINI_API_KEY) } },
-                            error = saveError == VoiceSession.SaveResult.INVALID_KEY || saveError == VoiceSession.SaveResult.KEY_NOT_STORED
-                        )
-                    } else {
-                        OutlinedTextField(
-                            value = serverUrl, onValueChange = { serverUrl = it; saveError = null },
-                            label = { Text(stringResource(R.string.server_url)) },
-                            isError = saveError == VoiceSession.SaveResult.INVALID_SERVER_URL,
-                            supportingText = if (saveError == VoiceSession.SaveResult.INVALID_SERVER_URL) {
-                                { Text(msgBadServer) }
-                            } else null,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            singleLine = true, modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                    SecretField(
+                        value = geminiKey, onValueChange = { geminiKey = it; saveError = null }, label = stringResource(R.string.gemini_key),
+                        saved = hasGeminiKey, visible = showKeys && securityUnlocked,
+                        onToggleVisible = {
+                            if (!showKeys && !securityUnlocked) {
+                                withSecurityAuth("Reveal API Key") { showKeys = true }
+                            } else {
+                                showKeys = !showKeys
+                            }
+                        },
+                        onClear = { withSecurityAuth("Clear Gemini API Key") { viewModel.clearKey(SecurePrefs.GEMINI_API_KEY) } },
+                        error = saveError == VoiceSession.SaveResult.INVALID_KEY || saveError == VoiceSession.SaveResult.KEY_NOT_STORED
+                    )
                     HorizontalDivider(Modifier.padding(vertical = Spacing.m))
-                    Text(stringResource(R.string.llm_gateway), style = MaterialTheme.typography.labelLarge)
+                    Text("Text AI Gateway (WhatsApp Replies & Call Summaries)", style = MaterialTheme.typography.labelLarge)
                     Spacer(Modifier.size(Spacing.s))
                     OutlinedTextField(
                         value = llmBase, onValueChange = { llmBase = it; saveError = null },
@@ -1235,8 +1304,7 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                             }
                         },
                         onClear = { withSecurityAuth("Clear LLM Gateway Key") { viewModel.clearKey(SecurePrefs.LLM_API_KEY) } },
-                        error = mode == VoiceSession.MODE_SERVER &&
-                            (saveError == VoiceSession.SaveResult.INVALID_KEY || saveError == VoiceSession.SaveResult.KEY_NOT_STORED)
+                        error = saveError == VoiceSession.SaveResult.INVALID_KEY || saveError == VoiceSession.SaveResult.KEY_NOT_STORED
                     )
                     Spacer(Modifier.size(Spacing.s))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1870,19 +1938,33 @@ private fun ProductionSection(
 
     var otaEndpoint by rememberSaveable { mutableStateOf(OtaUpdateManager.getEndpointUrl(context)) }
     var ghTokenInput by remember { mutableStateOf("") }
-    var ghTokenSaved by remember(resumes) { mutableStateOf(OtaUpdateManager.hasGithubToken(context)) }
+    var ghTokenSaved by remember { mutableStateOf(false) }
     var showGhToken by remember { mutableStateOf(false) }
 
     var otlpTokenInput by remember { mutableStateOf("") }
-    var otlpTokenSaved by remember(resumes) {
-        mutableStateOf(!SecurePrefs.secret(context, SecurePrefs.OTLP_AUTH_TOKEN).isNullOrBlank())
-    }
+    var otlpTokenSaved by remember { mutableStateOf(false) }
     var showOtlpToken by remember { mutableStateOf(false) }
 
-    val canInstallPackages = remember(resumes) {
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+    LaunchedEffect(resumes) {
+        withContext(Dispatchers.IO) {
+            val gh = OtaUpdateManager.hasGithubToken(context)
+            val otlp = !SecurePrefs.secret(context, SecurePrefs.OTLP_AUTH_TOKEN).isNullOrBlank()
+            withContext(Dispatchers.Main) {
+                ghTokenSaved = gh
+                otlpTokenSaved = otlp
+            }
+        }
     }
-    var crashReports by remember(resumes) { mutableStateOf(CrashWatchdog.getAllReports(context)) }
+
+    val canInstallPackages by produceState(true, resumes) {
+        value = withContext(Dispatchers.IO) {
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+        }
+    }
+    var crashReports by remember { mutableStateOf(emptyList<com.nik.voiceassistant.watchdog.CrashReport>()) }
+    LaunchedEffect(resumes) {
+        crashReports = withContext(Dispatchers.IO) { CrashWatchdog.getAllReports(context) }
+    }
 
     SectionCard("Updates & Production Pipeline", Icons.Outlined.SystemUpdateAlt) {
         Row(

@@ -82,20 +82,50 @@ fun VoiceAssistantScreen(viewModel: VoiceAssistantViewModel) {
     }
     // Each tab keeps its own saved state (scroll, search, unsaved settings) while another is shown
     val tabStates = rememberSaveableStateHolder()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val otaPhase by OtaUpdateManager.phase.collectAsState()
+    val dismissedVer by OtaUpdateManager.dismissedVersion.collectAsState()
+    val shizukuState by ShizukuCallBridge.state.collectAsState()
+    val callState by com.nik.voiceassistant.service.CallHandoffController.state.collectAsState()
+    val waEnabled by com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.masterEnabled.collectAsState()
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0),
         bottomBar = {
-            NavigationBar(windowInsets = WindowInsets(0)) {
-                NavTab.values().forEach { tab ->
-                    val selected = tab == selectedTab
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = { selectedTab = tab },
-                        icon = { Icon(if (selected) tab.selectedIcon else tab.icon, contentDescription = null) },
-                        label = { Text(stringResource(tab.title), maxLines = 1) }
-                    )
+            Column {
+                androidx.compose.material3.HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                )
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 0.dp,
+                    windowInsets = WindowInsets(0)
+                ) {
+                    NavTab.values().forEach { tab ->
+                        val selected = tab == selectedTab
+                        val showDot = tab == NavTab.AUTOMATIONS && (callState.awayMode || waEnabled)
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { selectedTab = tab },
+                            icon = {
+                                androidx.compose.material3.BadgedBox(
+                                    badge = {
+                                        if (showDot) {
+                                            androidx.compose.material3.Badge(
+                                                containerColor = MaterialTheme.colorScheme.tertiary
+                                            )
+                                        }
+                                    }
+                                ) {
+                                    Icon(if (selected) tab.selectedIcon else tab.icon, contentDescription = null)
+                                }
+                            },
+                            label = { Text(stringResource(tab.title), maxLines = 1) }
+                        )
+                    }
                 }
             }
         },
@@ -104,12 +134,6 @@ fun VoiceAssistantScreen(viewModel: VoiceAssistantViewModel) {
             .systemBarsPadding()
             .imePadding()
     ) { padding ->
-        val context = LocalContext.current
-        val scope = rememberCoroutineScope()
-        val otaPhase by OtaUpdateManager.phase.collectAsState()
-        val dismissedVer by OtaUpdateManager.dismissedVersion.collectAsState()
-        val shizukuState by ShizukuCallBridge.state.collectAsState()
-
         Column(Modifier.fillMaxSize().padding(padding)) {
             OtaBanner(
                 phase = otaPhase,
@@ -129,16 +153,23 @@ fun VoiceAssistantScreen(viewModel: VoiceAssistantViewModel) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 AnimatedContent(
                     targetState = selectedTab,
-                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                    transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
                     label = "tab"
                 ) { target ->
                     tabStates.SaveableStateProvider(target.name) {
                         when (target) {
-                            NavTab.ASSISTANT -> AssistantLiveTab(viewModel, onNavigateToSettings = { selectedTab = NavTab.SETTINGS })
+                            NavTab.ASSISTANT -> AssistantLiveTab(
+                                viewModel = viewModel,
+                                onNavigateToSettings = { selectedTab = NavTab.SETTINGS },
+                                onNavigateToAutomations = { selectedTab = NavTab.AUTOMATIONS }
+                            )
                             NavTab.AUTOMATIONS -> AutomationsTab(viewModel)
                             NavTab.HISTORY -> HistoryTab(viewModel, onNavigateToAssistant = { selectedTab = NavTab.ASSISTANT })
                             NavTab.ACTIVITY -> ActivityTab(viewModel)
-                            NavTab.SETTINGS -> SettingsTab(viewModel)
+                            NavTab.SETTINGS -> SettingsTab(
+                                viewModel = viewModel,
+                                onNavigateToAutomations = { selectedTab = NavTab.AUTOMATIONS }
+                            )
                         }
                     }
                 }

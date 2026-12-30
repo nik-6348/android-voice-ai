@@ -130,6 +130,105 @@ fun HistoryTab(
             }
         }
 
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val recordsVersion by com.nik.voiceassistant.data.call.CallSummaryStore.recordsVersion.collectAsState()
+        val waLogs by com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.logs.collectAsState()
+        val callStats by androidx.compose.runtime.produceState(0 to 0L, recordsVersion) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.ensureLoaded(context)
+                val count = com.nik.voiceassistant.data.call.CallSummaryStore.getAll(context).size
+                val bytes = com.nik.voiceassistant.data.call.CallSummaryStore.totalStorageBytes(context)
+                value = count to bytes
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = Spacing.s),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+        ) {
+            Surface(
+                onClick = {
+                    context.startActivity(
+                        android.content.Intent(context, com.nik.voiceassistant.ui.CallHistoryActivity::class.java)
+                    )
+                },
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Column(Modifier.padding(Spacing.s + 2.dp)) {
+                    Text("Call Recordings", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        "${callStats.first} calls · ${size(callStats.second)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            var showWaLogSheet by remember { mutableStateOf(false) }
+            Surface(
+                onClick = { showWaLogSheet = true },
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Column(Modifier.padding(Spacing.s + 2.dp)) {
+                    Text("WhatsApp Replies", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.tertiary)
+                    Text(
+                        "${waLogs.size} auto-replies",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (showWaLogSheet) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { showWaLogSheet = false },
+                    title = { Text("Recent WhatsApp Auto-Replies (${waLogs.size})") },
+                    text = {
+                        if (waLogs.isEmpty()) {
+                            Text("No WhatsApp auto-replies yet.", style = MaterialTheme.typography.bodyMedium)
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                                verticalArrangement = Arrangement.spacedBy(Spacing.s)
+                            ) {
+                                items(waLogs.take(25), key = { it.id }) { log ->
+                                    Column {
+                                        Text(
+                                            "${log.chatTitle} (${log.status}) · ${log.ruleTitle}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            "In: ${log.incomingPreview}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "Out: ${log.replyPreview}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        HorizontalDivider(Modifier.padding(top = Spacing.xs))
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showWaLogSheet = false }) { Text("Close") }
+                    }
+                )
+            }
+        }
+
         AnimatedVisibility(visible = sessions.isNotEmpty()) {
             AnalyticsTileRow(sessions = sessions)
         }

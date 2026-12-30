@@ -54,7 +54,7 @@ private val AppShapes = Shapes(
 @Composable
 fun NikVoiceTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current

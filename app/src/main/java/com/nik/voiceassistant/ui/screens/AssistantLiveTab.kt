@@ -129,7 +129,8 @@ private enum class Phase(val orb: OrbMode) {
 @Composable
 fun AssistantLiveTab(
     viewModel: VoiceAssistantViewModel,
-    onNavigateToSettings: () -> Unit
+    onNavigateToSettings: () -> Unit,
+    onNavigateToAutomations: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val connectionStatus by viewModel.connectionStatus.collectAsState()
@@ -228,7 +229,9 @@ fun AssistantLiveTab(
                     clock = clock,
                     lastSystem = lastSystem,
                     onOrbClick = onMainButton,
-                    onSuggestion = { viewModel.sendText(it) }
+                    onSuggestion = { viewModel.sendText(it) },
+                    onNavigateToSettings = onNavigateToSettings,
+                    onNavigateToAutomations = onNavigateToAutomations
                 )
             } else {
                 Column(Modifier.fillMaxSize()) {
@@ -404,15 +407,67 @@ private fun Hero(
     clock: State<Float>,
     lastSystem: String?,
     onOrbClick: () -> Unit,
-    onSuggestion: (String) -> Unit
+    onSuggestion: (String) -> Unit,
+    onNavigateToSettings: () -> Unit = {},
+    onNavigateToAutomations: () -> Unit = {}
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
+    val context = LocalContext.current
+    val shizukuState by com.nik.voiceassistant.shizuku.ShizukuCallBridge.state.collectAsState()
+    val callState by com.nik.voiceassistant.service.CallHandoffController.state.collectAsState()
+    val waEnabled by com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.masterEnabled.collectAsState()
+    val scheme = MaterialTheme.colorScheme
+    val ext = com.nik.voiceassistant.ui.theme.NikTheme.extended
+
     // Smaller orb on short screens; scrolls rather than clipping when it still doesn't fit
-    val orbSize = (maxHeight * 0.38f).coerceIn(120.dp, 208.dp)
+    val orbSize = (maxHeight * 0.34f).coerceIn(120.dp, 200.dp)
     Column(
         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(vertical = Spacing.s),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
+        // Production readiness strip
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = Spacing.m),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+            modifier = Modifier.padding(bottom = Spacing.m)
+        ) {
+            item {
+                ReadinessPill(
+                    label = if (shizukuState.serviceBound) "Shizuku HAL" else "Shizuku Off",
+                    active = shizukuState.serviceBound,
+                    activeColor = ext.success,
+                    onClick = onNavigateToSettings
+                )
+            }
+            item {
+                ReadinessPill(
+                    label = if (callState.awayMode) "Away Calls ON" else "Manual Calls",
+                    active = callState.awayMode,
+                    activeColor = scheme.tertiary,
+                    onClick = onNavigateToAutomations
+                )
+            }
+            item {
+                ReadinessPill(
+                    label = if (waEnabled) "WhatsApp Bot ON" else "WhatsApp Off",
+                    active = waEnabled,
+                    activeColor = scheme.tertiary,
+                    onClick = onNavigateToAutomations
+                )
+            }
+            item {
+                ReadinessPill(
+                    label = "Call Logs",
+                    active = false,
+                    activeColor = scheme.primary,
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(context, com.nik.voiceassistant.ui.CallHistoryActivity::class.java))
+                        }
+                    }
+                )
+            }
+        }
         VoiceOrb(
             level = level,
             mode = phase.orb,
@@ -457,6 +512,41 @@ private fun Hero(
                 lastSystem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = Spacing.l)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReadinessPill(
+    label: String,
+    active: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = if (active) activeColor.copy(alpha = 0.14f) else scheme.surfaceContainer,
+        border = androidx.compose.foundation.BorderStroke(
+            width = 1.dp,
+            color = if (active) activeColor.copy(alpha = 0.55f) else scheme.outlineVariant.copy(alpha = 0.6f)
+        )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            androidx.compose.foundation.Canvas(Modifier.size(7.dp)) {
+                drawCircle(color = if (active) activeColor else scheme.outline)
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) activeColor else scheme.onSurfaceVariant,
+                maxLines = 1
             )
         }
     }
