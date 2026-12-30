@@ -1413,6 +1413,8 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
 
     @SuppressLint("PrivateApi")
     override fun setMicMute(muted: Boolean): Boolean {
+        val am = audioManager()
+        val before = runCatching { am.isMicrophoneMute }.getOrDefault(false)
         val aidlOk = runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
             val binder = smClass.getMethod("getService", String::class.java).invoke(null, Context.AUDIO_SERVICE) as IBinder
@@ -1438,17 +1440,20 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             ).invoke(svc, muted, "com.android.shell", 0)
             true
         }.getOrDefault(false)
-        if (aidlOk) {
-            Log.i(TAG, "setMicMute($muted) OK via IAudioService")
+        var after = runCatching { am.isMicrophoneMute }.getOrDefault(false)
+        if (aidlOk && after == muted) {
+            Log.i(TAG, "setMicMute($muted) VERIFIED via IAudioService (before=$before -> after=$after)")
             return true
         }
-        return runCatching {
-            audioManager().isMicrophoneMute = muted
-            Log.i(TAG, "setMicMute($muted) OK via AudioManager (actual=${audioManager().isMicrophoneMute})")
-            true
+        // Fallback if IAudioService threw or silently ignored the shell call
+        runCatching {
+            am.isMicrophoneMute = muted
         }.onFailure {
-            Log.w(TAG, "setMicMute($muted) failed: ${it.message}")
-        }.getOrDefault(false)
+            Log.w(TAG, "AudioManager.isMicrophoneMute=$muted failed: ${it.message}")
+        }
+        after = runCatching { am.isMicrophoneMute }.getOrDefault(false)
+        Log.i(TAG, "setMicMute($muted) fallback AudioManager (aidlOk=$aidlOk before=$before -> after=$after)")
+        return after == muted || aidlOk
     }
 
     override fun getCallVolume(): Int {

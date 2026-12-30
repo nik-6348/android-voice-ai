@@ -61,9 +61,9 @@ class MainActivity : FragmentActivity() {
         // Track incoming/outgoing calls for the floating "Send to Shiv" pill and Away Mode
         com.nik.voiceassistant.service.CallHandoffController.init(this)
 
-        // Silently check GitHub Releases for a newer signed update once every 2h so 1-click banner can appear
+        // Silently check GitHub Releases for a newer signed update once every 2h (auto-installs with 0 clicks when Shizuku is bound)
         lifecycleScope.launch(Dispatchers.IO) {
-            delay(1500L)
+            delay(3500L)
             com.nik.voiceassistant.updater.OtaUpdateManager.autoCheckIfDue(applicationContext)
         }
 

@@ -1436,9 +1436,9 @@ class VoiceSession private constructor(val context: Context) {
                 val pcm = com.nik.voiceassistant.shizuku.ShizukuCallBridge.readCallDownlinkPcm(1024)
                 if (pcm.isEmpty()) {
                     zeroReads++
-                    if (zeroReads >= 50) {
+                    if (zeroReads >= 120) {
                         if (currentSource == com.nik.voiceassistant.shizuku.ShizukuCallBridge.SOURCE_VOICE_DOWNLINK) {
-                            Log.w(TAG, "Shizuku $srcLabel stalled; trying VOICE_CALL(4)")
+                            Log.w(TAG, "Shizuku $srcLabel stalled ($zeroReads empty reads); trying VOICE_CALL(4)")
                             val nextSrc = com.nik.voiceassistant.shizuku.ShizukuCallBridge.startCallDownlink(
                                 preferSource = com.nik.voiceassistant.shizuku.ShizukuCallBridge.SOURCE_VOICE_CALL
                             )
@@ -1477,39 +1477,27 @@ class VoiceSession private constructor(val context: Context) {
                 chunksOnSource++
                 val level = rms(pcm)
                 if (level > 0.0001) nonZeroAudioSeen = true
-                // Some VoLTE/Wi-Fi carriers return 1024-byte frames filled with zeros on VOICE_DOWNLINK(3)
-                if (!nonZeroAudioSeen && chunksOnSource >= 70) {
-                    if (currentSource == com.nik.voiceassistant.shizuku.ShizukuCallBridge.SOURCE_VOICE_DOWNLINK) {
-                        Log.w(TAG, "Shizuku VOICE_DOWNLINK(3) returned only zero samples; switching to VOICE_CALL(4)")
-                        val nextSrc = com.nik.voiceassistant.shizuku.ShizukuCallBridge.startCallDownlink(
-                            preferSource = com.nik.voiceassistant.shizuku.ShizukuCallBridge.SOURCE_VOICE_CALL
-                        )
-                        if (nextSrc == com.nik.voiceassistant.shizuku.ShizukuCallBridge.SOURCE_VOICE_CALL) {
-                            currentSource = nextSrc
-                            mixed = true
-                            srcLabel = "VOICE_CALL(4)"
-                            audioTrackManager.suppressAutoInterrupt = true
-                            chunksOnSource = 0
-                            nonZeroAudioSeen = false
-                            continue
+                // Only switch VOICE_DOWNLINK(3) -> VOICE_CALL(4) if it stays purely digital zeros for ~10s+
+                // (never kill direct RX during the first 1-2s while the caller is quiet after pickup!)
+                if (!nonZeroAudioSeen && chunksOnSource >= 320 &&
+                    currentSource == com.nik.voiceassistant.shizuku.ShizukuCallBridge.SOURCE_VOICE_DOWNLINK
+                ) {
+                    Log.w(TAG, "Shizuku VOICE_DOWNLINK(3) stayed pure digital zero for ~10s; switching to VOICE_CALL(4)")
+                    val nextSrc = com.nik.voiceassistant.shizuku.ShizukuCallBridge.startCallDownlink(
+                        preferSource = com.nik.voiceassistant.shizuku.ShizukuCallBridge.SOURCE_VOICE_CALL
+                    )
+                    if (nextSrc == com.nik.voiceassistant.shizuku.ShizukuCallBridge.SOURCE_VOICE_CALL) {
+                        currentSource = nextSrc
+                        mixed = true
+                        srcLabel = "VOICE_CALL(4)"
+                        audioTrackManager.suppressAutoInterrupt = true
+                        chunksOnSource = 0
+                        nonZeroAudioSeen = false
+                        if (callHandoffActive && !callHandoffPaused && desiredCallMuteUserMic) {
+                            withContext(Dispatchers.Main) { setCallUserMicMuted(true) }
                         }
+                        continue
                     }
-                    Log.w(TAG, "Shizuku $srcLabel silent (all zeros); falling back to speaker + local mic")
-                    shizukuDownlinkActive = false
-                    withContext(Dispatchers.Main) {
-                        setCallUserMicMuted(false)
-                        enableSpeakerForCallCoupling()
-                        boostVolumesForCallCoupling()
-                    }
-                    if (_isRecording.value && !_isMicMuted.value && !callHandoffPaused) {
-                        audioRecordManager.startRecording(
-                            scope,
-                            useCommunicationSource = false,
-                            audioSourceOverride = android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                            inCallCoupling = true
-                        )
-                    }
-                    break
                 }
                 if (level > maxRms) maxRms = level
                 _micAmplitude.value = if (_isMicMuted.value || callHandoffPaused) 0f else level.toFloat().coerceIn(0f, 1f)
@@ -2625,8 +2613,13 @@ class VoiceSession private constructor(val context: Context) {
         audioTrackManager.externalUplinkMuted = false
         desiredCallMuteUserMic = muteUserMic
         desiredSilentCallerVolume = silentCallerVolume
-        // Unmute while coupling initializes; enterCallCoupling applies mute ONLY if direct RX is active
-        setCallUserMicMuted(false)
+        // Apply mute immediately if the user wants mic muted so the caller never hears background
+        // noise during call-setup; enterCallCoupling will explicitly unmute ONLY if Shizuku RX is unavailable.
+        if (muteUserMic && com.nik.voiceassistant.shizuku.ShizukuCallBridge.state.value.serviceBound) {
+            setCallUserMicMuted(true, forceApply = true)
+        } else {
+            setCallUserMicMuted(false)
+        }
         setCallCallerVolumeSilent(silentCallerVolume)
         addTranscript("system", "Started fresh call session: $callTitle")
 
@@ -2723,28 +2716,35 @@ class VoiceSession private constructor(val context: Context) {
     }
 
     /** Mutes/unmutes the phone's physical mic during a call via BOTH AudioManager and Shizuku UID 2000. */
-    fun setCallUserMicMuted(mute: Boolean) {
+    fun setCallUserMicMuted(mute: Boolean, forceApply: Boolean = false) {
         desiredCallMuteUserMic = mute
         val am = audioManager ?: return
-        val shouldMute = com.nik.voiceassistant.data.call.CallAutomationLogic.shouldMutePhysicalMic(
-            muteUserMicPref = mute,
-            callHandoffPaused = callHandoffPaused,
-            directDownlinkActive = shizukuDownlinkActive || voipDownlinkActive
-        )
+        val shouldMute = if (forceApply) {
+            mute && !callHandoffPaused
+        } else {
+            com.nik.voiceassistant.data.call.CallAutomationLogic.shouldMutePhysicalMic(
+                muteUserMicPref = mute,
+                callHandoffPaused = callHandoffPaused,
+                directDownlinkActive = shizukuDownlinkActive || voipDownlinkActive
+            )
+        }
         runCatching {
             if (shouldMute) {
                 if (savedMicMuted == null) savedMicMuted = am.isMicrophoneMute
                 am.isMicrophoneMute = true
                 scope.launch(Dispatchers.IO) {
-                    com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
+                    val ok = com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
+                    if (!ok && am.isMicrophoneMute != true) {
+                        runCatching { am.isMicrophoneMute = true }
+                    }
                 }
-                Log.i(TAG, "Call user mic MUTED (was=${savedMicMuted})")
+                Log.i(TAG, "Call user mic MUTED (was=${savedMicMuted}, actual=${am.isMicrophoneMute}, force=$forceApply)")
             } else {
                 am.isMicrophoneMute = false
                 scope.launch(Dispatchers.IO) {
                     com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(false)
                 }
-                Log.i(TAG, "Call user mic UNMUTED")
+                Log.i(TAG, "Call user mic UNMUTED (actual=${am.isMicrophoneMute})")
             }
         }.onFailure {
             Log.w(TAG, "Could not set microphone mute=$shouldMute: ${it.message}")

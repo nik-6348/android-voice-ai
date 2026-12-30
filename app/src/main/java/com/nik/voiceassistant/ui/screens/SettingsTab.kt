@@ -1972,6 +1972,34 @@ private fun ProductionSection(
             }
         }
 
+        var autoInstallSilent by remember { mutableStateOf(OtaUpdateManager.isAutoInstallEnabled(context)) }
+        Spacer(Modifier.size(Spacing.s))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = Spacing.s)) {
+                Text(
+                    "Auto-update silently (0 clicks)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                )
+                Text(
+                    "Download, verify & install new releases automatically when Shizuku is active and no call is running.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            androidx.compose.material3.Switch(
+                checked = autoInstallSilent,
+                onCheckedChange = { enabled ->
+                    autoInstallSilent = enabled
+                    OtaUpdateManager.setAutoInstallEnabled(context, enabled)
+                }
+            )
+        }
+
         Spacer(Modifier.size(Spacing.s))
         val busy = otaPhase is OtaUpdateManager.Phase.Checking ||
             otaPhase is OtaUpdateManager.Phase.Downloading ||

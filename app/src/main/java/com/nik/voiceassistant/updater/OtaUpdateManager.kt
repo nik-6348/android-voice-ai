@@ -57,6 +57,7 @@ object OtaUpdateManager {
     private const val KEY_MANIFEST_URL = "manifest_url"
     private const val KEY_LAST_CHECK_AT = "last_check_at"
     private const val KEY_LAST_INSTALLED_VC = "last_staged_version_code"
+    private const val KEY_AUTO_INSTALL_SILENT = "auto_install_silent"
     private const val VERIFIED_APK_NAME = "verified_update.apk"
 
     sealed class Phase {
@@ -113,6 +114,13 @@ object OtaUpdateManager {
 
     fun setGithubToken(context: Context, token: String?): Boolean =
         SecurePrefs.setSecret(context, SecurePrefs.OTA_GITHUB_TOKEN, token)
+
+    fun isAutoInstallEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_INSTALL_SILENT, true)
+
+    fun setAutoInstallEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_INSTALL_SILENT, enabled).apply()
+    }
 
     /** Deletes staged OTA APK files once the new version has booted cleanly. */
     fun cleanupDeliveredApksIfUpdated(context: Context) {
@@ -187,8 +195,9 @@ object OtaUpdateManager {
     }
 
     /**
-     * Silently checks for a newer release in the background at most once per [minIntervalMs]
-     * without disturbing active downloads or showing network error banners.
+     * Silently checks for a newer release in the background at most once per [minIntervalMs].
+     * When [isAutoInstallEnabled] is ON, Shizuku UID 2000 is bound, and no phone call is active,
+     * automatically downloads, verifies all 4 security gates, and silently installs with zero clicks!
      */
     suspend fun autoCheckIfDue(
         context: Context,
@@ -205,7 +214,16 @@ object OtaUpdateManager {
         }
         val lastCheck = prefs(context).getLong(KEY_LAST_CHECK_AT, 0L)
         if (!shouldAutoCheck(lastCheck, System.currentTimeMillis(), minIntervalMs)) return
-        checkForUpdates(context, allowSameVersionReinstall = false, silent = true)
+        val release = checkForUpdates(context, allowSameVersionReinstall = false, silent = true) ?: return
+        val callIdle = runCatching {
+            com.nik.voiceassistant.service.CallHandoffController.state.value.phase ==
+                com.nik.voiceassistant.service.CallHandoffController.Phase.IDLE
+        }.getOrDefault(true)
+        if (isAutoInstallEnabled(context) && callIdle && ShizukuCallBridge.ensureBound(2000L)) {
+            Log.i(TAG, "Auto-installing verified OTA v${release.versionName} silently via Shizuku (0 clicks)")
+            AgentTrace.log(AgentTrace.Kind.SESSION, "Auto-installing verified OTA v${release.versionName} silently via Shizuku")
+            downloadVerifyAndInstall(context, release, allowReinstallOrSameVersion = false)
+        }
     }
 
     /** 1-click flow: checks for updates and immediately downloads, verifies, and installs if newer. */

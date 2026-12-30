@@ -67,7 +67,7 @@ object WhatsAppAutoReplyEngine {
         .callTimeout(25, TimeUnit.SECONDS)
         .build()
 
-    private val lastFingerprints = ConcurrentHashMap<String, String>()
+    private val lastFingerprints = ConcurrentHashMap<String, Pair<String, Long>>()
     private val lastReplyTimeByChat = ConcurrentHashMap<String, Long>()
     private val chatHistory = ConcurrentHashMap<String, ArrayDeque<Pair<String, String>>>()
     private val recentSentByChat = ConcurrentHashMap<String, ArrayDeque<Pair<Long, String>>>()
@@ -98,14 +98,14 @@ object WhatsAppAutoReplyEngine {
         if (!WhatsAppRuleStore.isMasterEnabled(app)) return
         if (cleanChat.isBlank() || cleanMsg.isBlank()) return
 
-        // 1. Deduplicate identical re-posted notification (do NOT block subsequent NEW messages!)
+        // 1. Deduplicate identical re-posted notification within 5s (still allow real repeat messages later!)
+        val now = System.currentTimeMillis()
         val chatKey = "$packageName:${cleanChat.lowercase()}"
         val fp = WhatsAppRuleLogic.buildMessageFingerprint(chatKey, cleanSender, cleanMsg)
-        val prevFp = lastFingerprints.put(chatKey, fp)
-        if (prevFp == fp) return
+        val prev = lastFingerprints.put(chatKey, fp to now)
+        if (prev != null && prev.first == fp && (now - prev.second) < 5_000L) return
 
         // 2. Anti-loop: ignore our own sent reply echoed back by WhatsApp notification shade
-        val now = System.currentTimeMillis()
         if (isRecentSelfEcho(chatKey, cleanMsg, now)) {
             Log.d(TAG, "Skipping self-echo in '$cleanChat'")
             return
