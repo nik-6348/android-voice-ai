@@ -894,10 +894,18 @@ object CallHandoffController {
             val customRuleClause = com.nik.voiceassistant.data.call.CallAutomationLogic.buildIncomingRulePromptClause(matchedRule)
 
             session.setCallLocalMonitor(false)
+            // Always start every Shiv call with user's configured default mute & silent caller volume
+            // so any temporary in-call change never leaks into subsequent calls.
+            val defaultMuteMic = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(PREF_MUTE_USER_MIC, true)
+            val defaultSilentVol = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(PREF_SILENT_CALLER_VOL, true)
             _state.value = _state.value.copy(
                 callStartedAtMs = System.currentTimeMillis(),
                 activeRuleTitle = matchedRule?.title.orEmpty(),
-                callerVolumeMutedNow = _state.value.silentCallerVolume
+                muteUserMic = defaultMuteMic,
+                silentCallerVolume = defaultSilentVol,
+                callerVolumeMutedNow = defaultSilentVol
             )
             openLiveFullScreen(ctx)
             session.startCallHandoffSession(

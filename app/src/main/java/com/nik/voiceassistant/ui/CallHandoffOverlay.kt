@@ -64,6 +64,8 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.SupportAgent
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -429,7 +431,7 @@ class CallHandoffOverlay(private val session: VoiceSession) {
                         expanded = !expanded
                         if (!expanded) showWhisper = false
                     },
-                    onToggleMute = { CallHandoffController.toggleMuteUserMic() },
+                    onToggleCallerVol = { CallHandoffController.toggleSilentCallerVolumeNow() },
                     onToggleTakeOver = {
                         if (isActive) CallHandoffController.takeOver()
                         else CallHandoffController.resumeShiv()
@@ -634,7 +636,7 @@ class CallHandoffOverlay(private val session: VoiceSession) {
         scrollState: androidx.compose.foundation.ScrollState,
         maxWidth: androidx.compose.ui.unit.Dp,
         onToggleExpand: () -> Unit,
-        onToggleMute: () -> Unit,
+        onToggleCallerVol: () -> Unit,
         onToggleTakeOver: () -> Unit,
         onToggleWhisper: () -> Unit,
         onWhisperTextChange: (String) -> Unit,
@@ -745,26 +747,26 @@ class CallHandoffOverlay(private val session: VoiceSession) {
                             )
                         }
 
-                        // Compact mic mute pill while Shiv is talking
+                        // Compact Caller Volume Silent/On pill while Shiv handles the call (mic stays safely auto-muted)
                         if (isActive) {
-                            val micMuted = callState.muteUserMic
+                            val volSilent = callState.callerVolumeMutedNow
                             Surface(
                                 modifier = Modifier
                                     .size(32.dp)
                                     .clip(CircleShape)
-                                    .clickable(onClick = onToggleMute),
+                                    .clickable(onClick = onToggleCallerVol),
                                 shape = CircleShape,
-                                color = if (micMuted) {
-                                    scheme.surfaceContainerHighest
+                                color = if (volSilent) {
+                                    scheme.primaryContainer
                                 } else {
-                                    LIVE_GREEN.copy(alpha = 0.18f)
+                                    scheme.surfaceContainerHighest
                                 }
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        if (micMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
-                                        contentDescription = if (micMuted) "Unmute your mic" else "Mute your mic",
-                                        tint = if (micMuted) scheme.onSurfaceVariant else LIVE_GREEN,
+                                        if (volSilent) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                                        contentDescription = if (volSilent) "Turn caller volume on" else "Silence caller volume",
+                                        tint = if (volSilent) scheme.primary else scheme.onSurfaceVariant,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }

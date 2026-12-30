@@ -440,32 +440,12 @@ private fun LiveCallFullScreen(
                         }
                     }
 
-                    // Bottom controls (no Hear button)
+                    // Bottom controls: Take Over (restores mic+vol automatically) + End Call (mic auto-muted while Shiv talks)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (isActive) {
-                            val micMuted = callState.muteUserMic
-                            Surface(
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .clip(CircleShape)
-                                    .clickable { CallHandoffController.toggleMuteUserMic() },
-                                shape = CircleShape,
-                                color = if (micMuted) scheme.surfaceContainerHighest else Color(0xFF22C55E).copy(alpha = 0.2f)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        if (micMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
-                                        contentDescription = if (micMuted) "Unmute mic" else "Mute mic",
-                                        tint = if (micMuted) scheme.onSurfaceVariant else Color(0xFF22C55E),
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                        }
 
                         Button(
                             onClick = {
@@ -545,30 +525,29 @@ private fun LiveCallFullScreen(
                     }
                 }
                 if (isActive) {
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { CallHandoffController.toggleMuteUserMic() },
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (callState.muteUserMic) Color(0xFF22C55E).copy(alpha = 0.16f) else scheme.surfaceContainerHigh
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    if (callState.muteUserMic) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFF22C55E).copy(alpha = 0.14f)
                         ) {
-                            Icon(
-                                if (callState.muteUserMic) Icons.Filled.MicOff else Icons.Filled.Mic,
-                                contentDescription = null,
-                                tint = if (callState.muteUserMic) Color(0xFF22C55E) else scheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = if (callState.muteUserMic) "Mic Muted" else "Mic Open",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (callState.muteUserMic) Color(0xFF22C55E) else scheme.onSurfaceVariant
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.MicOff,
+                                    contentDescription = null,
+                                    tint = Color(0xFF22C55E),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Mic Muted",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF22C55E)
+                                )
+                            }
                         }
                     }
                     Surface(
