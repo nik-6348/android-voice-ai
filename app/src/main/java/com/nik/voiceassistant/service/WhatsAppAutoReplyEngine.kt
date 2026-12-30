@@ -285,7 +285,7 @@ object WhatsAppAutoReplyEngine {
     private fun generateReplyText(context: Context, prompt: String): String? {
         val geminiKey = SecurePrefs.secret(context, SecurePrefs.GEMINI_API_KEY)
         if (!geminiKey.isNullOrBlank()) {
-            for (model in listOf("gemini-2.5-flash", "gemini-2.0-flash")) {
+            for (model in listOf("gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash")) {
                 val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
                 val body = JSONObject().put(
                     "contents",
@@ -297,7 +297,7 @@ object WhatsAppAutoReplyEngine {
                     )
                 ).put(
                     "generationConfig",
-                    JSONObject().put("temperature", 0.5).put("maxOutputTokens", 180)
+                    JSONObject().put("maxOutputTokens", 180)
                 )
                 val req = Request.Builder()
                     .url(url)

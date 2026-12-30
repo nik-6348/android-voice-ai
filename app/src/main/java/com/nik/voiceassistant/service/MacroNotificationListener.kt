@@ -90,15 +90,27 @@ class MacroNotificationListener : NotificationListenerService() {
             )
         if (looksLikeVoipCall) {
             val actions = notification.actions.orEmpty()
-            val answerAction = actions.firstOrNull { act ->
+            val extras = notification.extras
+            @Suppress("DEPRECATION")
+            val callStyleAnswer = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                extras?.getParcelable(Notification.EXTRA_ANSWER_INTENT) as? android.app.PendingIntent
+            } else null
+            @Suppress("DEPRECATION")
+            val callStyleDecline = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                (extras?.getParcelable(Notification.EXTRA_DECLINE_INTENT) as? android.app.PendingIntent)
+                    ?: (extras?.getParcelable(Notification.EXTRA_HANG_UP_INTENT) as? android.app.PendingIntent)
+            } else null
+            val actionAnswer = actions.firstOrNull { act ->
                 val t = act.title?.toString().orEmpty().lowercase()
                 t.contains("answer") || t.contains("accept") || t.contains("pick")
             }?.actionIntent
-            val endAction = actions.firstOrNull { act ->
+            val actionEnd = actions.firstOrNull { act ->
                 val t = act.title?.toString().orEmpty().lowercase()
                 t.contains("decline") || t.contains("reject") || t.contains("hang") ||
                     t.contains("end") || t.contains("dismiss")
             }?.actionIntent
+            val answerAction = callStyleAnswer ?: actionAnswer
+            val endAction = callStyleDecline ?: actionEnd
             val lowerText = text.lowercase()
             val isIncoming = answerAction != null ||
                 lowerText.contains("incoming") || lowerText.contains("ringing")
