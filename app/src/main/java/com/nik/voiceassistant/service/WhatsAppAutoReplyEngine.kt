@@ -283,6 +283,45 @@ object WhatsAppAutoReplyEngine {
     }
 
     private fun generateReplyText(context: Context, prompt: String): String? {
+        // 1. Prefer user's own LLM Gateway (default https://ai.nik6348.in/v1/chat/completions)
+        val gatewayKey = SecurePrefs.secret(context, SecurePrefs.LLM_API_KEY)
+        if (!gatewayKey.isNullOrBlank()) {
+            val prefs = context.getSharedPreferences("voice_assistant_settings", Context.MODE_PRIVATE)
+            val base = prefs.getString("llm_base_url", null)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?.trimEnd('/')
+                ?: "https://ai.nik6348.in"
+            val gwUrl = "${base.substringBefore("/v1/").trimEnd('/')}/v1/chat/completions"
+            val gwBody = JSONObject()
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+                .put("stream", false)
+            val gwReq = Request.Builder()
+                .url(gwUrl)
+                .header("Authorization", "Bearer ${gatewayKey.trim()}")
+                .post(gwBody.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val gwReply = runCatching {
+                http.newCall(gwReq).execute().use { res ->
+                    if (!res.isSuccessful) {
+                        Log.w(TAG, "Gateway $gwUrl HTTP ${res.code}")
+                        return@use null
+                    }
+                    JSONObject(res.body?.string().orEmpty())
+                        .optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content")
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                }
+            }.onFailure {
+                Log.w(TAG, "Gateway call failed: ${it.message}")
+            }.getOrNull()
+            if (gwReply != null) return gwReply
+        }
+
+        // 2. Fallback: Gemini REST API with current Flash model IDs
         val geminiKey = SecurePrefs.secret(context, SecurePrefs.GEMINI_API_KEY)
         if (!geminiKey.isNullOrBlank()) {
             for (model in listOf("gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash")) {
