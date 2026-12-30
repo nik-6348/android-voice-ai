@@ -165,7 +165,7 @@ object VoicePreviewPlayer {
                 }
 
                 if (root.has("setupComplete")) {
-                    val prompt = buildPrompt(lang, safeAssistant, safeOwner)
+                    val prompt = buildPrompt(lang, safeAssistant, safeOwner, voiceId)
                     val content = mapOf(
                         "clientContent" to mapOf(
                             "turns" to listOf(
@@ -453,20 +453,24 @@ object VoicePreviewPlayer {
         )
     }
 
-    private fun buildPrompt(lang: PreviewLang, assistantName: String, ownerName: String): String =
-        if (lang == PreviewLang.HI) {
+    private fun buildPrompt(lang: PreviewLang, assistantName: String, ownerName: String, voiceId: String): String {
+        val isFemale = VoicePersonaLogic.resolveGender(voiceId) == VoicePersonaLogic.VoiceGender.FEMALE
+        return if (lang == PreviewLang.HI) {
+            val verb = if (isFemale) "बोल रही हूँ" else "बोल रहा हूँ"
+            val helpVerb = if (isFemale) "सकती हूँ" else "सकता हूँ"
             if (ownerName.isNotBlank()) {
-                "नमस्ते, मैं $assistantName हूँ, $ownerName का असिस्टेंट। बताइए, मैं आपकी क्या मदद कर सकता हूँ?"
+                "हैलो, मैं $assistantName $verb। $ownerName अभी बिज़ी हैं, बताइए मैं आपकी क्या मदद कर $helpVerb?"
             } else {
-                "नमस्ते, मैं $assistantName हूँ। बताइए, मैं आपकी क्या मदद कर सकता हूँ?"
+                "हैलो, मैं $assistantName $verb। बताइए मैं आपकी क्या मदद कर $helpVerb?"
             }
         } else {
             if (ownerName.isNotBlank()) {
-                "Hello, I am $assistantName, $ownerName's assistant. How may I help you today?"
+                "Hey, $assistantName here on $ownerName's phone. How can I help you today?"
             } else {
-                "Hello, I am $assistantName, your assistant. How may I help you today?"
+                "Hey, $assistantName here. How can I help you today?"
             }
         }
+    }
 
     private fun cacheFileFor(
         context: Context,
@@ -476,7 +480,7 @@ object VoicePreviewPlayer {
         assistantName: String,
         ownerName: String
     ): File {
-        val raw = "v1|$model|$voiceId|${lang.code}|$assistantName|$ownerName"
+        val raw = "v2|$model|$voiceId|${lang.code}|$assistantName|$ownerName"
         val hash = MessageDigest.getInstance("SHA-256")
             .digest(raw.toByteArray(Charsets.UTF_8))
             .take(12)

@@ -60,6 +60,7 @@ class MainActivity : FragmentActivity() {
         }
         // Track incoming/outgoing calls for the floating "Send to Shiv" pill and Away Mode
         com.nik.voiceassistant.service.CallHandoffController.init(this)
+        handleDialIntent(intent)
 
         // Silently check GitHub Releases for a newer signed update once every 2h (auto-installs with 0 clicks when Shizuku is bound)
         lifecycleScope.launch(Dispatchers.IO) {
@@ -71,6 +72,21 @@ class MainActivity : FragmentActivity() {
             NikVoiceTheme {
                 VoiceAssistantScreen(viewModel = viewModel)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDialIntent(intent)
+    }
+
+    private fun handleDialIntent(intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action == Intent.ACTION_DIAL || action == Intent.ACTION_VIEW) {
+            val data = intent.data
+            val num = if (data?.scheme == "tel") data.schemeSpecificPart.orEmpty() else ""
+            viewModel.openDialerWithNumber(num)
         }
     }
 

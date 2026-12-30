@@ -40,7 +40,7 @@ object OutgoingAiCallLogic {
                 append(" Your clear mission on this call: \"$cleanPurpose\".")
             }
             append(" Do NOT say \"$cleanOwner missed your call\" or treat this as an incoming call.")
-            append(" Once the person answers and responds to your hello, introduce yourself briefly as $assistantName, $cleanOwner's AI assistant, clearly accomplish the mission above, confirm any answer/time/detail accurately, and wrap up politely with a clear goodbye when done.")
+            append(" Once they answer your hello, speak naturally (no old 'I am X's assistant' phrasing — just say '$assistantName here from $cleanOwner's phone'), accomplish the mission above, confirm any detail accurately, and wrap up warmly with a clear goodbye when done.")
         }
     }
 }

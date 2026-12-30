@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
+import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import androidx.core.content.ContextCompat
 import com.nik.voiceassistant.service.PhoneAgentService
@@ -27,7 +28,12 @@ object CallPlacer {
     )
 
     @SuppressLint("MissingPermission")
-    fun place(context: Context, number: String?, speaker: Boolean): Result {
+    fun place(
+        context: Context,
+        number: String?,
+        speaker: Boolean,
+        phoneAccountHandle: PhoneAccountHandle? = null
+    ): Result {
         if (number.isNullOrBlank()) {
             return Result(success = false, error = "Give a phone number (use find_contact for a name)")
         }
@@ -45,7 +51,12 @@ object CallPlacer {
         // TelecomManager.placeCall works cleanly even when triggered from background AlarmManager receivers
         val placedViaTelecom = runCatching {
             val tm = context.getSystemService(TelecomManager::class.java) ?: return@runCatching false
-            tm.placeCall(tel, Bundle())
+            val extras = Bundle().apply {
+                if (phoneAccountHandle != null) {
+                    putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, phoneAccountHandle)
+                }
+            }
+            tm.placeCall(tel, extras)
             true
         }.getOrDefault(false)
 

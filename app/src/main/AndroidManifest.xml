@@ -50,6 +50,8 @@
     <!-- The user's own numbers (SIMs), for "send it to me" (e.g. WhatsApp's "Message yourself" chat) -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
     <!-- Payment apps block payments while screen control is on: switch it off while they're open and
          back on after (service/PaymentGuard.kt). Both granted once over adb / Settings > Usage access. -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
@@ -120,13 +122,41 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/Theme.NikVoiceAssistant">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Required for Android ROLE_DIALER (Default Phone App) -->
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tel" />
+            </intent-filter>
         </activity>
+
+        <!-- Native Obsidian Glass In-Call UI when Shiv holds ROLE_DIALER -->
+        <activity
+            android:name=".telecom.ShivInCallActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.NikVoiceAssistant" />
 
         <!-- Assistant gesture (long-press power, corner swipe) when Nik's voice is the default digital assistant app -->
         <activity
@@ -190,6 +220,41 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- Native In-Call UI Service when Shiv is selected as Default Phone app (ROLE_DIALER) -->
+        <service
+            android:name=".telecom.ShivInCallService"
+            android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <meta-data
+                android:name="android.telecom.IN_CALL_SERVICE_UI"
+                android:value="true" />
+            <meta-data
+                android:name="android.telecom.IN_CALL_SERVICE_RINGING"
+                android:value="true" />
+            <intent-filter>
+                <action android:name="android.telecom.InCallService" />
+            </intent-filter>
+        </service>
+
+        <!-- Pre-ring intelligent Call Screening Service (ROLE_CALL_SCREENING) -->
+        <service
+            android:name=".telecom.ShivCallScreeningService"
+            android:exported="true"
+            android:permission="android.permission.BIND_SCREENING_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallScreeningService" />
+            </intent-filter>
+        </service>
+
+        <!-- Morning / Evening Shiv Daily Brief alarm receiver -->
+        <receiver
+            android:name=".service.DailyBriefReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.nik.voiceassistant.action.POST_DAILY_BRIEF" />
+            </intent-filter>
+        </receiver>
 
         <!-- Restore background listening on device boot or update -->
         <receiver

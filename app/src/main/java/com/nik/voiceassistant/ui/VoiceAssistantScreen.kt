@@ -22,15 +22,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Phone
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SystemUpdateAlt
-import androidx.compose.material.icons.outlined.Timeline
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,17 +61,17 @@ import com.nik.voiceassistant.updater.OtaUpdateManager
 import kotlinx.coroutines.launch
 import com.nik.voiceassistant.R
 import com.nik.voiceassistant.VoiceAssistantViewModel
-import com.nik.voiceassistant.ui.screens.ActivityTab
 import com.nik.voiceassistant.ui.screens.AssistantLiveTab
 import com.nik.voiceassistant.ui.screens.AutomationsTab
 import com.nik.voiceassistant.ui.screens.HistoryTab
 import com.nik.voiceassistant.ui.screens.SettingsTab
+import com.nik.voiceassistant.ui.screens.WorkspaceTab
 
 enum class NavTab(@StringRes val title: Int, val icon: ImageVector, val selectedIcon: ImageVector) {
     ASSISTANT(R.string.tab_assistant, Icons.Outlined.Mic, Icons.Filled.Mic),
+    PHONE(R.string.tab_phone, Icons.Outlined.Phone, Icons.Filled.Phone),
     AUTOMATIONS(R.string.tab_automations, Icons.Outlined.Bolt, Icons.Filled.Bolt),
     HISTORY(R.string.tab_history, Icons.Outlined.History, Icons.Filled.History),
-    ACTIVITY(R.string.tab_activity, Icons.Outlined.Timeline, Icons.Filled.Timeline),
     SETTINGS(R.string.tab_settings, Icons.Outlined.Settings, Icons.Filled.Settings)
 }
 
@@ -89,6 +90,13 @@ fun VoiceAssistantScreen(viewModel: VoiceAssistantViewModel) {
     val shizukuState by ShizukuCallBridge.state.collectAsState()
     val callState by com.nik.voiceassistant.service.CallHandoffController.state.collectAsState()
     val waEnabled by com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.masterEnabled.collectAsState()
+    val pendingDial by viewModel.pendingDialNumber.collectAsState()
+
+    LaunchedEffect(pendingDial) {
+        if (pendingDial != null) {
+            selectedTab = NavTab.PHONE
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -161,11 +169,15 @@ fun VoiceAssistantScreen(viewModel: VoiceAssistantViewModel) {
                             NavTab.ASSISTANT -> AssistantLiveTab(
                                 viewModel = viewModel,
                                 onNavigateToSettings = { selectedTab = NavTab.SETTINGS },
-                                onNavigateToAutomations = { selectedTab = NavTab.AUTOMATIONS }
+                                onNavigateToAutomations = { selectedTab = NavTab.AUTOMATIONS },
+                                onNavigateToPhone = { selectedTab = NavTab.PHONE }
+                            )
+                            NavTab.PHONE -> WorkspaceTab(
+                                viewModel = viewModel,
+                                onOpenSettings = { selectedTab = NavTab.SETTINGS }
                             )
                             NavTab.AUTOMATIONS -> AutomationsTab(viewModel)
                             NavTab.HISTORY -> HistoryTab(viewModel, onNavigateToAssistant = { selectedTab = NavTab.ASSISTANT })
-                            NavTab.ACTIVITY -> ActivityTab(viewModel)
                             NavTab.SETTINGS -> SettingsTab(
                                 viewModel = viewModel,
                                 onNavigateToAutomations = { selectedTab = NavTab.AUTOMATIONS }

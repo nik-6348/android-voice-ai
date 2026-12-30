@@ -11,6 +11,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.nik.voiceassistant.R
 import com.nik.voiceassistant.SecurePrefs
+import com.nik.voiceassistant.data.context.CalendarContextProvider
 import com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore
 import com.nik.voiceassistant.data.knowledge.KnowledgeLogic
 import com.nik.voiceassistant.data.knowledge.KnowledgeTrustTier
@@ -26,6 +27,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -71,7 +75,7 @@ object WhatsAppAutoReplyEngine {
         val messages: MutableList<String> = mutableListOf()
     )
 
-    private data class PendingDraft(
+    data class PendingDraft(
         val id: String,
         val notifId: Int,
         val notificationKey: String,
@@ -81,7 +85,8 @@ object WhatsAppAutoReplyEngine {
         val isGroup: Boolean,
         val incomingText: String,
         val replyText: String,
-        val ruleTitle: String
+        val ruleTitle: String,
+        val createdAtMs: Long = System.currentTimeMillis()
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -96,6 +101,8 @@ object WhatsAppAutoReplyEngine {
     private val chatHistory = ConcurrentHashMap<String, ArrayDeque<Pair<String, String>>>()
     private val recentSentByChat = ConcurrentHashMap<String, ArrayDeque<Pair<Long, String>>>()
     private val pendingDrafts = ConcurrentHashMap<String, PendingDraft>()
+    private val _pendingDraftsFlow = MutableStateFlow<List<PendingDraft>>(emptyList())
+    val pendingDraftsFlow: StateFlow<List<PendingDraft>> = _pendingDraftsFlow.asStateFlow()
     private val pendingBatches = ConcurrentHashMap<String, CoalescedBatch>()
     private val batchJobs = ConcurrentHashMap<String, Job>()
     private val chatBurstTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
@@ -262,6 +269,9 @@ object WhatsAppAutoReplyEngine {
                 limit = 3,
                 maxChars = 650
             )
+            val calContext = CalendarContextProvider.currentPromptContext(app)
+            val gender = runCatching { com.nik.voiceassistant.VoiceSession.get(app).effectiveVoiceGender() }
+                .getOrDefault(com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.FEMALE)
             val history = snapshotHistory(chatKey)
             val prompt = WhatsAppRuleLogic.buildReplyPrompt(
                 rule = ready.rule,
@@ -272,7 +282,9 @@ object WhatsAppAutoReplyEngine {
                 isGroup = ready.isGroup,
                 recentTurns = history,
                 latestMessage = Redactor.forModel(combinedIncoming),
-                knowledgeContext = kbContext
+                knowledgeContext = kbContext,
+                calendarContext = calContext,
+                voiceGender = gender
             )
             val reply = generateReplyText(app, prompt)?.trim()
                 ?.removeSurrounding("\"")
@@ -301,6 +313,7 @@ object WhatsAppAutoReplyEngine {
                     ruleTitle = ready.rule.title
                 )
                 pendingDrafts[draftId] = draft
+                syncDraftsFlow()
                 postDraftNotification(app, draft)
                 WhatsAppRuleStore.appendLog(
                     app,
@@ -333,8 +346,42 @@ object WhatsAppAutoReplyEngine {
         }
     }
 
+    private fun syncDraftsFlow() {
+        _pendingDraftsFlow.value = pendingDrafts.values.sortedByDescending { it.createdAtMs }
+    }
+
+    fun sendEditedDraft(context: Context, draftId: String, editedReply: String): Boolean {
+        val draft = pendingDrafts.remove(draftId) ?: return false
+        syncDraftsFlow()
+        runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(draft.notifId) }
+        val finalReply = editedReply.trim().ifBlank { draft.replyText }
+        val chatKey = "${draft.packageName}:${draft.chatTitle.lowercase()}"
+        scope.launch {
+            dispatchReplyAndRecord(
+                context = context.applicationContext,
+                notificationKey = draft.notificationKey,
+                chatKey = chatKey,
+                packageName = draft.packageName,
+                chatTitle = draft.chatTitle,
+                senderName = draft.senderName,
+                isGroup = draft.isGroup,
+                incomingText = draft.incomingText,
+                replyText = finalReply,
+                ruleTitle = draft.ruleTitle
+            )
+        }
+        return true
+    }
+
+    fun discardDraft(context: Context, draftId: String) {
+        val draft = pendingDrafts.remove(draftId) ?: return
+        syncDraftsFlow()
+        runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(draft.notifId) }
+    }
+
     internal fun handleDraftAction(context: Context, action: String, draftId: String) {
         val draft = pendingDrafts.remove(draftId) ?: return
+        syncDraftsFlow()
         runCatching {
             context.getSystemService(NotificationManager::class.java)?.cancel(draft.notifId)
         }

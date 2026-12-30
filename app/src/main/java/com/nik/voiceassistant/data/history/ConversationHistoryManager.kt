@@ -3,11 +3,21 @@ package com.nik.voiceassistant.data.history
 import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import com.nik.voiceassistant.TranscriptItem
 import com.nik.voiceassistant.security.EncryptedFileVault
 import com.nik.voiceassistant.security.Redactor
 import java.io.File
 import java.util.UUID
+
+data class ConversationSessionMeta(
+    val id: String,
+    val title: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val messageCount: Int,
+    val preview: String = ""
+)
 
 data class ConversationSession(
     val id: String = UUID.randomUUID().toString(),
@@ -26,9 +36,11 @@ data class ConversationSession(
 object ConversationHistoryManager {
     private const val TAG = "HistoryManager"
     private const val DIR_NAME = "conversation_history"
+    private const val INDEX_FILE = "index.json.enc"
     // Oldest lines of a very long conversation are dropped from its file
     const val MAX_MESSAGES = 1000
     private val gson = Gson()
+    @Volatile private var cachedMeta: List<ConversationSessionMeta>? = null
 
     private fun getHistoryDir(context: Context): File {
         val dir = File(context.filesDir, DIR_NAME)
@@ -39,7 +51,7 @@ object ConversationHistoryManager {
     @Synchronized
     fun getAllSessions(context: Context): List<ConversationSession> {
         val files = getHistoryDir(context).listFiles { _, name ->
-            name.endsWith(".json.enc") || name.endsWith(".json")
+            name != INDEX_FILE && (name.endsWith(".json.enc") || name.endsWith(".json"))
         }.orEmpty()
         val byId = linkedMapOf<String, ConversationSession>()
         for (file in files.sortedByDescending { it.name.endsWith(".json.enc") }) {
@@ -114,8 +126,53 @@ object ConversationHistoryManager {
                     tmp.delete()
                 }
             }
+            if (trimmed.messages.any { it.sender == "user" || it.sender == "assistant" }) {
+                val cur = getAllMetadata(context)
+                val updated = (listOf(trimmed.toMeta()) + cur.filterNot { it.id == trimmed.id })
+                    .sortedByDescending { it.updatedAt }
+                persistIndex(context, updated)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to save session ${session.id}: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun ConversationSession.toMeta(): ConversationSessionMeta {
+        val previewMsg = messages.lastOrNull { it.sender == "user" || it.sender == "assistant" }?.text.orEmpty()
+        return ConversationSessionMeta(
+            id = id,
+            title = title,
+            createdAt = createdAt,
+            updatedAt = updatedAt,
+            messageCount = messages.size,
+            preview = previewMsg.take(120)
+        )
+    }
+
+    @Synchronized
+    fun getAllMetadata(context: Context): List<ConversationSessionMeta> {
+        cachedMeta?.let { return it }
+        val indexFile = File(getHistoryDir(context), INDEX_FILE)
+        if (indexFile.exists()) {
+            val loaded = runCatching {
+                val txt = EncryptedFileVault.readText(context, indexFile) ?: return@runCatching null
+                val type = object : TypeToken<List<ConversationSessionMeta>>() {}.type
+                gson.fromJson<List<ConversationSessionMeta>>(txt, type)
+            }.getOrNull()
+            if (loaded != null) {
+                cachedMeta = loaded
+                return loaded
+            }
+        }
+        val rebuilt = getAllSessions(context).map { it.toMeta() }
+        persistIndex(context, rebuilt)
+        return rebuilt
+    }
+
+    private fun persistIndex(context: Context, list: List<ConversationSessionMeta>) {
+        cachedMeta = list
+        runCatching {
+            EncryptedFileVault.writeEncryptedText(context, File(getHistoryDir(context), INDEX_FILE), gson.toJson(list))
         }
     }
 
@@ -134,12 +191,14 @@ object ConversationHistoryManager {
         val dir = getHistoryDir(context)
         val enc = File(dir, "$id.json.enc").delete()
         val leg = File(dir, "$id.json").delete()
+        persistIndex(context, getAllMetadata(context).filterNot { it.id == id })
         return enc || leg
     }
 
     @Synchronized
     fun clearAll(context: Context) {
         getHistoryDir(context).listFiles()?.forEach { it.delete() }
+        cachedMeta = emptyList()
     }
 
     /** Deletes conversations not touched for this many days (0 = keep all), and stray temp files. */
@@ -149,9 +208,15 @@ object ConversationHistoryManager {
         dir.listFiles { _, name -> name.endsWith(".tmp") }?.forEach { it.delete() }
         if (days <= 0) return
         val cutoff = System.currentTimeMillis() - days * 24L * 60L * 60L * 1000
-        dir.listFiles { _, name -> name.endsWith(".json.enc") || name.endsWith(".json") }
+        var removed = false
+        dir.listFiles { _, name -> name != INDEX_FILE && (name.endsWith(".json.enc") || name.endsWith(".json")) }
             ?.filter { it.lastModified() < cutoff }
-            ?.forEach { it.delete() }
+            ?.forEach {
+                if (it.delete()) removed = true
+            }
+        if (removed) {
+            persistIndex(context, getAllSessions(context).map { it.toMeta() })
+        }
     }
 
     fun createSession(initialTitle: String = "New Conversation"): ConversationSession =

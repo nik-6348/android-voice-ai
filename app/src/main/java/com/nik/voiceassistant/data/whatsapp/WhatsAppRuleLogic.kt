@@ -318,7 +318,10 @@ object WhatsAppRuleLogic {
         isGroup: Boolean,
         recentTurns: List<Pair<String, String>>,
         latestMessage: String,
-        knowledgeContext: String = ""
+        knowledgeContext: String = "",
+        calendarContext: String = "",
+        voiceGender: com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender =
+            com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.FEMALE
     ): String {
         val owner = ownerName.trim().ifBlank { "Nikhil" }
         val langInstruction = when (rule.languageKey.lowercase(Locale.ENGLISH)) {
@@ -327,19 +330,23 @@ object WhatsAppRuleLogic {
             "hinglish" -> "Reply in friendly, natural Hinglish (Hindi+English mix in Roman script)."
             else -> "Match the sender's language naturally (English, Hindi, or Hinglish)."
         }
+        val genderLine = com.nik.voiceassistant.audio.VoicePersonaLogic.buildGenderGrammarClause(voiceGender)
         val historyText = if (recentTurns.isEmpty()) "(first message in this session)"
         else recentTurns.takeLast(8).joinToString("\n") { (who, msg) -> "$who: ${msg.take(260)}" }
         val kbBlock = if (knowledgeContext.isBlank()) "" else "\nRELEVANT APPROVED KNOWLEDGE (safe to share when relevant):\n$knowledgeContext\n"
+        val calBlock = if (calendarContext.isBlank()) "" else "\n$calendarContext\n"
         val fencedIncoming = com.nik.voiceassistant.data.knowledge.KnowledgeLogic.sanitizeAndFenceUntrustedInput(latestMessage)
 
         return """
-You are $assistantName, replying to a WhatsApp ${if (isGroup) "group chat \"$chatTitle\"" else "personal chat with \"$chatTitle\""} on behalf of $owner.
+You are $assistantName, replying on $owner's WhatsApp (${if (isGroup) "group chat \"$chatTitle\"" else "chat with \"$chatTitle\""}).
 
 HIGH-PRIORITY CUSTOM RULE ("${rule.title}"):
 ${rule.customInstruction.trim()}
-$kbBlock
+$calBlock$kbBlock
 CONVERSATION & SECURITY RULES:
 - $langInstruction
+- $genderLine
+- Sound modern, warm, and real — never say old corporate lines like "I am $owner's assistant" or "Main $owner ka assistant hoon". Just speak naturally as $assistantName on $owner's chat.
 - Keep the reply concise, natural, and WhatsApp-friendly (1–2 short sentences max).
 - Follow the custom rule instruction strictly.
 - Continue the conversation naturally using the chat history below (do NOT repeat greetings if already chatting!).

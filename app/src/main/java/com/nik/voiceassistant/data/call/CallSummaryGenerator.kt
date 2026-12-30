@@ -1,0 +1,190 @@
+package com.nik.voiceassistant.data.call
+
+import com.google.gson.JsonParser
+import com.nik.voiceassistant.TranscriptItem
+
+/**
+ * Pure JVM post-call summary & entity extraction helper extracted from VoiceSession.
+ * Handles AI JSON prompt construction/parsing, local keyword-based fallback summaries,
+ * and clickable/highlightable entity detection (dates/times, money amounts, phone numbers, risks).
+ */
+object CallSummaryGenerator {
+
+    data class ParsedCallSummary(
+        val summary: String,
+        val category: String,
+        val tags: List<String>,
+        val actionItems: List<CallActionItem>
+    )
+
+    enum class EntityType {
+        AMOUNT,
+        DATE_TIME,
+        PHONE,
+        RISK
+    }
+
+    data class EntitySpan(
+        val start: Int,
+        val endExclusive: Int,
+        val value: String,
+        val type: EntityType
+    )
+
+    private val AMOUNT_REGEX = Regex(
+        """(?i)(?:₹|rs\.?|inr|\$|usd|eur)\s*\d[\d,]*(?:\.\d{1,2})?|\b\d[\d,]*(?:\.\d{1,2})?\s*(?:rupees|rs|inr|lakhs?|crores?|dollars)\b"""
+    )
+    private val DATE_TIME_REGEX = Regex(
+        """(?i)\b(?:today|tomorrow|yesterday|aaj|kal|parso|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm)|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\b"""
+    )
+    private val PHONE_REGEX = Regex("""(?:\+?\d[\d\s-]{8,14}\d)""")
+    private val RISK_REGEX = Regex("""(?i)\b(?:otp|pin|cvv|kyc|password|passcode|urgent|blocked|suspend(?:ed)?|police|arrest|penalty|verify immediately)\b""")
+
+    fun buildAiSummaryPrompt(
+        callerLabel: String,
+        callerNumber: String?,
+        isIncoming: Boolean,
+        durationSec: Int,
+        transcript: List<TranscriptItem>
+    ): String {
+        val convo = transcript.joinToString("\n") { item ->
+            val who = if (item.sender == "user") "Caller" else "Shiv"
+            "$who: ${item.text}"
+        }.take(6000)
+        val dir = if (isIncoming) "Incoming" else "Outgoing"
+        val numberPart = if (!callerNumber.isNullOrBlank()) " ($callerNumber)" else ""
+        return """
+            Analyze this phone call handled by an AI assistant and return ONLY valid JSON with no markdown fences:
+            {
+              "summary": "Concise 2-3 sentence summary of why they called, key info, and outcome.",
+              "category": "Exactly one of: Work, Personal, Delivery, Bank / Finance, Spam, Support, Urgent, Follow-up, General",
+              "tags": ["2 to 4 short tags (1-2 words each)"],
+              "action_items": ["Specific follow-up tasks or callbacks for the owner, or empty array if none"]
+            }
+
+            Call: $dir call with $callerLabel$numberPart (${durationSec}s)
+            Transcript:
+            $convo
+        """.trimIndent()
+    }
+
+    fun parseAiSummaryJson(raw: String): ParsedCallSummary? {
+        return try {
+            val cleaned = raw
+                .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s*```$"), "")
+                .trim()
+            val start = cleaned.indexOf('{')
+            val end = cleaned.lastIndexOf('}')
+            if (start < 0 || end <= start) return null
+            val obj = JsonParser.parseString(cleaned.substring(start, end + 1)).asJsonObject
+            val summary = obj.get("summary")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val category = obj.get("category")?.takeIf { !it.isJsonNull }?.asString?.trim()?.ifBlank { "General" } ?: "General"
+            val tagsArr = obj.getAsJsonArray("tags")
+            val tags = buildList {
+                if (tagsArr != null) {
+                    for (el in tagsArr) {
+                        val t = el?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                        if (t.isNotEmpty() && size < 5) add(t)
+                    }
+                }
+            }
+            val itemsArr = obj.getAsJsonArray("action_items")
+            val actionItems = buildList {
+                if (itemsArr != null) {
+                    for (el in itemsArr) {
+                        val txt = el?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                        if (txt.isNotEmpty() && size < 8) add(CallActionItem(text = txt))
+                    }
+                }
+            }
+            if (summary.isBlank() && tags.isEmpty() && actionItems.isEmpty()) null
+            else ParsedCallSummary(summary, category, tags, actionItems)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun buildLocalFallbackSummary(
+        callerLabel: String,
+        transcript: List<TranscriptItem>
+    ): ParsedCallSummary {
+        if (transcript.isEmpty()) {
+            return ParsedCallSummary(
+                summary = "Shiv connected to the call with $callerLabel, but no conversation was captured.",
+                category = "General",
+                tags = listOf("Brief"),
+                actionItems = emptyList()
+            )
+        }
+        val combined = transcript.joinToString(" ") { it.text }.lowercase()
+        val category = when {
+            Regex("otp|bank|kyc|card|upi|loan|account|cvv").containsMatchIn(combined) -> "Bank / Finance"
+            Regex("delivery|order|courier|parcel|swiggy|zomato|amazon|flipkart|otp.*deliver|gate").containsMatchIn(combined) -> "Delivery"
+            Regex("urgent|emergency|asap|immediately|important").containsMatchIn(combined) -> "Urgent"
+            Regex("meeting|office|project|client|deadline|work|interview").containsMatchIn(combined) -> "Work"
+            Regex("offer|credit card offer|spam|insurance|loan offer|telemarketer").containsMatchIn(combined) -> "Spam"
+            Regex("support|service|ticket|complaint|issue|help").containsMatchIn(combined) -> "Support"
+            Regex("call back|callback|later|message").containsMatchIn(combined) -> "Follow-up"
+            else -> "General"
+        }
+        val tags = buildList {
+            add(category)
+            if (Regex("call back|callback|wapas call|baad mein").containsMatchIn(combined)) add("Callback")
+            if (Regex("urgent|important|asap").containsMatchIn(combined)) add("Urgent")
+            if (Regex("message|bata dena|bata dunga|note").containsMatchIn(combined)) add("Message")
+        }.distinct().take(4)
+
+        val callerLines = transcript.filter { it.sender == "user" }.map { it.text.trim() }.filter { it.isNotEmpty() }
+        val summary = if (callerLines.isNotEmpty()) {
+            "Call with $callerLabel. Caller said: \"${callerLines.take(2).joinToString(" / ").take(220)}\""
+        } else {
+            "Call with $callerLabel (${transcript.size} turns recorded)."
+        }
+
+        val actionItems = buildList {
+            if (Regex("call back|callback|return.*call|call.*later").containsMatchIn(combined)) {
+                add(CallActionItem(text = "Call back $callerLabel"))
+            }
+            if (Regex("message|bata dena|pass.*message").containsMatchIn(combined)) {
+                add(CallActionItem(text = "Review message from $callerLabel"))
+            }
+        }
+        return ParsedCallSummary(summary, category, tags, actionItems)
+    }
+
+    /**
+     * Finds non-overlapping highlights in summaries/transcripts for Dates/Times, Money Amounts,
+     * Phone Numbers, and Risk Warnings (OTP/KYC/Pin/Urgent scam cues).
+     */
+    fun extractEntities(text: String): List<EntitySpan> {
+        if (text.isBlank()) return emptyList()
+        val raw = mutableListOf<EntitySpan>()
+        RISK_REGEX.findAll(text).forEach { m ->
+            raw.add(EntitySpan(m.range.first, m.range.last + 1, m.value, EntityType.RISK))
+        }
+        AMOUNT_REGEX.findAll(text).forEach { m ->
+            raw.add(EntitySpan(m.range.first, m.range.last + 1, m.value, EntityType.AMOUNT))
+        }
+        PHONE_REGEX.findAll(text).forEach { m ->
+            val digits = m.value.count { it.isDigit() }
+            if (digits in 9..14) {
+                raw.add(EntitySpan(m.range.first, m.range.last + 1, m.value, EntityType.PHONE))
+            }
+        }
+        DATE_TIME_REGEX.findAll(text).forEach { m ->
+            raw.add(EntitySpan(m.range.first, m.range.last + 1, m.value, EntityType.DATE_TIME))
+        }
+        if (raw.isEmpty()) return emptyList()
+
+        val sorted = raw.sortedWith(compareBy<EntitySpan> { it.start }.thenByDescending { it.endExclusive - it.start })
+        val merged = mutableListOf<EntitySpan>()
+        for (span in sorted) {
+            val overlaps = merged.any { existing ->
+                span.start < existing.endExclusive && span.endExclusive > existing.start
+            }
+            if (!overlaps) merged.add(span)
+        }
+        return merged
+    }
+}

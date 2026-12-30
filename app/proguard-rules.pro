@@ -11,6 +11,7 @@
 -keep class com.nik.voiceassistant.data.call.** { *; }
 -keep class com.nik.voiceassistant.data.whatsapp.** { *; }
 -keep class com.nik.voiceassistant.data.knowledge.** { *; }
+-keep class com.nik.voiceassistant.data.dialer.** { *; }
 -keep class com.nik.voiceassistant.data.history.** { *; }
 -keep class com.nik.voiceassistant.data.macro.** { *; }
 -keep class com.nik.voiceassistant.tools.ToolCallResponse { *; }

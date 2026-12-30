@@ -2,8 +2,10 @@ package com.nik.voiceassistant.ui
 
 import android.content.Intent
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
+import java.net.URLEncoder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
@@ -64,19 +66,24 @@ import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.TaskAlt
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -734,6 +741,10 @@ private fun PostCallSummaryScreen(
         val dateText = remember(record.endedAt) {
             SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(record.endedAt))
         }
+        var callbackActionText by remember { mutableStateOf<String?>(null) }
+        var callbackMinutes by remember { mutableIntStateOf(30) }
+        var waFollowUpActionText by remember { mutableStateOf<String?>(null) }
+        var waFollowUpMessage by remember { mutableStateOf("") }
 
         LazyColumn(
             modifier = Modifier
@@ -897,9 +908,9 @@ private fun PostCallSummaryScreen(
                         }
                         Text(
                             text = when {
-                                record.isGenerating -> "Analyzing call transcript with AI…"
-                                record.summary.isNotBlank() -> record.summary
-                                else -> "No summary generated for this call."
+                                record.isGenerating -> androidx.compose.ui.text.AnnotatedString("Analyzing call transcript with AI…")
+                                record.summary.isNotBlank() -> com.nik.voiceassistant.ui.components.highlightEntities(record.summary)
+                                else -> androidx.compose.ui.text.AnnotatedString("No summary generated for this call.")
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             lineHeight = 21.sp,
@@ -963,9 +974,39 @@ private fun PostCallSummaryScreen(
                                             contentDescription = null,
                                             tint = scheme.tertiary,
                                             modifier = Modifier
-                                                .padding(end = 8.dp)
+                                                .padding(end = 4.dp)
                                                 .size(16.dp)
                                         )
+                                    }
+                                    if (!record.callerNumber.isNullOrBlank()) {
+                                        IconButton(
+                                            onClick = {
+                                                callbackActionText = item.text
+                                                callbackMinutes = 30
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.Schedule,
+                                                contentDescription = "Schedule Callback",
+                                                tint = scheme.primary,
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                waFollowUpActionText = item.text
+                                                waFollowUpMessage = "Hi ${record.callerLabel}, following up on our call: ${item.text}"
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.AutoMirrored.Filled.Send,
+                                                contentDescription = "WhatsApp Follow-up",
+                                                tint = Color(0xFF22C55E),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1020,6 +1061,88 @@ private fun PostCallSummaryScreen(
                     ChatBubble(line)
                 }
             }
+        }
+
+        // 1-Tap Schedule Callback Dialog
+        callbackActionText?.let { task ->
+            val num = record.callerNumber.orEmpty()
+            AlertDialog(
+                onDismissRequest = { callbackActionText = null },
+                title = { Text("Schedule AI Callback") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Call ${record.callerLabel} ($num) with goal:\n\"$task\"",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(15 to "15m", 30 to "30m", 60 to "1h", 180 to "3h").forEach { (mins, label) ->
+                                FilterChip(
+                                    selected = callbackMinutes == mins,
+                                    onClick = { callbackMinutes = mins },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val targetMs = System.currentTimeMillis() + callbackMinutes * 60_000L
+                        val saved = com.nik.voiceassistant.data.call.CallAutomationStore.upsertScheduledCall(
+                            context,
+                            com.nik.voiceassistant.data.call.ScheduledOutgoingCall(
+                                contactName = record.callerLabel,
+                                phoneNumber = num,
+                                customInstruction = task,
+                                triggerAtMs = targetMs,
+                                enabled = true
+                            )
+                        )
+                        com.nik.voiceassistant.service.CallAutomationScheduler.scheduleOne(context, saved)
+                        callbackActionText = null
+                        Toast.makeText(context, "Callback armed in $callbackMinutes min", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Text("Arm Callback")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { callbackActionText = null }) { Text("Cancel") }
+                }
+            )
+        }
+
+        // 1-Tap WhatsApp Follow-up Composer
+        waFollowUpActionText?.let {
+            val digits = record.callerNumber.orEmpty().filter { c -> c.isDigit() }
+            AlertDialog(
+                onDismissRequest = { waFollowUpActionText = null },
+                title = { Text("WhatsApp Follow-up") },
+                text = {
+                    OutlinedTextField(
+                        value = waFollowUpMessage,
+                        onValueChange = { waFollowUpMessage = it },
+                        label = { Text("Message to ${record.callerLabel}") },
+                        minLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val encoded = runCatching { URLEncoder.encode(waFollowUpMessage, "UTF-8") }.getOrDefault(waFollowUpMessage)
+                        val url = if (digits.isNotBlank()) "https://wa.me/$digits?text=$encoded" else "https://wa.me/?text=$encoded"
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
+                        waFollowUpActionText = null
+                    }) {
+                        Text("Open WhatsApp")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { waFollowUpActionText = null }) { Text("Cancel") }
+                }
+            )
         }
     }
 }
@@ -1267,7 +1390,7 @@ private fun ChatBubble(item: TranscriptItem) {
                     )
                 }
                 Text(
-                    text = item.text,
+                    text = com.nik.voiceassistant.ui.components.highlightEntities(item.text),
                     style = MaterialTheme.typography.bodyMedium,
                     lineHeight = 20.sp,
                     color = if (isCaller) scheme.onSurface else scheme.onPrimaryContainer

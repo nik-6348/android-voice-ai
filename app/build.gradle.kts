@@ -172,6 +172,8 @@ dependencies {
     implementation(libs.androidx.security.crypto)
     // Hardware biometric / device credential gate for sensitive data & actions
     implementation(libs.androidx.biometric)
+    // Background WorkManager sync (silent OTA checks, daily brief checks, retention pruning)
+    implementation(libs.androidx.work.runtime.ktx)
 
     // Shizuku: non-root ADB shell (UID 2000) bridge for testing in-call audio injection/capture
     implementation(libs.shizuku.api)

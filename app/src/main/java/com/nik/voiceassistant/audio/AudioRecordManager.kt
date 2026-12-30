@@ -63,6 +63,7 @@ class AudioRecordManager(
     private var noiseFloor = 0.0
     private var openUntil = 0L
     private var previousChunk: ByteArray? = null
+    private val ringPool = PcmRingPool(CHUNK_SIZE_BYTES, slotCount = 48)
     private var activeSource: Int = MediaRecorder.AudioSource.VOICE_RECOGNITION
     private var silenceReported = false
     @Volatile private var inCallCouplingMode = false
@@ -170,10 +171,10 @@ class AudioRecordManager(
                 while (isActive && isRecording.get()) {
                     val bytesRead = record.read(audioBuffer, 0, CHUNK_SIZE_BYTES)
                     if (bytesRead > 0) {
-                        val rawCopy = audioBuffer.copyOf(bytesRead)
+                        val rawCopy = ringPool.copyChunk(audioBuffer, 0, bytesRead)
                         val rawLevel = calculateRms(rawCopy, bytesRead)
                         if (rawLevel > 0f) nonZeroSeen = true
-                        val chunkCopy = if (inCallCoupling) applyGain(rawCopy, IN_CALL_GAIN) else rawCopy
+                        val chunkCopy = if (inCallCoupling) applyGainInPlace(rawCopy, bytesRead, IN_CALL_GAIN) else rawCopy
                         val level = if (inCallCoupling) calculateRms(chunkCopy, bytesRead) else rawLevel
                         if (inCallCoupling) {
                             val peak = calculatePeak(rawCopy, bytesRead)
@@ -312,14 +313,14 @@ class AudioRecordManager(
         return when {
             now < openUntil && !wasOpen && previous != null -> listOf(previous, chunk)
             now < openUntil -> listOf(chunk)
-            else -> listOf(ByteArray(chunk.size))
+            else -> listOf(if (chunk.size == CHUNK_SIZE_BYTES) ringPool.silenceFrame() else ByteArray(chunk.size))
         }
     }
 
-    private fun applyGain(pcm: ByteArray, gain: Float): ByteArray {
-        val out = ByteArray(pcm.size)
+    private fun applyGainInPlace(pcm: ByteArray, length: Int, gain: Float): ByteArray {
+        val out = ringPool.nextSlot().let { if (length == it.size) it else ByteArray(length) }
         var i = 0
-        while (i + 1 < pcm.size) {
+        while (i + 1 < length) {
             val s = ((pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)).toShort()
             val scaled = (s * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             out[i] = (scaled and 0xFF).toByte()

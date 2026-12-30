@@ -42,9 +42,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -130,7 +133,8 @@ private enum class Phase(val orb: OrbMode) {
 fun AssistantLiveTab(
     viewModel: VoiceAssistantViewModel,
     onNavigateToSettings: () -> Unit,
-    onNavigateToAutomations: () -> Unit = {}
+    onNavigateToAutomations: () -> Unit = {},
+    onNavigateToPhone: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val connectionStatus by viewModel.connectionStatus.collectAsState()
@@ -231,7 +235,8 @@ fun AssistantLiveTab(
                     onOrbClick = onMainButton,
                     onSuggestion = { viewModel.sendText(it) },
                     onNavigateToSettings = onNavigateToSettings,
-                    onNavigateToAutomations = onNavigateToAutomations
+                    onNavigateToAutomations = onNavigateToAutomations,
+                    onNavigateToPhone = onNavigateToPhone
                 )
             } else {
                 Column(Modifier.fillMaxSize()) {
@@ -409,12 +414,15 @@ private fun Hero(
     onOrbClick: () -> Unit,
     onSuggestion: (String) -> Unit,
     onNavigateToSettings: () -> Unit = {},
-    onNavigateToAutomations: () -> Unit = {}
+    onNavigateToAutomations: () -> Unit = {},
+    onNavigateToPhone: () -> Unit = {}
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     val context = LocalContext.current
     val shizukuState by com.nik.voiceassistant.shizuku.ShizukuCallBridge.state.collectAsState()
     val callState by com.nik.voiceassistant.service.CallHandoffController.state.collectAsState()
     val waEnabled by com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.masterEnabled.collectAsState()
+    val hasCalendar = remember { com.nik.voiceassistant.data.context.CalendarContextProvider.hasPermission(context) }
+    val isDialer = remember { com.nik.voiceassistant.telecom.TelecomRoleHelper.isDefaultDialer(context) }
     val scheme = MaterialTheme.colorScheme
     val ext = com.nik.voiceassistant.ui.theme.NikTheme.extended
 
@@ -453,6 +461,22 @@ private fun Hero(
                     active = waEnabled,
                     activeColor = scheme.tertiary,
                     onClick = onNavigateToAutomations
+                )
+            }
+            item {
+                ReadinessPill(
+                    label = if (isDialer) "Default Phone" else "Phone Hub",
+                    active = isDialer,
+                    activeColor = scheme.primary,
+                    onClick = onNavigateToPhone
+                )
+            }
+            item {
+                ReadinessPill(
+                    label = if (hasCalendar) "Calendar Sync" else "Calendar Off",
+                    active = hasCalendar,
+                    activeColor = scheme.primary,
+                    onClick = onNavigateToPhone
                 )
             }
             item {
@@ -596,10 +620,11 @@ private fun CompactStatus(
     }
 }
 
-/** The chat: bubbles for the user and the assistant, small rows for actions and system notes. */
+/** The chat: bubbles for the user and the assistant, with anchored auto-scroll & jump-to-bottom pill. */
 @Composable
 private fun Transcript(transcripts: List<TranscriptItem>, assistantName: String, modifier: Modifier) {
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val keys = remember(transcripts) { transcriptKeys(transcripts) }
     val lastKey = keys.lastOrNull()
     val lastLength = transcripts.lastOrNull()?.safeText?.length ?: 0
@@ -607,29 +632,74 @@ private fun Transcript(transcripts: List<TranscriptItem>, assistantName: String,
     // Follow the newest words unless the user scrolled up to read
     var follow by remember { mutableStateOf(true) }
     LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }.filter { !it }.collect { follow = !listState.canScrollForward }
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .collect { (scrolling, canScrollDown) ->
+                if (!scrolling) follow = !canScrollDown
+                else if (canScrollDown) follow = false
+            }
     }
     val following by rememberUpdatedState(follow)
-    // Keyed on the last item (the list is capped, so its size stops changing) ...
     LaunchedEffect(lastKey) {
-        if (keys.isNotEmpty()) {
+        if (following && keys.isNotEmpty()) {
             listState.animateScrollToItem(keys.size - 1)
             listState.scrollBy(100_000f)
         }
     }
-    // ... and on a reply that grows in place
     LaunchedEffect(lastLength) {
         if (following && keys.isNotEmpty()) listState.scrollBy(100_000f)
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = Spacing.m, vertical = Spacing.s),
-        verticalArrangement = Arrangement.spacedBy(Spacing.s)
-    ) {
-        itemsIndexed(transcripts, key = { i, _ -> keys.getOrElse(i) { "pos-$i" } }) { _, item ->
-            TranscriptBubble(item, assistantName)
+    Box(modifier = modifier.fillMaxWidth()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = Spacing.m, vertical = Spacing.s),
+            verticalArrangement = Arrangement.spacedBy(Spacing.s)
+        ) {
+            itemsIndexed(transcripts, key = { i, _ -> keys.getOrElse(i) { "pos-$i" } }) { _, item ->
+                TranscriptBubble(item, assistantName)
+            }
+        }
+
+        androidx.compose.animation.AnimatedVisibility(
+            visible = !follow && listState.canScrollForward,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = Spacing.s)
+        ) {
+            Surface(
+                onClick = {
+                    follow = true
+                    if (keys.isNotEmpty()) {
+                        scope.launch {
+                            listState.animateScrollToItem(keys.size - 1)
+                            listState.scrollBy(100_000f)
+                        }
+                    }
+                },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                tonalElevation = 4.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        "New messages",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
         }
     }
 }
@@ -662,7 +732,11 @@ fun TranscriptBubble(item: TranscriptItem, assistantName: String) {
                     shape = RoundedCornerShape(4.dp, 20.dp, 20.dp, 20.dp),
                     modifier = Modifier.widthIn(max = 320.dp).semantics(mergeDescendants = true) { contentDescription = label }
                 ) {
-                    Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = Spacing.m, vertical = 10.dp))
+                    Text(
+                        com.nik.voiceassistant.ui.components.highlightEntities(text),
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.padding(horizontal = Spacing.m, vertical = 10.dp)
+                    )
                 }
             }
         }

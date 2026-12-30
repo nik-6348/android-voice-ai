@@ -46,6 +46,17 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
     private val _voiceFilter = MutableStateFlow("named")
     val voiceFilter: StateFlow<String> = _voiceFilter.asStateFlow()
 
+    private val _pendingDialNumber = MutableStateFlow<String?>(null)
+    val pendingDialNumber: StateFlow<String?> = _pendingDialNumber.asStateFlow()
+
+    fun openDialerWithNumber(number: String) {
+        _pendingDialNumber.value = number
+    }
+
+    fun consumeDialNumber() {
+        _pendingDialNumber.value = null
+    }
+
     /** Reads the Live models this Gemini key (or gateway) can use at runtime; returns false if that failed. */
     fun refreshLiveModels(onDone: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
@@ -77,6 +88,8 @@ class VoiceAssistantViewModel(application: Application) : AndroidViewModel(appli
 
     val selectedModel: StateFlow<String> = session.selectedModel
     val selectedVoice: StateFlow<String> = session.selectedVoice
+    val voiceGenderOverride: StateFlow<String> = session.voiceGenderOverride
+    fun setVoiceGenderOverride(key: String) = session.setVoiceGenderOverride(key)
     val isSearchEnabled: StateFlow<Boolean> = session.isSearchEnabled
     val thinkingMode: StateFlow<String> = session.thinkingMode
     val toolsEnabled: StateFlow<Boolean> = session.toolsEnabled

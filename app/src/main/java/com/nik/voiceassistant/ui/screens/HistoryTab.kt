@@ -25,21 +25,27 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -89,6 +95,7 @@ private fun ConversationSession.safeTitle(fallback: String) = safeString(title).
 private fun ConversationSession.safeMessages(): List<TranscriptItem> = safeList(messages)
 private fun ConversationSession.safeId() = safeString(id)
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun HistoryTab(
     viewModel: VoiceAssistantViewModel,
@@ -97,6 +104,7 @@ fun HistoryTab(
     val historySessions by viewModel.historySessions.collectAsState()
     val currentSessionId by viewModel.currentSessionId.collectAsState()
     val assistantName by viewModel.assistantName.collectAsState()
+    var activeSegment by rememberSaveable { mutableStateOf(0) } // 0 = Chats, 1 = WhatsApp Inbox, 2 = Traces
     var searchQuery by rememberSaveable { mutableStateOf("") }
     // Dialogs by session id, so they survive rotation
     var viewingId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -114,11 +122,27 @@ fun HistoryTab(
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = Spacing.m)) {
+        if (activeSegment == 2) {
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = Spacing.s, bottom = Spacing.xs)) {
+                listOf("Chats", "WhatsApp", "Traces").forEachIndexed { idx, label ->
+                    SegmentedButton(
+                        selected = activeSegment == idx,
+                        onClick = { activeSegment = idx },
+                        shape = SegmentedButtonDefaults.itemShape(idx, 3)
+                    ) { Text(label, maxLines = 1) }
+                }
+            }
+            Box(Modifier.weight(1f)) {
+                ActivityTab(viewModel)
+            }
+            return
+        }
+
         ScreenHeader(
             title = stringResource(R.string.history_title),
             subtitle = pluralStringResource(R.plurals.history_count, sessions.size, sessions.size)
         ) {
-            if (sessions.isNotEmpty()) {
+            if (activeSegment == 0 && sessions.isNotEmpty()) {
                 IconButton(onClick = { confirmDeleteAll = true }) {
                     Icon(Icons.Outlined.DeleteSweep, contentDescription = stringResource(R.string.delete_all_conversations))
                 }
@@ -128,6 +152,21 @@ fun HistoryTab(
                 Spacer(Modifier.width(Spacing.xs))
                 Text(stringResource(R.string.new_chat))
             }
+        }
+
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(bottom = Spacing.s)) {
+            listOf("Chats", "WhatsApp", "Traces").forEachIndexed { idx, label ->
+                SegmentedButton(
+                    selected = activeSegment == idx,
+                    onClick = { activeSegment = idx },
+                    shape = SegmentedButtonDefaults.itemShape(idx, 3)
+                ) { Text(label, maxLines = 1) }
+            }
+        }
+
+        if (activeSegment == 1) {
+            WhatsAppInboxSection(modifier = Modifier.weight(1f))
+            return
         }
 
         val context = androidx.compose.ui.platform.LocalContext.current
@@ -636,4 +675,155 @@ private fun AnalyticsTile(
         }
     }
 }
+
+@Composable
+private fun WhatsAppInboxSection(modifier: Modifier = Modifier) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    val logs by com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.logs.collectAsState()
+    val drafts by com.nik.voiceassistant.service.WhatsAppAutoReplyEngine.pendingDraftsFlow.collectAsState()
+    var query by rememberSaveable { mutableStateOf("") }
+    var filter by rememberSaveable { mutableStateOf("All") }
+    var editingDraft by remember { mutableStateOf<com.nik.voiceassistant.service.WhatsAppAutoReplyEngine.PendingDraft?>(null) }
+    var editingReply by remember { mutableStateOf("") }
+    val fmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
+
+    val filtered = remember(logs, query, filter) {
+        val q = query.trim().lowercase()
+        logs.filter { log ->
+            val matchesFilter = when (filter) {
+                "Sent" -> log.status.equals("Sent", ignoreCase = true)
+                "Drafts" -> log.status.equals("Draft", ignoreCase = true)
+                "Paused/Err" -> !log.status.equals("Sent", ignoreCase = true) && !log.status.equals("Draft", ignoreCase = true)
+                else -> true
+            }
+            val matchesQuery = q.isEmpty() ||
+                log.chatTitle.lowercase().contains(q) ||
+                log.incomingPreview.lowercase().contains(q) ||
+                log.replyPreview.lowercase().contains(q) ||
+                log.ruleTitle.lowercase().contains(q)
+            matchesFilter && matchesQuery
+        }
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("Search WhatsApp chats or replies…") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            trailingIcon = {
+                if (query.isNotEmpty()) IconButton(onClick = { query = "" }) {
+                    Icon(Icons.Filled.Clear, contentDescription = "Clear")
+                }
+            },
+            shape = CircleShape,
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(bottom = Spacing.xs)
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = Spacing.s),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
+        ) {
+            listOf("All", "Sent", "Drafts", "Paused/Err").forEach { tag ->
+                FilterChip(
+                    selected = filter == tag,
+                    onClick = { filter = tag },
+                    label = { Text(tag, maxLines = 1) }
+                )
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(Spacing.s),
+            contentPadding = PaddingValues(bottom = Spacing.l)
+        ) {
+            if (drafts.isNotEmpty()) {
+                items(drafts, key = { "draft_${it.id}" }) { draft ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = scheme.tertiaryContainer.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(Spacing.m), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Pending Draft • ${draft.chatTitle}", style = MaterialTheme.typography.labelLarge, color = scheme.tertiary)
+                            Text("In: ${draft.incomingText}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                            Text("Out: ${draft.replyText}", style = MaterialTheme.typography.bodyMedium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                                FilledTonalButton(onClick = {
+                                    editingDraft = draft
+                                    editingReply = draft.replyText
+                                }) {
+                                    Icon(Icons.Filled.Edit, null, Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Edit & Send")
+                                }
+                                TextButton(onClick = {
+                                    com.nik.voiceassistant.service.WhatsAppAutoReplyEngine.discardDraft(context, draft.id)
+                                }) { Text("Discard") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (filtered.isEmpty()) {
+                item {
+                    EmptyState(
+                        icon = Icons.Outlined.Forum,
+                        title = "No WhatsApp auto-replies match",
+                        message = "Incoming personal or opt-in group messages handled by Shiv appear here.",
+                        modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.xl)
+                    ) {}
+                }
+            } else {
+                items(filtered, key = { it.id }) { log ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(Spacing.m), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    "${log.chatTitle}${if (log.isGroup) " (Group)" else ""}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = scheme.primary
+                                )
+                                Badge("${log.status} • ${fmt.format(Date(log.timestampMs))}")
+                            }
+                            Text("Rule: ${log.ruleTitle}", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                            Text("In: ${log.incomingPreview}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                            Text("Out: ${log.replyPreview}", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    editingDraft?.let { draft ->
+        AlertDialog(
+            onDismissRequest = { editingDraft = null },
+            title = { Text("Edit Draft -> ${draft.chatTitle}") },
+            text = {
+                OutlinedTextField(
+                    value = editingReply,
+                    onValueChange = { editingReply = it },
+                    minLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    com.nik.voiceassistant.service.WhatsAppAutoReplyEngine.sendEditedDraft(context, draft.id, editingReply)
+                    editingDraft = null
+                }) { Text("Send Reply") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingDraft = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
 

@@ -809,7 +809,8 @@ object CallHandoffController {
         number: String,
         contactLabel: String?,
         purpose: String,
-        languageKey: String? = null
+        languageKey: String? = null,
+        phoneAccountHandle: android.telecom.PhoneAccountHandle? = null
     ): com.nik.voiceassistant.tools.CallPlacer.Result {
         init(context)
         val cleanPurpose = OutgoingAiCallLogic.normalizePurpose(purpose)
@@ -835,11 +836,21 @@ object CallHandoffController {
             isIncoming = false
         )
         scope.launch(Dispatchers.IO) { ShizukuCallBridge.ensureBound(2000L) }
-        val res = com.nik.voiceassistant.tools.CallPlacer.place(context, number, speaker = false)
+        val res = com.nik.voiceassistant.tools.CallPlacer.place(
+            context,
+            number,
+            speaker = false,
+            phoneAccountHandle = phoneAccountHandle
+        )
         if (!res.success) {
             pendingOutgoingAiCall = null
         }
         return res
+    }
+
+    fun sendToShiv(context: Context) {
+        init(context)
+        sendToShiv()
     }
 
     /** Sends the ringing or active call straight to Shiv (answers first if ringing). */

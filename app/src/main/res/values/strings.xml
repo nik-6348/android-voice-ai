@@ -5,8 +5,9 @@
     <string name="phone_agent_description">Lets Shiv read the screen and tap, type, scroll and navigate when you ask it to by voice.</string>
 
     <!-- Navigation -->
-    <string name="tab_assistant">Assistant</string>
-    <string name="tab_automations">Automations</string>
+    <string name="tab_assistant">Shiv</string>
+    <string name="tab_phone">Phone</string>
+    <string name="tab_automations">Rules</string>
     <string name="tab_history">History</string>
     <string name="tab_activity">Activity</string>
     <string name="tab_settings">Settings</string>

@@ -142,6 +142,7 @@ fun SettingsTab(
 
     val currentModel by viewModel.selectedModel.collectAsState()
     val currentVoice by viewModel.selectedVoice.collectAsState()
+    val voiceGenderOverride by viewModel.voiceGenderOverride.collectAsState()
     val currentSearch by viewModel.isSearchEnabled.collectAsState()
     val currentThinking by viewModel.thinkingMode.collectAsState()
     val currentTools by viewModel.toolsEnabled.collectAsState()
@@ -399,6 +400,35 @@ fun SettingsTab(
                         val top = filteredVoices.take(12)
                         if (top.any { it.id == voice }) top else (top.dropLast(1) + filteredVoices.first { it.id == voice })
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
+                    ) {
+                        val detectedGender = remember(voice, voices, voiceGenderOverride) {
+                            val meta = voices.firstOrNull { it.id.equals(voice, ignoreCase = true) }?.meta
+                            com.nik.voiceassistant.audio.VoicePersonaLogic.resolveGender(
+                                voiceId = voice,
+                                voiceMeta = meta,
+                                override = com.nik.voiceassistant.audio.VoicePersonaLogic.GenderOverride.fromKey(voiceGenderOverride)
+                            )
+                        }
+                        Text(
+                            "Speaking grammar (${detectedGender.label}):",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        com.nik.voiceassistant.audio.VoicePersonaLogic.GenderOverride.entries.forEach { opt ->
+                            FilterChip(
+                                selected = voiceGenderOverride.equals(opt.key, ignoreCase = true),
+                                onClick = { viewModel.setVoiceGenderOverride(opt.key) },
+                                label = { Text(opt.label, maxLines = 1) },
+                                modifier = Modifier.heightIn(min = 34.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.size(Spacing.xs))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -828,6 +858,86 @@ fun SettingsTab(
                             }
                         )
                     }
+                }
+            }
+
+            // ---- Native Phone Dialer, Pre-Ring Screening & Daily Brief ----
+            item(key = "native_telecom_roles") {
+                var roleRefreshTick by remember { mutableStateOf(0) }
+                val roleLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.StartActivityForResult()
+                ) { roleRefreshTick++ }
+                val isDialer = remember(roleRefreshTick) {
+                    com.nik.voiceassistant.telecom.TelecomRoleHelper.isDefaultDialer(context)
+                }
+                val isScreener = remember(roleRefreshTick) {
+                    com.nik.voiceassistant.telecom.TelecomRoleHelper.isCallScreener(context)
+                }
+                var spamShield by remember {
+                    mutableStateOf(com.nik.voiceassistant.telecom.ShivCallScreeningService.isSpamShieldEnabled(context))
+                }
+                var silenceAway by remember {
+                    mutableStateOf(com.nik.voiceassistant.telecom.ShivCallScreeningService.isSilenceUnknownAwayEnabled(context))
+                }
+                val briefEnabled by com.nik.voiceassistant.service.DailyBriefManager.enabled.collectAsState()
+
+                SectionCard(
+                    "Native Dialer, Call Screening & Daily Brief",
+                    Icons.Outlined.Shield,
+                    subtitle = "Opt-in default phone UI, pre-ring spam shield, and morning/evening digests."
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.s), modifier = Modifier.fillMaxWidth()) {
+                        Badge(if (isDialer) "Default Phone: ON" else "Default Phone: Optional")
+                        Badge(if (isScreener) "Call Screening: ON" else "Screener: Optional")
+                    }
+                    Spacer(Modifier.size(Spacing.s))
+                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.s), modifier = Modifier.fillMaxWidth()) {
+                        FilledTonalButton(
+                            onClick = {
+                                runCatching {
+                                    roleLauncher.launch(com.nik.voiceassistant.telecom.TelecomRoleHelper.buildDialerRoleIntent(context))
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isDialer) "Phone App Active" else "Set Phone App", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                runCatching {
+                                    roleLauncher.launch(com.nik.voiceassistant.telecom.TelecomRoleHelper.buildScreeningRoleIntent(context))
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isScreener) "Screener Active" else "Set Screener", maxLines = 1)
+                        }
+                    }
+                    Spacer(Modifier.size(Spacing.s))
+                    SwitchRow(
+                        "Block telemarketer prefixes (140 / 1800)",
+                        spamShield,
+                        {
+                            spamShield = it
+                            com.nik.voiceassistant.telecom.ShivCallScreeningService.setSpamShieldEnabled(context, it)
+                        },
+                        description = "Pre-ring screening rejects unknown 140/1800 spam calls before your phone rings."
+                    )
+                    SwitchRow(
+                        "Silence unknown callers when Away Mode is ON",
+                        silenceAway,
+                        {
+                            silenceAway = it
+                            com.nik.voiceassistant.telecom.ShivCallScreeningService.setSilenceUnknownAwayEnabled(context, it)
+                        },
+                        description = "Unknown callers matching an auto-answer rule are screened silently straight to Shiv."
+                    )
+                    SwitchRow(
+                        "Morning & Evening Shiv Daily Brief (9 AM / 8 PM)",
+                        briefEnabled,
+                        { com.nik.voiceassistant.service.DailyBriefManager.setEnabled(context, it) },
+                        description = "Summarizes today's Shiv calls, open action items, WhatsApp replies, and calendar events."
+                    )
                 }
             }
 
