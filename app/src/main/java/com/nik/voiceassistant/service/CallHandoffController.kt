@@ -239,7 +239,8 @@ object CallHandoffController {
             .edit().putBoolean(PREF_MUTE_USER_MIC, enabled).apply()
         _state.value = _state.value.copy(muteUserMic = enabled)
         if (_state.value.phase == Phase.SHIV_ACTIVE) {
-            VoiceSession.get(ctx).setCallUserMicMuted(enabled)
+            // Explicit user toggle during active call MUST always apply immediately
+            VoiceSession.get(ctx).setCallUserMicMuted(enabled, forceApply = true)
         }
     }
 
@@ -550,7 +551,12 @@ object CallHandoffController {
                     audioMode = amMode
                 )
                 val pendingOut = pendingOutgoingAiCall?.takeIf {
-                    OutgoingAiCallLogic.isPendingValid(it, System.currentTimeMillis())
+                    if (!OutgoingAiCallLogic.isPendingValid(it, System.currentTimeMillis())) return@takeIf false
+                    val dialedDigits = number.orEmpty().filter { c -> c.isDigit() }
+                    val targetDigits = it.number.filter { c -> c.isDigit() }
+                    // Only attach to the EXACT scheduled outgoing number if Android reports a number
+                    dialedDigits.isEmpty() || targetDigits.isEmpty() ||
+                        dialedDigits.takeLast(7) == targetDigits.takeLast(7)
                 }
                 if (pendingOut != null && cur.phase != Phase.SHIV_ACTIVE) {
                     pendingOutgoingAiCall = null

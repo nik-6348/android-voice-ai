@@ -79,8 +79,16 @@ class MacroNotificationListener : NotificationListenerService() {
         val title = Redactor.forModel(rawTitle)
         val text = Redactor.forModel(rawText)
 
-        // Detect WhatsApp / WhatsApp Business incoming or ongoing VoIP calls
-        if (sbn.packageName in VOIP_CALL_PACKAGES && notification.category == Notification.CATEGORY_CALL) {
+        // Detect WhatsApp / WhatsApp Business incoming or ongoing VoIP calls (even when OEM omits CATEGORY_CALL)
+        val hasCallActions = notification.actions.orEmpty().any { act ->
+            val t = act.title?.toString().orEmpty().lowercase()
+            t.contains("answer") || t.contains("accept") || t.contains("decline") || t.contains("reject")
+        }
+        val looksLikeVoipCall = sbn.packageName in VOIP_CALL_PACKAGES && (
+            notification.category == Notification.CATEGORY_CALL ||
+                (notification.fullScreenIntent != null && hasCallActions)
+            )
+        if (looksLikeVoipCall) {
             val actions = notification.actions.orEmpty()
             val answerAction = actions.firstOrNull { act ->
                 val t = act.title?.toString().orEmpty().lowercase()

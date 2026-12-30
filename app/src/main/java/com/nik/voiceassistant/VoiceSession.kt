@@ -2753,33 +2753,37 @@ class VoiceSession private constructor(val context: Context) {
 
     /**
      * Lowers STREAM_VOICE_CALL volume to minimum while Shiv handles the call so nearby people
-     * don't hear the caller; restores the saved volume immediately on Take Over or call end.
+     * don't hear the caller; restores the saved volume (or a healthy audible default) on Take Over,
+     * Caller Vol On tap, or call end.
      */
     fun setCallCallerVolumeSilent(silent: Boolean) {
         desiredSilentCallerVolume = silent
         val am = audioManager ?: return
         runCatching {
+            val minVol = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                runCatching { am.getStreamMinVolume(android.media.AudioManager.STREAM_VOICE_CALL) }.getOrDefault(0)
+            } else 0
+            val maxVol = am.getStreamMaxVolume(android.media.AudioManager.STREAM_VOICE_CALL).coerceAtLeast(1)
             if (silent) {
                 if (savedUserCallVolumeForSilent == null) {
                     val shizukuVol = com.nik.voiceassistant.shizuku.ShizukuCallBridge.getCallVolume()
-                    savedUserCallVolumeForSilent = if (shizukuVol >= 0) shizukuVol
+                    val current = if (shizukuVol >= 0) shizukuVol
                     else am.getStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL)
+                    if (current > minVol) savedUserCallVolumeForSilent = current
                 }
-                val minVol = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                    runCatching { am.getStreamMinVolume(android.media.AudioManager.STREAM_VOICE_CALL) }.getOrDefault(0)
-                } else 0
                 am.setStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL, minVol, 0)
                 scope.launch(Dispatchers.IO) {
                     com.nik.voiceassistant.shizuku.ShizukuCallBridge.setCallVolume(minVol)
                 }
                 Log.i(TAG, "Caller volume silenced -> $minVol (saved=${savedUserCallVolumeForSilent})")
             } else {
-                val restoreTo = savedUserCallVolumeForSilent ?: return@runCatching
+                val restoreTo = savedUserCallVolumeForSilent?.takeIf { it > minVol }
+                    ?: (maxVol * 0.7f).toInt().coerceIn(minVol + 1, maxVol)
                 am.setStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL, restoreTo, 0)
                 scope.launch(Dispatchers.IO) {
                     com.nik.voiceassistant.shizuku.ShizukuCallBridge.setCallVolume(restoreTo)
                 }
-                Log.i(TAG, "Caller volume restored -> $restoreTo")
+                Log.i(TAG, "Caller volume restored -> $restoreTo (max=$maxVol)")
             }
         }.onFailure {
             Log.w(TAG, "Could not set caller volume silent=$silent: ${it.message}")

@@ -383,13 +383,13 @@ object ShizukuCallBridge {
 
     /**
      * Starts Shizuku IN_CALL_MUSIC uplink (USAGE_VOICE_COMMUNICATION -> TELEPHONY_TX)
-     * in MODE_IN_CALL. Tries 16 kHz first (proven native wideband rate on Moto/Qualcomm HALs),
-     * then falls back to 24 kHz.
+     * in MODE_IN_CALL. Tries 24 kHz first (native Gemini Live output rate — zero resampling,
+     * proven working on Moto Edge 50 Fusion), then falls back to 16 kHz.
      */
     fun startCallUplink(strategy: Int = STRATEGY_IN_CALL_MUSIC): Boolean {
         val svc = getBoundService() ?: return false
         return runOnStreamExecutor(default = false) {
-            for (rate in listOf(DOWNLINK_RATE, GEMINI_OUT_RATE)) {
+            for (rate in listOf(GEMINI_OUT_RATE, DOWNLINK_RATE)) {
                 val ok = runCatching { svc.startUplink(rate, strategy) }.getOrDefault(false)
                 if (ok) {
                     activeUplinkRate = rate
