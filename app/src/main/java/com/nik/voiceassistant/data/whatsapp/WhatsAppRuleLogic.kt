@@ -232,6 +232,60 @@ object WhatsAppRuleLogic {
         return recentSentTexts.any { it.trim().equals(norm, ignoreCase = true) }
     }
 
+    private val GROUP_COUNT_SUFFIX = Regex("""\(\d+\s+messages?\)""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Multi-signal, fail-safe WhatsApp group detector.
+     * Returns true whenever ANY reliable Android / WhatsApp signal indicates a group chat so
+     * personal-only rules (ALL_PERSONAL / SPECIFIC_CONTACTS) NEVER leak into groups.
+     */
+    fun detectIsGroup(
+        extraIsGroup: Boolean,
+        msIsGroup: Boolean,
+        conversationTitle: String,
+        rawTitle: String,
+        lastSenderName: String,
+        distinctSenderCount: Int,
+        selfName: String = "",
+        rawText: String = "",
+        shortcutId: String = ""
+    ): Boolean {
+        if (extraIsGroup || msIsGroup) return true
+        // Android / WhatsApp sets shortcutId ending with "@g.us" for group chats
+        if (shortcutId.contains("@g.us", ignoreCase = true)) return true
+
+        val cleanConv = conversationTitle.replace(GROUP_COUNT_SUFFIX, "").trim()
+        val cleanTitle = rawTitle.replace(GROUP_COUNT_SUFFIX, "").trim()
+        val cleanSender = lastSenderName.trim()
+
+        // 2+ distinct non-self senders inside MessagingStyle history => definitely a group
+        if (distinctSenderCount >= 2) return true
+
+        // Non-empty conversationTitle differing from sender (excluding self) => group chat
+        if (cleanConv.isNotEmpty() && cleanSender.isNotEmpty() &&
+            !cleanConv.equals(cleanSender, ignoreCase = true) &&
+            (selfName.isBlank() || !cleanSender.equals(selfName.trim(), ignoreCase = true))
+        ) {
+            return true
+        }
+
+        // Classic WhatsApp title encodings: "GroupName: Sender", "GroupName (2 messages): Sender", "GroupName @ Sender"
+        if (rawTitle.contains(": ") || rawTitle.contains(" @ ")) return true
+        if (cleanTitle.contains(": ") || cleanTitle.contains(" @ ")) return true
+        if (GROUP_COUNT_SUFFIX.containsMatchIn(rawTitle)) return true
+
+        // WhatsApp single-message group fallback: title is group name, text starts with "Sender Name: message"
+        val textBeforeColon = if (rawText.contains(": ")) rawText.substringBefore(": ").trim() else ""
+        if (cleanSender.isNotEmpty() && cleanTitle.isNotEmpty() &&
+            !cleanTitle.equals(cleanSender, ignoreCase = true) &&
+            textBeforeColon.equals(cleanSender, ignoreCase = true)
+        ) {
+            return true
+        }
+
+        return false
+    }
+
     fun buildMessageFingerprint(chatKey: String, sender: String, text: String): String =
         "${chatKey.trim()}|${sender.trim().lowercase()}|${text.trim()}"
 

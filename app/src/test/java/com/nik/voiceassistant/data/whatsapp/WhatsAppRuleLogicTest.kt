@@ -305,4 +305,88 @@ class WhatsAppRuleLogicTest {
         assertTrue(prompt.contains("Kab call karein?"))
         assertNotNull(prompt)
     }
+
+    @Test
+    fun detectIsGroup_catchesAllWhatsAppGroupFormatsAndAllowsPersonalChats() {
+        // Group via "GroupName (2 messages): Sender" even if flags are false
+        assertTrue(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "",
+                rawTitle = "SSS - Team (2 messages): Keshav Sir SSISM",
+                lastSenderName = "Keshav Sir SSISM",
+                distinctSenderCount = 1
+            )
+        )
+        // Group via conversationTitle != lastSenderName
+        assertTrue(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "SSS - Team",
+                rawTitle = "SSS - Team",
+                lastSenderName = "Keshav Sir SSISM",
+                distinctSenderCount = 1
+            )
+        )
+        // Group via 2+ distinct senders
+        assertTrue(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "",
+                rawTitle = "SSS - Team",
+                lastSenderName = "Keshav Sir SSISM",
+                distinctSenderCount = 2
+            )
+        )
+        // Group via @g.us shortcutId
+        assertTrue(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "",
+                rawTitle = "SSS - Team",
+                lastSenderName = "SSS - Team",
+                distinctSenderCount = 1,
+                shortcutId = "120363042123@g.us"
+            )
+        )
+        // Group via "Group @ Sender"
+        assertTrue(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "",
+                rawTitle = "SSS - Team @ Keshav Sir SSISM",
+                lastSenderName = "Keshav Sir SSISM",
+                distinctSenderCount = 1
+            )
+        )
+        // Group via "(3 messages)" count suffix alone
+        assertTrue(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "",
+                rawTitle = "SSS - Team (3 messages)",
+                lastSenderName = "SSS - Team",
+                distinctSenderCount = 1
+            )
+        )
+        // Normal 1:1 personal chat MUST stay false
+        assertFalse(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "",
+                rawTitle = "Rahul Sharma",
+                lastSenderName = "Rahul Sharma",
+                distinctSenderCount = 1,
+                rawText = "Hey bro free?",
+                shortcutId = "919876543210@s.whatsapp.net"
+            )
+        )
+    }
 }

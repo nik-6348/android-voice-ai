@@ -91,8 +91,23 @@ object WhatsAppAutoReplyEngine {
         val cleanSender = senderName.trim().ifBlank { cleanChat }
         val cleanMsg = messageText.trim()
 
+        // Secondary fail-safe group guard (in case any upstream format leaked)
+        val effectiveIsGroup = isGroup || WhatsAppRuleLogic.detectIsGroup(
+            extraIsGroup = false,
+            msIsGroup = false,
+            conversationTitle = "",
+            rawTitle = chatTitle,
+            lastSenderName = senderName,
+            distinctSenderCount = 0,
+            rawText = messageText
+        ) || (cleanSender.isNotBlank() && cleanChat.isNotBlank() &&
+            !cleanChat.equals(cleanSender, ignoreCase = true))
+
         // Always remember seen WhatsApp groups (name only) so user can easily configure opt-in rules later
-        if (isGroup && cleanChat.isNotBlank()) {
+        if (effectiveIsGroup && cleanChat.isNotBlank() &&
+            !cleanChat.equals("WhatsApp", ignoreCase = true) &&
+            !cleanChat.equals("WhatsApp Business", ignoreCase = true)
+        ) {
             WhatsAppRuleStore.recordSeenGroup(app, cleanChat)
         }
 
@@ -134,7 +149,7 @@ object WhatsAppAutoReplyEngine {
             chatTitle = cleanChat,
             senderName = cleanSender,
             messageText = cleanMsg,
-            isGroup = isGroup,
+            isGroup = effectiveIsGroup,
             ownerName = ownerName,
             assistantName = assistantName,
             nowMs = now
@@ -164,7 +179,7 @@ object WhatsAppAutoReplyEngine {
                 assistantName = assistantName,
                 chatTitle = cleanChat,
                 senderName = cleanSender,
-                isGroup = isGroup,
+                isGroup = effectiveIsGroup,
                 recentTurns = history,
                 latestMessage = Redactor.forModel(cleanMsg)
             )
@@ -189,7 +204,7 @@ object WhatsAppAutoReplyEngine {
                     packageName = packageName,
                     chatTitle = cleanChat,
                     senderName = cleanSender,
-                    isGroup = isGroup,
+                    isGroup = effectiveIsGroup,
                     incomingText = cleanMsg,
                     replyText = reply,
                     ruleTitle = matchedRule.title
@@ -201,7 +216,7 @@ object WhatsAppAutoReplyEngine {
                     WhatsAppReplyLog(
                         chatTitle = cleanChat,
                         sender = cleanSender,
-                        isGroup = isGroup,
+                        isGroup = effectiveIsGroup,
                         incomingPreview = cleanMsg,
                         replyPreview = reply,
                         ruleTitle = matchedRule.title,
@@ -219,7 +234,7 @@ object WhatsAppAutoReplyEngine {
                 packageName = packageName,
                 chatTitle = cleanChat,
                 senderName = cleanSender,
-                isGroup = isGroup,
+                isGroup = effectiveIsGroup,
                 incomingText = cleanMsg,
                 replyText = reply,
                 ruleTitle = matchedRule.title

@@ -236,24 +236,40 @@ class MacroNotificationListener : NotificationListenerService() {
 
     private fun extractWhatsAppMeta(notification: Notification, fallbackTitle: String, fallbackText: String): WhatsAppMeta {
         val extras = notification.extras
-        var isGroup = extras?.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false) == true
+        val extraIsGroup = extras?.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false) == true
+        var msIsGroup = false
+        var convTitle = ""
+        var lastSender = ""
+        var selfName = ""
+        var distinctSenders = 0
         var chatTitle = fallbackTitle
         var senderName = fallbackTitle
         var messageText = fallbackText
         var isSelf = false
+        val shortcutId = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            notification.shortcutId.orEmpty()
+        } else ""
 
         try {
             val ms = androidx.core.app.NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notification)
             if (ms != null) {
-                if (ms.isGroupConversation) isGroup = true
-                val convTitle = ms.conversationTitle?.toString()?.trim().orEmpty()
+                msIsGroup = ms.isGroupConversation
+                convTitle = ms.conversationTitle?.toString()?.trim().orEmpty()
+                selfName = ms.user.name?.toString()?.trim().orEmpty()
                 if (convTitle.isNotEmpty()) {
                     chatTitle = convTitle
                 }
+                val senderSet = ms.messages.mapNotNull { msg ->
+                    msg.person?.name?.toString()?.trim()?.takeIf { n ->
+                        n.isNotEmpty() && (selfName.isBlank() || !n.equals(selfName, ignoreCase = true))
+                    }
+                }.map { it.lowercase() }.toSet()
+                distinctSenders = senderSet.size
+
                 val last = ms.messages.lastOrNull()
                 if (last != null) {
                     val personName = last.person?.name?.toString()?.trim().orEmpty()
-                    val selfName = ms.user.name?.toString()?.trim().orEmpty()
+                    lastSender = personName
                     if (personName.isNotEmpty()) {
                         senderName = personName
                         if (selfName.isNotEmpty() && personName.equals(selfName, ignoreCase = true)) {
@@ -268,17 +284,38 @@ class MacroNotificationListener : NotificationListenerService() {
             }
         } catch (_: Exception) {}
 
-        // Secondary fallback: WhatsApp sometimes encodes group title as "GroupName (3 messages): Sender" or "GroupName: Sender"
-        if (!isGroup && fallbackTitle.contains(": ")) {
-            val left = fallbackTitle.substringBefore(": ").trim()
-            val right = fallbackTitle.substringAfter(": ").trim()
-            if (left.isNotEmpty() && right.isNotEmpty() && !left.equals(right, ignoreCase = true)) {
-                isGroup = true
-                chatTitle = left.replace(Regex("""\s*\(\d+\s+messages?\)\s*$""", RegexOption.IGNORE_CASE), "").trim()
-                senderName = right
+        val isGroup = com.nik.voiceassistant.data.whatsapp.WhatsAppRuleLogic.detectIsGroup(
+            extraIsGroup = extraIsGroup,
+            msIsGroup = msIsGroup,
+            conversationTitle = convTitle,
+            rawTitle = fallbackTitle,
+            lastSenderName = lastSender,
+            distinctSenderCount = distinctSenders,
+            selfName = selfName,
+            rawText = fallbackText,
+            shortcutId = shortcutId
+        )
+
+        val countSuffix = Regex("""\s*\(\d+\s+messages?\)\s*$""", RegexOption.IGNORE_CASE)
+        if (isGroup) {
+            when {
+                convTitle.isNotBlank() -> {
+                    chatTitle = convTitle.replace(countSuffix, "").trim()
+                }
+                fallbackTitle.contains(": ") -> {
+                    chatTitle = fallbackTitle.substringBefore(": ").replace(countSuffix, "").trim()
+                    if (lastSender.isBlank()) senderName = fallbackTitle.substringAfter(": ").trim()
+                }
+                fallbackTitle.contains(" @ ") -> {
+                    chatTitle = fallbackTitle.substringBefore(" @ ").replace(countSuffix, "").trim()
+                    if (lastSender.isBlank()) senderName = fallbackTitle.substringAfter(" @ ").trim()
+                }
+                else -> {
+                    chatTitle = chatTitle.replace(countSuffix, "").trim()
+                }
             }
         } else {
-            chatTitle = chatTitle.replace(Regex("""\s*\(\d+\s+messages?\)\s*$""", RegexOption.IGNORE_CASE), "").trim()
+            chatTitle = chatTitle.replace(countSuffix, "").trim()
         }
 
         return WhatsAppMeta(
