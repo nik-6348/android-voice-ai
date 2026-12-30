@@ -790,7 +790,11 @@ fun SettingsTab(viewModel: VoiceAssistantViewModel) {
                     }
                     HorizontalDivider(Modifier.padding(vertical = Spacing.s))
                     com.nik.voiceassistant.ui.components.CallAutomationManagerBlock(
-                        initiallyExpanded = true
+                        initiallyExpanded = false
+                    )
+                    Spacer(Modifier.size(Spacing.s))
+                    com.nik.voiceassistant.ui.components.WhatsAppAutomationManagerBlock(
+                        initiallyExpanded = false
                     )
                     Spacer(Modifier.size(Spacing.xs))
                     Row(

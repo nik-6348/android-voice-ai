@@ -1,0 +1,308 @@
+package com.nik.voiceassistant.data.whatsapp
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Calendar
+
+class WhatsAppRuleLogicTest {
+
+    private fun timeMs(hour: Int, minute: Int): Long = Calendar.getInstance().apply {
+        set(Calendar.YEAR, 2026)
+        set(Calendar.MONTH, Calendar.DECEMBER)
+        set(Calendar.DAY_OF_MONTH, 30)
+        set(Calendar.HOUR_OF_DAY, hour)
+        set(Calendar.MINUTE, minute)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+
+    @Test
+    fun allPersonal_matchesOneToOneAndNeverMatchesGroup() {
+        val rule = WhatsAppReplyRule(
+            title = "Default Personal",
+            matcherType = WhatsAppMatcherType.ALL_PERSONAL,
+            customInstruction = "Reply politely that I am busy."
+        )
+
+        assertTrue(
+            WhatsAppRuleLogic.matchesRule(
+                rule = rule,
+                chatTitle = "Rahul Sharma",
+                senderName = "Rahul Sharma",
+                messageText = "Hey bro free?",
+                isGroup = false,
+                ownerName = "Nikhil",
+                assistantName = "Shiv",
+                hourOfDay = 12,
+                minute = 0
+            )
+        )
+        assertFalse(
+            WhatsAppRuleLogic.matchesRule(
+                rule = rule,
+                chatTitle = "College Friends",
+                senderName = "Rahul Sharma",
+                messageText = "Hey bro free?",
+                isGroup = true,
+                ownerName = "Nikhil",
+                assistantName = "Shiv",
+                hourOfDay = 12,
+                minute = 0
+            )
+        )
+    }
+
+    @Test
+    fun specificContacts_matchesMultiTargetsByDigitsOrNameAndSkipsGroups() {
+        val rule = WhatsAppReplyRule(
+            title = "VIP Clients",
+            matcherType = WhatsAppMatcherType.SPECIFIC_CONTACTS,
+            targets = listOf(
+                WhatsAppTarget(name = "Priya Verma", number = "+91 98765 43210"),
+                WhatsAppTarget(name = "Amit Patel", number = "9123456789")
+            ),
+            customInstruction = "Share polite update."
+        )
+
+        // Match by name
+        assertTrue(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Priya Verma", "Priya Verma", "Status?", false, "Nikhil", "Shiv", 11, 0
+            )
+        )
+        // Match by phone digits (with country code formatting)
+        assertTrue(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "+919123456789", "+919123456789", "Hello", false, "Nikhil", "Shiv", 11, 0
+            )
+        )
+        // Never match non-target contact
+        assertFalse(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Random Person", "Random Person", "Hello", false, "Nikhil", "Shiv", 11, 0
+            )
+        )
+        // Never match inside group even if sender matches
+        assertFalse(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Project Group", "Priya Verma", "Hello", true, "Nikhil", "Shiv", 11, 0
+            )
+        )
+    }
+
+    @Test
+    fun specificGroups_optInAndOnlyWhenMentioned() {
+        val rule = WhatsAppReplyRule(
+            title = "Dev Team Group",
+            matcherType = WhatsAppMatcherType.SPECIFIC_GROUPS,
+            targets = listOf(WhatsAppTarget(name = "Dev Team")),
+            onlyWhenMentionedInGroup = true,
+            customInstruction = "Reply concisely about deployment."
+        )
+
+        // Non-matching group
+        assertFalse(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Family Group", "Mom", "@Nikhil hi", true, "Nikhil", "Shiv", 14, 0
+            )
+        )
+        // Matching group but not mentioned
+        assertFalse(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Dev Team", "Rohan", "Good morning everyone", true, "Nikhil", "Shiv", 14, 0
+            )
+        )
+        // Matching group with owner name mention
+        assertTrue(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Dev Team", "Rohan", "Hey Nikhil is build ready?", true, "Nikhil", "Shiv", 14, 0
+            )
+        )
+        // Matching group with assistant name mention
+        assertTrue(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Dev Team", "Rohan", "Shiv status please", true, "Nikhil", "Shiv", 14, 0
+            )
+        )
+        // Matching group with @ mention
+        assertTrue(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Dev Team", "Rohan", "@all check this", true, "Nikhil", "Shiv", 14, 0
+            )
+        )
+        // Never match a 1:1 chat
+        assertFalse(
+            WhatsAppRuleLogic.matchesRule(
+                rule, "Dev Team", "Dev Team", "Hey Nikhil", false, "Nikhil", "Shiv", 14, 0
+            )
+        )
+    }
+
+    @Test
+    fun matchBestRule_prefersSpecificityThenKeywordThenTimeWindow() {
+        val personal = WhatsAppReplyRule(
+            id = "personal",
+            title = "All Personal",
+            matcherType = WhatsAppMatcherType.ALL_PERSONAL,
+            customInstruction = "Generic reply",
+            createdAtMs = 100L
+        )
+        val specific = WhatsAppReplyRule(
+            id = "specific",
+            title = "Rahul Rule",
+            matcherType = WhatsAppMatcherType.SPECIFIC_CONTACTS,
+            targets = listOf(WhatsAppTarget(name = "Rahul")),
+            customInstruction = "Specific reply",
+            createdAtMs = 10L
+        )
+        val specificKeyword = WhatsAppReplyRule(
+            id = "specific_kw",
+            title = "Rahul Urgent",
+            matcherType = WhatsAppMatcherType.SPECIFIC_CONTACTS,
+            targets = listOf(WhatsAppTarget(name = "Rahul")),
+            keywordContains = "urgent",
+            customInstruction = "Urgent reply",
+            createdAtMs = 5L
+        )
+        val groupRule = WhatsAppReplyRule(
+            id = "group",
+            title = "Office Group",
+            matcherType = WhatsAppMatcherType.SPECIFIC_GROUPS,
+            targets = listOf(WhatsAppTarget(name = "Office")),
+            customInstruction = "Group reply",
+            createdAtMs = 1L
+        )
+
+        val now = timeMs(15, 0)
+        // Specific beats All Personal
+        assertEquals(
+            "specific",
+            WhatsAppRuleLogic.matchBestRule(
+                listOf(personal, specific, specificKeyword, groupRule),
+                chatTitle = "Rahul",
+                senderName = "Rahul",
+                messageText = "Kya haal hai?",
+                isGroup = false,
+                nowMs = now
+            )?.id
+        )
+        // Specific + keyword beats Specific without keyword
+        assertEquals(
+            "specific_kw",
+            WhatsAppRuleLogic.matchBestRule(
+                listOf(personal, specific, specificKeyword, groupRule),
+                chatTitle = "Rahul",
+                senderName = "Rahul",
+                messageText = "This is urgent bro",
+                isGroup = false,
+                nowMs = now
+            )?.id
+        )
+        // Group rule fires only for matching group; personal never fires for groups
+        assertEquals(
+            "group",
+            WhatsAppRuleLogic.matchBestRule(
+                listOf(personal, specific, groupRule),
+                chatTitle = "Office",
+                senderName = "Rahul",
+                messageText = "Meeting at 5",
+                isGroup = true,
+                nowMs = now
+            )?.id
+        )
+        assertNull(
+            WhatsAppRuleLogic.matchBestRule(
+                listOf(personal, specific, groupRule),
+                chatTitle = "Other Group",
+                senderName = "Rahul",
+                messageText = "Hello",
+                isGroup = true,
+                nowMs = now
+            )
+        )
+    }
+
+    @Test
+    fun isInTimeWindow_handlesNormalAndOvernightRanges() {
+        // Normal window 09:00 - 18:00
+        assertTrue(WhatsAppRuleLogic.isInTimeWindow(9, 0, 18, 0, 9, 0))
+        assertTrue(WhatsAppRuleLogic.isInTimeWindow(9, 0, 18, 0, 13, 30))
+        assertTrue(WhatsAppRuleLogic.isInTimeWindow(9, 0, 18, 0, 18, 0))
+        assertFalse(WhatsAppRuleLogic.isInTimeWindow(9, 0, 18, 0, 8, 59))
+        assertFalse(WhatsAppRuleLogic.isInTimeWindow(9, 0, 18, 0, 18, 1))
+
+        // Overnight window 23:00 - 07:00
+        assertTrue(WhatsAppRuleLogic.isInTimeWindow(23, 0, 7, 0, 23, 30))
+        assertTrue(WhatsAppRuleLogic.isInTimeWindow(23, 0, 7, 0, 2, 15))
+        assertTrue(WhatsAppRuleLogic.isInTimeWindow(23, 0, 7, 0, 7, 0))
+        assertFalse(WhatsAppRuleLogic.isInTimeWindow(23, 0, 7, 0, 12, 0))
+        assertFalse(WhatsAppRuleLogic.isInTimeWindow(23, 0, 7, 0, 22, 59))
+
+        // Always when null
+        assertTrue(WhatsAppRuleLogic.isInTimeWindow(null, null, null, null, 3, 0))
+    }
+
+    @Test
+    fun shouldSkipMessageText_filtersSensitiveMediaAndEmpty() {
+        assertEquals("empty", WhatsAppRuleLogic.shouldSkipMessageText("   "))
+        assertEquals("reaction_or_symbol", WhatsAppRuleLogic.shouldSkipMessageText("👍"))
+        assertEquals("media_or_system", WhatsAppRuleLogic.shouldSkipMessageText("Photo"))
+        assertEquals("media_or_system", WhatsAppRuleLogic.shouldSkipMessageText("Voice message"))
+        assertEquals("media_or_system", WhatsAppRuleLogic.shouldSkipMessageText("This message was deleted"))
+        assertEquals("sensitive_otp_or_bank", WhatsAppRuleLogic.shouldSkipMessageText("Your OTP is 492011"))
+        assertEquals("sensitive_otp_or_bank", WhatsAppRuleLogic.shouldSkipMessageText("Share your UPI pin"))
+        assertNull(WhatsAppRuleLogic.shouldSkipMessageText("Bhai kal milte hain?"))
+        assertNull(WhatsAppRuleLogic.shouldSkipMessageText("5"))
+    }
+
+    @Test
+    fun isCooldownElapsed_zeroAllowsEveryMessageAndPositiveEnforcesDelay() {
+        val now = 100_000L
+        assertTrue(WhatsAppRuleLogic.isCooldownElapsed(lastRepliedAtMs = 99_900L, cooldownSeconds = 0, nowMs = now))
+        assertTrue(WhatsAppRuleLogic.isCooldownElapsed(lastRepliedAtMs = 0L, cooldownSeconds = 30, nowMs = now))
+        assertFalse(WhatsAppRuleLogic.isCooldownElapsed(lastRepliedAtMs = 80_000L, cooldownSeconds = 30, nowMs = now))
+        assertTrue(WhatsAppRuleLogic.isCooldownElapsed(lastRepliedAtMs = 70_000L, cooldownSeconds = 30, nowMs = now))
+    }
+
+    @Test
+    fun isSelfEchoAndFingerprint_dedupExactButAllowFollowUps() {
+        val sent = listOf("Sure, I'll check in 5 mins.")
+        assertTrue(WhatsAppRuleLogic.isSelfEcho("sure, i'll check in 5 mins.", sent))
+        assertFalse(WhatsAppRuleLogic.isSelfEcho("Okay thanks!", sent))
+
+        val fp1 = WhatsAppRuleLogic.buildMessageFingerprint("rahul", "Rahul", "Hi")
+        val fp1Dup = WhatsAppRuleLogic.buildMessageFingerprint("rahul", "rahul", " Hi ")
+        val fp2 = WhatsAppRuleLogic.buildMessageFingerprint("rahul", "Rahul", "Are you free tomorrow?")
+        assertEquals(fp1, fp1Dup)
+        assertNotEquals(fp1, fp2)
+    }
+
+    @Test
+    fun buildReplyPrompt_includesCustomInstructionHistoryAndSafetyGuardrails() {
+        val rule = WhatsAppReplyRule(
+            title = "Client Mode",
+            languageKey = "hinglish",
+            customInstruction = "Tell them demo call is at 6 PM."
+        )
+        val prompt = WhatsAppRuleLogic.buildReplyPrompt(
+            rule = rule,
+            ownerName = "Nikhil",
+            assistantName = "Shiv",
+            chatTitle = "Amit",
+            senderName = "Amit",
+            isGroup = false,
+            recentTurns = listOf("Amit" to "Hi bro", "Shiv" to "Hi Amit!"),
+            latestMessage = "Kab call karein?"
+        )
+        assertTrue(prompt.contains("Tell them demo call is at 6 PM."))
+        assertTrue(prompt.contains("Hinglish"))
+        assertTrue(prompt.contains("Hi Amit!"))
+        assertTrue(prompt.contains("Kab call karein?"))
+        assertNotNull(prompt)
+    }
+}

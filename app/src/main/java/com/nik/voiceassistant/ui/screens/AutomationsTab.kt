@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.animateContentSize
@@ -115,6 +116,7 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
     val activeRunningId = runningMacroId ?: running?.macroId
     val runningMacro = activeRunningId?.takeIf { it != dismissedRunningId }?.let { id -> automations.find { it.id == id } }
     var favoritesOnly by rememberSaveable { mutableStateOf(false) }
+    var hubSection by rememberSaveable { mutableStateOf("all") } // all | calls | whatsapp | macros
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
     var deleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var editMacro by rememberSaveable { mutableStateOf<String?>(null) }
@@ -132,29 +134,71 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
             }
         }
 
-        Row(Modifier.fillMaxWidth().padding(bottom = Spacing.s), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
-            FilterChip(selected = !favoritesOnly, onClick = { favoritesOnly = false }, label = { Text(stringResource(R.string.filter_all)) })
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(bottom = Spacing.s),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+        ) {
+            listOf(
+                "all" to "All",
+                "calls" to "Calls",
+                "whatsapp" to "WhatsApp",
+                "macros" to "Macros"
+            ).forEach { (key, label) ->
+                FilterChip(
+                    selected = !favoritesOnly && hubSection == key,
+                    onClick = {
+                        favoritesOnly = false
+                        hubSection = key
+                    },
+                    label = { Text(label) }
+                )
+            }
             FilterChip(
-                selected = favoritesOnly, onClick = { favoritesOnly = true },
+                selected = favoritesOnly, onClick = { favoritesOnly = !favoritesOnly },
                 label = { Text(stringResource(R.string.automations_favorites)) },
                 leadingIcon = { Icon(Icons.Filled.Star, contentDescription = null, modifier = Modifier.size(18.dp)) }
             )
         }
 
-        if (shown.isEmpty() && runningMacro == null) {
-            if (!favoritesOnly) {
-                com.nik.voiceassistant.ui.components.CallAutomationManagerBlock(
-                    initiallyExpanded = true,
-                    modifier = Modifier.padding(bottom = Spacing.s)
-                )
-            }
-            EmptyState(
-                icon = Icons.Outlined.Bolt,
-                title = stringResource(if (favoritesOnly) R.string.automations_no_favorites else R.string.automations_empty_title),
-                message = stringResource(R.string.automations_empty_body),
-                modifier = Modifier.weight(1f)
+        val showCallsBlock = !favoritesOnly && (hubSection == "all" || hubSection == "calls")
+        val showWhatsAppBlock = !favoritesOnly && (hubSection == "all" || hubSection == "whatsapp")
+        val showMacrosList = favoritesOnly || hubSection == "all" || hubSection == "macros"
+
+        if ((shown.isEmpty() && runningMacro == null) || !showMacrosList) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(Spacing.s),
+                contentPadding = PaddingValues(bottom = Spacing.l)
             ) {
-                Button(onClick = { showCreateDialog = true }) { Text(stringResource(R.string.automations_create)) }
+                if (showCallsBlock) {
+                    item(key = "call_automation_block") {
+                        com.nik.voiceassistant.ui.components.CallAutomationManagerBlock(
+                            initiallyExpanded = hubSection == "calls" || shown.isEmpty()
+                        )
+                    }
+                }
+                if (showWhatsAppBlock) {
+                    item(key = "wa_automation_block") {
+                        com.nik.voiceassistant.ui.components.WhatsAppAutomationManagerBlock(
+                            initiallyExpanded = hubSection == "whatsapp" || shown.isEmpty()
+                        )
+                    }
+                }
+                if (showMacrosList && shown.isEmpty()) {
+                    item(key = "macros_empty") {
+                        EmptyState(
+                            icon = Icons.Outlined.Bolt,
+                            title = stringResource(if (favoritesOnly) R.string.automations_no_favorites else R.string.automations_empty_title),
+                            message = stringResource(R.string.automations_empty_body),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.l)
+                        ) {
+                            Button(onClick = { showCreateDialog = true }) { Text(stringResource(R.string.automations_create)) }
+                        }
+                    }
+                }
             }
         } else {
             LazyColumn(
@@ -162,10 +206,18 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
                 verticalArrangement = Arrangement.spacedBy(Spacing.s),
                 contentPadding = PaddingValues(bottom = Spacing.l)
             ) {
-                if (!favoritesOnly) {
+                if (showCallsBlock) {
                     item(key = "call_automation_block") {
                         com.nik.voiceassistant.ui.components.CallAutomationManagerBlock(
-                            initiallyExpanded = false,
+                            initiallyExpanded = hubSection == "calls",
+                            modifier = Modifier.padding(bottom = Spacing.xs)
+                        )
+                    }
+                }
+                if (showWhatsAppBlock) {
+                    item(key = "wa_automation_block") {
+                        com.nik.voiceassistant.ui.components.WhatsAppAutomationManagerBlock(
+                            initiallyExpanded = hubSection == "whatsapp",
                             modifier = Modifier.padding(bottom = Spacing.xs)
                         )
                     }

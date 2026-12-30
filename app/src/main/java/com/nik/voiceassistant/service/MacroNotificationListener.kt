@@ -115,6 +115,26 @@ class MacroNotificationListener : NotificationListenerService() {
         DirectReplyManager.register(applicationContext, sbn, appLabel, title, text)
 
         if (!triggerMacros) return
+
+        // Route WhatsApp / WhatsApp Business messages into our multi-turn, group-aware auto-reply engine
+        if (sbn.packageName in VOIP_CALL_PACKAGES &&
+            (notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0 &&
+            title.isNotBlank() && text.isNotBlank()
+        ) {
+            val waMeta = extractWhatsAppMeta(notification, title, text)
+            if (!waMeta.isSelfMessage) {
+                WhatsAppAutoReplyEngine.onIncomingMessage(
+                    context = applicationContext,
+                    notificationKey = sbn.key,
+                    packageName = sbn.packageName,
+                    chatTitle = waMeta.chatTitle,
+                    senderName = waMeta.senderName,
+                    messageText = waMeta.messageText,
+                    isGroup = waMeta.isGroup
+                )
+            }
+        }
+
         if (title.isBlank() && text.isBlank()) {
             Log.d(TAG, "Notification has no text/title, skipping macro match: ${sbn.packageName}")
             return
@@ -184,6 +204,70 @@ class MacroNotificationListener : NotificationListenerService() {
         }
 
         return Pair(title.trim(), text.trim())
+    }
+
+    private data class WhatsAppMeta(
+        val chatTitle: String,
+        val senderName: String,
+        val messageText: String,
+        val isGroup: Boolean,
+        val isSelfMessage: Boolean
+    )
+
+    private fun extractWhatsAppMeta(notification: Notification, fallbackTitle: String, fallbackText: String): WhatsAppMeta {
+        val extras = notification.extras
+        var isGroup = extras?.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false) == true
+        var chatTitle = fallbackTitle
+        var senderName = fallbackTitle
+        var messageText = fallbackText
+        var isSelf = false
+
+        try {
+            val ms = androidx.core.app.NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notification)
+            if (ms != null) {
+                if (ms.isGroupConversation) isGroup = true
+                val convTitle = ms.conversationTitle?.toString()?.trim().orEmpty()
+                if (convTitle.isNotEmpty()) {
+                    chatTitle = convTitle
+                }
+                val last = ms.messages.lastOrNull()
+                if (last != null) {
+                    val personName = last.person?.name?.toString()?.trim().orEmpty()
+                    val selfName = ms.user.name?.toString()?.trim().orEmpty()
+                    if (personName.isNotEmpty()) {
+                        senderName = personName
+                        if (selfName.isNotEmpty() && personName.equals(selfName, ignoreCase = true)) {
+                            isSelf = true
+                        }
+                    } else if (selfName.isNotEmpty() && last.person == null) {
+                        isSelf = true
+                    }
+                    val lastText = last.text?.toString()?.trim().orEmpty()
+                    if (lastText.isNotEmpty()) messageText = lastText
+                }
+            }
+        } catch (_: Exception) {}
+
+        // Secondary fallback: WhatsApp sometimes encodes group title as "GroupName (3 messages): Sender" or "GroupName: Sender"
+        if (!isGroup && fallbackTitle.contains(": ")) {
+            val left = fallbackTitle.substringBefore(": ").trim()
+            val right = fallbackTitle.substringAfter(": ").trim()
+            if (left.isNotEmpty() && right.isNotEmpty() && !left.equals(right, ignoreCase = true)) {
+                isGroup = true
+                chatTitle = left.replace(Regex("""\s*\(\d+\s+messages?\)\s*$""", RegexOption.IGNORE_CASE), "").trim()
+                senderName = right
+            }
+        } else {
+            chatTitle = chatTitle.replace(Regex("""\s*\(\d+\s+messages?\)\s*$""", RegexOption.IGNORE_CASE), "").trim()
+        }
+
+        return WhatsAppMeta(
+            chatTitle = chatTitle.ifBlank { fallbackTitle },
+            senderName = senderName.ifBlank { chatTitle },
+            messageText = messageText.ifBlank { fallbackText },
+            isGroup = isGroup,
+            isSelfMessage = isSelf
+        )
     }
 
     /**

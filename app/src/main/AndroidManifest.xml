@@ -206,6 +206,11 @@
             android:name=".service.ScheduledCallReceiver"
             android:exported="false" />
 
+        <!-- Handles Send / Ignore buttons on WhatsApp Draft-First auto-reply notifications -->
+        <receiver
+            android:name=".service.WhatsAppDraftActionReceiver"
+            android:exported="false" />
+
         <!-- Notification actions for Send to Shiv / Take Over / Resume / End Call -->
         <receiver
             android:name=".service.CallHandoffActionReceiver"
