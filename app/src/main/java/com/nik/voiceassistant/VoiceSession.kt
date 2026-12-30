@@ -2610,6 +2610,22 @@ class VoiceSession private constructor(val context: Context) {
                 append(" On the greeting, introduce yourself briefly as ${_assistantName.value}, $owner's assistant, and IMMEDIATELY execute the custom call rule above.")
             }
             if (!isAutonomousOutgoing && customRuleInstruction.isBlank()) append(notePart)
+            val callKbTier = if (customRuleInstruction.isNotBlank() || isAutonomousOutgoing) {
+                com.nik.voiceassistant.data.knowledge.KnowledgeTrustTier.CLIENT_EXTERNAL
+            } else {
+                com.nik.voiceassistant.data.knowledge.KnowledgeTrustTier.PUBLIC_EXTERNAL
+            }
+            val callKb = com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore.promptContextFor(
+                context = context,
+                query = "$callerLabel $outgoingPurpose $customRuleInstruction",
+                tier = callKbTier,
+                limit = 3,
+                maxChars = 700
+            )
+            if (callKb.isNotBlank()) {
+                append(" APPROVED PERSONAL / BUSINESS KNOWLEDGE (safe to share accurately when caller asks): ")
+                append(callKb.replace('\n', ' '))
+            }
         }
         audioTrackManager.externalUplinkMuted = false
         desiredCallMuteUserMic = muteUserMic
@@ -3145,10 +3161,25 @@ class VoiceSession private constructor(val context: Context) {
                 "\n\nFAST ACTION MODE IS ON: Act silently. Do NOT speak or narrate while working — no \"theek hai\", no step-by-step commentary. Just do the actions. Speak ONLY once: after the very last action, say one short line reporting the final result or asking what's next."
             else ""
             val memorySnippet = com.nik.voiceassistant.data.memory.MemoryStore.topFactsSummary(context, maxChars = 650)
-            val memorySection = if (memorySnippet.isNotBlank())
-                "\n\nSAVED USER MEMORY (preferences, aliases & standing facts — use remember_fact/recall_memory/forget_fact to manage):\n$memorySnippet"
-            else
-                "\n\nLONG-TERM MEMORY: You can call remember_fact to save useful user preferences/rules/contact notes (never passwords/OTPs/PINs) and recall_memory to look them up later."
+            val kbSnippet = com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore.promptContextFor(
+                context = context,
+                query = "",
+                tier = com.nik.voiceassistant.data.knowledge.KnowledgeTrustTier.OWNER_PRIVATE,
+                limit = 5,
+                maxChars = 800
+            )
+            val memorySection = buildString {
+                if (memorySnippet.isNotBlank()) {
+                    append("\n\nSAVED USER MEMORY (preferences, aliases & standing facts — use remember_fact/recall_memory/forget_fact to manage):\n$memorySnippet")
+                } else {
+                    append("\n\nLONG-TERM MEMORY: You can call remember_fact to save useful user preferences/rules/contact notes (never passwords/OTPs/PINs) and recall_memory to look them up later.")
+                }
+                if (kbSnippet.isNotBlank()) {
+                    append("\n\nKNOWLEDGE BASE (use search_knowledge/add_knowledge to query or add Q&As, schedules, docs & contact notes):\n$kbSnippet")
+                } else {
+                    append("\nKNOWLEDGE BASE: Use search_knowledge / add_knowledge to manage user schedules, services, docs, and Q&A snippets.")
+                }
+            }
             DEFAULT_INSTRUCTIONS
                 .replace("{NAME}", _assistantName.value)
                 .replace("{SELF}", toolExecutor.selfDescription())

@@ -11,14 +11,21 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.nik.voiceassistant.R
 import com.nik.voiceassistant.SecurePrefs
+import com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore
+import com.nik.voiceassistant.data.knowledge.KnowledgeLogic
+import com.nik.voiceassistant.data.knowledge.KnowledgeTrustTier
+import com.nik.voiceassistant.data.whatsapp.WhatsAppMatcherType
 import com.nik.voiceassistant.data.whatsapp.WhatsAppReplyLog
 import com.nik.voiceassistant.data.whatsapp.WhatsAppReplyMode
+import com.nik.voiceassistant.data.whatsapp.WhatsAppReplyRule
 import com.nik.voiceassistant.data.whatsapp.WhatsAppRuleLogic
 import com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore
 import com.nik.voiceassistant.security.Redactor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -43,10 +50,26 @@ object WhatsAppAutoReplyEngine {
     private const val MAX_REPLIES_PER_HOUR = 45
     private const val MAX_HISTORY_TURNS = 8
     private const val SENT_ECHO_WINDOW_MS = 30_000L
+    private const val COALESCE_DELAY_MS = 1_500L
+    private const val BURST_WINDOW_MS = 5 * 60_000L
+    private const val BURST_MAX_IN_WINDOW = 6
+    private const val BURST_PAUSE_MS = 15 * 60_000L
 
     const val ACTION_DRAFT_SEND = "com.nik.voiceassistant.wa.DRAFT_SEND"
     const val ACTION_DRAFT_IGNORE = "com.nik.voiceassistant.wa.DRAFT_IGNORE"
     const val EXTRA_DRAFT_ID = "draft_id"
+
+    private data class CoalescedBatch(
+        var notificationKey: String,
+        val packageName: String,
+        val chatTitle: String,
+        var senderName: String,
+        val isGroup: Boolean,
+        val rule: WhatsAppReplyRule,
+        val ownerName: String,
+        val assistantName: String,
+        val messages: MutableList<String> = mutableListOf()
+    )
 
     private data class PendingDraft(
         val id: String,
@@ -73,6 +96,10 @@ object WhatsAppAutoReplyEngine {
     private val chatHistory = ConcurrentHashMap<String, ArrayDeque<Pair<String, String>>>()
     private val recentSentByChat = ConcurrentHashMap<String, ArrayDeque<Pair<Long, String>>>()
     private val pendingDrafts = ConcurrentHashMap<String, PendingDraft>()
+    private val pendingBatches = ConcurrentHashMap<String, CoalescedBatch>()
+    private val batchJobs = ConcurrentHashMap<String, Job>()
+    private val chatBurstTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val chatPausedUntil = ConcurrentHashMap<String, Long>()
     private val hourlySentTimes = ArrayDeque<Long>()
 
     fun onIncomingMessage(
@@ -155,33 +182,97 @@ object WhatsAppAutoReplyEngine {
             nowMs = now
         ) ?: return
 
-        // 5. Per-chat cooldown (default 0s = reply to EVERY new message naturally)
+        // 5. Per-chat burst anti-loop circuit breaker (stops bot-to-bot infinite ping-pong)
+        val pausedUntil = chatPausedUntil[chatKey] ?: 0L
+        if (now < pausedUntil) {
+            Log.w(TAG, "Anti-loop pause active for '$cleanChat'")
+            return
+        }
+        val burstQueue = chatBurstTimestamps.getOrPut(chatKey) { ArrayDeque() }
+        val burstTripped = synchronized(burstQueue) {
+            val cutoff = now - BURST_WINDOW_MS
+            while (burstQueue.isNotEmpty() && burstQueue.first() < cutoff) burstQueue.removeFirst()
+            KnowledgeLogic.isChatBurstExceeded(burstQueue.toList(), now, BURST_MAX_IN_WINDOW, BURST_WINDOW_MS)
+        }
+        if (burstTripped) {
+            chatPausedUntil[chatKey] = now + BURST_PAUSE_MS
+            Log.w(TAG, "Per-chat burst limit hit ($BURST_MAX_IN_WINDOW in 5m) — pausing auto-reply in '$cleanChat' for 15m")
+            WhatsAppRuleStore.appendLog(
+                app,
+                WhatsAppReplyLog(
+                    chatTitle = cleanChat,
+                    sender = cleanSender,
+                    isGroup = effectiveIsGroup,
+                    incomingPreview = cleanMsg,
+                    replyPreview = "Auto-paused 15m (anti-loop burst guard)",
+                    ruleTitle = matchedRule.title,
+                    status = "Paused"
+                )
+            )
+            return
+        }
+
+        // 6. Per-chat cooldown (default 0s = reply to EVERY new message naturally)
         val lastAt = lastReplyTimeByChat[chatKey] ?: 0L
         if (!WhatsAppRuleLogic.isCooldownElapsed(lastAt, matchedRule.cooldownSeconds, now)) {
             Log.d(TAG, "Cooldown active for '$cleanChat' (${matchedRule.cooldownSeconds}s)")
             return
         }
 
-        // 6. Hourly runaway safety cap
-        if (!checkAndReserveHourlyQuota(now)) {
-            Log.w(TAG, "WhatsApp hourly auto-reply cap ($MAX_REPLIES_PER_HOUR) reached")
-            return
-        }
-
-        // Reserve timestamp immediately to avoid double-sending concurrent updates
-        lastReplyTimeByChat[chatKey] = now
-
-        scope.launch {
-            val history = snapshotHistory(chatKey)
-            val prompt = WhatsAppRuleLogic.buildReplyPrompt(
-                rule = matchedRule,
-                ownerName = ownerName,
-                assistantName = assistantName,
+        // 7. Coalesce rapid consecutive bubbles from the same chat over 1.5s into ONE smart reply
+        val batch = pendingBatches.compute(chatKey) { _, existing ->
+            (existing ?: CoalescedBatch(
+                notificationKey = notificationKey,
+                packageName = packageName,
                 chatTitle = cleanChat,
                 senderName = cleanSender,
                 isGroup = effectiveIsGroup,
+                rule = matchedRule,
+                ownerName = ownerName,
+                assistantName = assistantName
+            )).apply {
+                this.notificationKey = notificationKey
+                this.senderName = cleanSender
+                if (messages.size < 6) messages.add(cleanMsg)
+            }
+        } ?: return
+
+        batchJobs[chatKey]?.cancel()
+        batchJobs[chatKey] = scope.launch {
+            delay(COALESCE_DELAY_MS)
+            val ready = pendingBatches.remove(chatKey) ?: return@launch
+            val flushNow = System.currentTimeMillis()
+            if (!checkAndReserveHourlyQuota(flushNow)) {
+                Log.w(TAG, "WhatsApp hourly auto-reply cap ($MAX_REPLIES_PER_HOUR) reached")
+                return@launch
+            }
+            lastReplyTimeByChat[chatKey] = flushNow
+            synchronized(burstQueue) { burstQueue.addLast(flushNow) }
+
+            val combinedIncoming = ready.messages.joinToString("\n").trim()
+            val trustTier = when (ready.rule.matcherType) {
+                WhatsAppMatcherType.SPECIFIC_CONTACTS -> KnowledgeTrustTier.CLIENT_EXTERNAL
+                WhatsAppMatcherType.ALL_PERSONAL -> KnowledgeTrustTier.CONTACT_EXTERNAL
+                WhatsAppMatcherType.SPECIFIC_GROUPS -> KnowledgeTrustTier.PUBLIC_EXTERNAL
+            }
+            val kbContext = KnowledgeBaseStore.promptContextFor(
+                context = app,
+                query = "${ready.chatTitle} $combinedIncoming",
+                tier = trustTier,
+                limit = 3,
+                maxChars = 650
+            )
+            val history = snapshotHistory(chatKey)
+            val prompt = WhatsAppRuleLogic.buildReplyPrompt(
+                rule = ready.rule,
+                ownerName = ready.ownerName,
+                assistantName = ready.assistantName,
+                chatTitle = ready.chatTitle,
+                senderName = ready.senderName,
+                isGroup = ready.isGroup,
                 recentTurns = history,
-                latestMessage = Redactor.forModel(cleanMsg)
+                latestMessage = Redactor.forModel(combinedIncoming),
+                knowledgeContext = kbContext
             )
             val reply = generateReplyText(app, prompt)?.trim()
                 ?.removeSurrounding("\"")
@@ -190,36 +281,36 @@ object WhatsAppAutoReplyEngine {
                 .orEmpty()
 
             if (reply.isBlank()) {
-                Log.w(TAG, "Empty AI reply generated for '$cleanChat'")
+                Log.w(TAG, "Empty AI reply generated for '${ready.chatTitle}'")
                 return@launch
             }
 
-            if (matchedRule.replyMode == WhatsAppReplyMode.DRAFT_FIRST) {
+            if (ready.rule.replyMode == WhatsAppReplyMode.DRAFT_FIRST) {
                 val draftId = java.util.UUID.randomUUID().toString()
                 val notifId = NOTIF_DRAFT_BASE + (draftId.hashCode() and 0xFF)
                 val draft = PendingDraft(
                     id = draftId,
                     notifId = notifId,
-                    notificationKey = notificationKey,
-                    packageName = packageName,
-                    chatTitle = cleanChat,
-                    senderName = cleanSender,
-                    isGroup = effectiveIsGroup,
-                    incomingText = cleanMsg,
+                    notificationKey = ready.notificationKey,
+                    packageName = ready.packageName,
+                    chatTitle = ready.chatTitle,
+                    senderName = ready.senderName,
+                    isGroup = ready.isGroup,
+                    incomingText = combinedIncoming,
                     replyText = reply,
-                    ruleTitle = matchedRule.title
+                    ruleTitle = ready.rule.title
                 )
                 pendingDrafts[draftId] = draft
                 postDraftNotification(app, draft)
                 WhatsAppRuleStore.appendLog(
                     app,
                     WhatsAppReplyLog(
-                        chatTitle = cleanChat,
-                        sender = cleanSender,
-                        isGroup = effectiveIsGroup,
-                        incomingPreview = cleanMsg,
+                        chatTitle = ready.chatTitle,
+                        sender = ready.senderName,
+                        isGroup = ready.isGroup,
+                        incomingPreview = combinedIncoming,
                         replyPreview = reply,
-                        ruleTitle = matchedRule.title,
+                        ruleTitle = ready.rule.title,
                         status = "Draft"
                     )
                 )
@@ -229,15 +320,15 @@ object WhatsAppAutoReplyEngine {
             // Auto-send headlessly via DirectReplyManager
             dispatchReplyAndRecord(
                 context = app,
-                notificationKey = notificationKey,
+                notificationKey = ready.notificationKey,
                 chatKey = chatKey,
-                packageName = packageName,
-                chatTitle = cleanChat,
-                senderName = cleanSender,
-                isGroup = effectiveIsGroup,
-                incomingText = cleanMsg,
+                packageName = ready.packageName,
+                chatTitle = ready.chatTitle,
+                senderName = ready.senderName,
+                isGroup = ready.isGroup,
+                incomingText = combinedIncoming,
                 replyText = reply,
-                ruleTitle = matchedRule.title
+                ruleTitle = ready.rule.title
             )
         }
     }

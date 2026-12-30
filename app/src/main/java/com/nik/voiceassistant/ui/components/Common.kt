@@ -126,14 +126,21 @@ fun SectionCard(
     subtitle: String? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val scheme = MaterialTheme.colorScheme
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         border = androidx.compose.foundation.BorderStroke(
             width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+            brush = androidx.compose.ui.graphics.Brush.linearGradient(
+                listOf(
+                    scheme.primary.copy(alpha = 0.28f),
+                    scheme.outlineVariant.copy(alpha = 0.45f),
+                    scheme.outlineVariant.copy(alpha = 0.18f)
+                )
+            )
         ),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+        colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow)
     ) {
         Column(Modifier.padding(Spacing.m)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.semantics(mergeDescendants = true) { heading() }) {

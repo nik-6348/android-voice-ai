@@ -469,6 +469,26 @@ class DeviceToolExecutor(
             )
         ),
         function(
+            "search_knowledge",
+            "Searches the encrypted on-device Knowledge Base (personal schedule, portfolio, services, Q&A answers, uploaded docs, and per-contact notes).",
+            optional = listOf(
+                "query" to param("string", "Topic or keywords to search; leave empty for latest entries")
+            )
+        ),
+        function(
+            "add_knowledge",
+            "Saves an entry to the encrypted Knowledge Base with privacy scoping for voice chat, calls, and WhatsApp auto-replies.",
+            required = listOf(
+                "title" to param("string", "Short clear title, e.g. 'Work Schedule' or 'Freelance Rates'"),
+                "content" to param("string", "Detailed answer, note, or doc text")
+            ),
+            optional = listOf(
+                "scope" to param("string", "Privacy level", enum = listOf("public_callers", "contacts_only", "clients_business", "owner_only")),
+                "type" to param("string", "Entry type", enum = listOf("profile", "qa", "doc", "contact_note")),
+                "tags" to param("string", "Comma-separated keywords for retrieval")
+            )
+        ),
+        function(
             "get_time",
             "Returns the phone's current local date, time, day of week, and timezone — live from the device. " +
                 "Call this whenever the user asks what time or date it is, or when you need the current time for a calculation. " +
@@ -637,6 +657,7 @@ class DeviceToolExecutor(
         "find_contact", "list_recent_messages", "list_automations",
         "web_search", "research", "get_time", "show_choices",
         "remember_fact", "recall_memory", "forget_fact",
+        "search_knowledge",
         "create_automation", "edit_automation", "delete_automation",
         "schedule_ai_call", "add_incoming_call_rule", "list_call_automations", "manage_call_automation",
         "end_conversation", "wait"
@@ -1037,6 +1058,54 @@ class DeviceToolExecutor(
                     val removed = com.nik.voiceassistant.data.memory.MemoryStore.forget(context, key)
                     if (removed != null) mapOf("success" to true, "forgotten" to removed.key)
                     else mapOf("success" to false, "error" to "No saved memory matches '$key'")
+                }
+
+                "search_knowledge" -> {
+                    val query = str("query").orEmpty()
+                    val hits = com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore.search(
+                        context = context,
+                        query = query,
+                        tier = com.nik.voiceassistant.data.knowledge.KnowledgeTrustTier.OWNER_PRIVATE,
+                        limit = 5
+                    )
+                    mapOf(
+                        "count" to hits.size,
+                        "results" to hits.map { h ->
+                            mapOf(
+                                "id" to h.entryId,
+                                "title" to h.title,
+                                "snippet" to h.snippet,
+                                "scope" to h.scope.key,
+                                "type" to h.type.key
+                            )
+                        }
+                    )
+                }
+
+                "add_knowledge" -> {
+                    val title = str("title") ?: return mapOf("error" to "Give a title for this knowledge item")
+                    val content = str("content") ?: return mapOf("error" to "Give the content for this knowledge item")
+                    val scope = com.nik.voiceassistant.data.knowledge.KnowledgeScope.fromKey(str("scope"))
+                    val type = com.nik.voiceassistant.data.knowledge.KnowledgeEntryType.fromKey(str("type"))
+                    val tags = str("tags").orEmpty()
+                    val entry = com.nik.voiceassistant.data.knowledge.KnowledgeEntry(
+                        title = title,
+                        content = content,
+                        type = type,
+                        scope = scope,
+                        tags = tags
+                    )
+                    com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore.upsert(context, entry).fold(
+                        onSuccess = { saved ->
+                            mapOf(
+                                "success" to true,
+                                "saved" to mapOf("id" to saved.id, "title" to saved.title, "scope" to saved.scope.key)
+                            )
+                        },
+                        onFailure = { err ->
+                            mapOf("success" to false, "error" to (err.message ?: "Could not save knowledge entry"))
+                        }
+                    )
                 }
 
                 "schedule_followup" -> {

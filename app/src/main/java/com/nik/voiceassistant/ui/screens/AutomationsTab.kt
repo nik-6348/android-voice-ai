@@ -116,7 +116,7 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
     val activeRunningId = runningMacroId ?: running?.macroId
     val runningMacro = activeRunningId?.takeIf { it != dismissedRunningId }?.let { id -> automations.find { it.id == id } }
     var favoritesOnly by rememberSaveable { mutableStateOf(false) }
-    var hubSection by rememberSaveable { mutableStateOf("all") } // all | calls | whatsapp | macros
+    var hubSection by rememberSaveable { mutableStateOf("all") } // all | calls | whatsapp | knowledge | macros
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
     var deleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var editMacro by rememberSaveable { mutableStateOf<String?>(null) }
@@ -145,6 +145,7 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
                 "all" to "All",
                 "calls" to "Calls",
                 "whatsapp" to "WhatsApp",
+                "knowledge" to "Knowledge",
                 "macros" to "Macros"
             ).forEach { (key, label) ->
                 FilterChip(
@@ -165,6 +166,7 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
 
         val showCallsBlock = !favoritesOnly && (hubSection == "all" || hubSection == "calls")
         val showWhatsAppBlock = !favoritesOnly && (hubSection == "all" || hubSection == "whatsapp")
+        val showKnowledgeBlock = !favoritesOnly && (hubSection == "all" || hubSection == "knowledge")
         val showMacrosList = favoritesOnly || hubSection == "all" || hubSection == "macros"
 
         if ((shown.isEmpty() && runningMacro == null) || !showMacrosList) {
@@ -184,6 +186,13 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
                     item(key = "wa_automation_block") {
                         com.nik.voiceassistant.ui.components.WhatsAppAutomationManagerBlock(
                             initiallyExpanded = hubSection == "whatsapp" || shown.isEmpty()
+                        )
+                    }
+                }
+                if (showKnowledgeBlock) {
+                    item(key = "kb_manager_block") {
+                        com.nik.voiceassistant.ui.components.KnowledgeBaseManagerBlock(
+                            initiallyExpanded = hubSection == "knowledge"
                         )
                     }
                 }
@@ -218,6 +227,14 @@ fun AutomationsTab(viewModel: VoiceAssistantViewModel) {
                     item(key = "wa_automation_block") {
                         com.nik.voiceassistant.ui.components.WhatsAppAutomationManagerBlock(
                             initiallyExpanded = hubSection == "whatsapp",
+                            modifier = Modifier.padding(bottom = Spacing.xs)
+                        )
+                    }
+                }
+                if (showKnowledgeBlock) {
+                    item(key = "kb_manager_block") {
+                        com.nik.voiceassistant.ui.components.KnowledgeBaseManagerBlock(
+                            initiallyExpanded = hubSection == "knowledge",
                             modifier = Modifier.padding(bottom = Spacing.xs)
                         )
                     }
