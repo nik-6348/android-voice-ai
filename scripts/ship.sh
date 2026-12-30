@@ -16,6 +16,9 @@ cd "$ROOT_DIR"
 
 ANDROID_SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 ADB_BIN="${ANDROID_SDK}/platform-tools/adb"
+if [ ! -x "$ADB_BIN" ]; then
+  ADB_BIN="$(command -v adb || true)"
+fi
 
 GREEN='\033[0;32m'
 CYAN='\033[0;36m'
@@ -250,10 +253,26 @@ PY
 ok "Archived production bundle -> ${BUNDLE_DIR}"
 info "SHA-256: ${APK_SHA256} (${APK_SIZE} bytes, signed=${IS_SIGNED})"
 
-# 6. Install to connected Android device (preserving all app data via -r)
+# 6. Install to connected Android device (auto-discovering mDNS Wi-Fi ADB if needed, preserving all app data via -r)
 info "Step 4/4: Checking for connected Android device..."
 if [ "$IS_SIGNED" = true ] && [ -x "$ADB_BIN" ]; then
   CONNECTED_DEV="$("$ADB_BIN" devices | awk 'NR>1 && $2=="device" {print $1; exit}')"
+  if [ -z "$CONNECTED_DEV" ]; then
+    # Auto-discover Moto (ZA222...) or any wireless _adb._tcp / _adb-tls-connect._tcp mDNS endpoint
+    MDNS_TARGET="$("$ADB_BIN" mdns services 2>/dev/null | awk '/_adb\._tcp/ && /ZA222SGKL6/ {print $3; exit}')"
+    if [ -z "$MDNS_TARGET" ]; then
+      MDNS_TARGET="$("$ADB_BIN" mdns services 2>/dev/null | awk '/_adb-tls-connect\._tcp/ && /ZA222SGKL6/ {print $3; exit}')"
+    fi
+    if [ -n "$MDNS_TARGET" ]; then
+      info "Discovered phone over Wi-Fi mDNS (${MDNS_TARGET}) — connecting..."
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 4 "$ADB_BIN" connect "$MDNS_TARGET" >/dev/null 2>&1 || true
+      else
+        "$ADB_BIN" connect "$MDNS_TARGET" >/dev/null 2>&1 || true
+      fi
+      CONNECTED_DEV="$("$ADB_BIN" devices | awk 'NR>1 && $2=="device" {print $1; exit}')"
+    fi
+  fi
   if [ -n "$CONNECTED_DEV" ]; then
     info "Installing signed release over existing app on ${CONNECTED_DEV} (data preserved)..."
     "$ADB_BIN" -s "$CONNECTED_DEV" install -r -d "$OUT_APK"

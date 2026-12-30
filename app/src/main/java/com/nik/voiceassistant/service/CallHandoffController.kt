@@ -621,9 +621,14 @@ object CallHandoffController {
             }
 
             TelephonyManager.CALL_STATE_IDLE -> {
+                val prev = _state.value
+                // Never let cellular CALL_STATE_IDLE wipe an active or ringing WhatsApp VoIP call!
+                if (prev.isVoipCall && prev.phase != Phase.IDLE) {
+                    Log.i(TAG, "Ignoring cellular CALL_STATE_IDLE while VoIP call is active (phase=${prev.phase})")
+                    return
+                }
                 cancelAutoAnswer()
                 pendingOutgoingAiCall = null
-                val prev = _state.value
                 answeringNow = false
                 val wasShiv = shivHandledThisCall || prev.phase == Phase.SHIV_ACTIVE || prev.phase == Phase.SHIV_PAUSED
                 val session = VoiceSession.get(context)
@@ -720,7 +725,11 @@ object CallHandoffController {
                 displayCaller
             )
             activeMatchedRule = matchedRule
-            val shouldAutoAnswer = matchedRule?.autoAnswer ?: cur.awayMode
+            val shouldAutoAnswer = com.nik.voiceassistant.data.call.CallAutomationLogic.shouldAutoAnswerIncoming(
+                excluded = false,
+                awayMode = cur.awayMode,
+                matchedRule = matchedRule
+            )
             val delaySec = (matchedRule?.autoAnswerDelaySec ?: cur.autoAnswerDelaySec).coerceIn(3, 45)
             _state.value = cur.copy(
                 phase = Phase.RINGING,
@@ -735,7 +744,8 @@ object CallHandoffController {
                     else -> "Tap Send to Shiv"
                 }
             )
-            Log.i(TAG, "VoIP RINGING: $displayCaller (away=${cur.awayMode}, rule=${matchedRule?.title}, repeat=$alreadyRinging)")
+            Log.i(TAG, "VoIP RINGING: $displayCaller (away=${cur.awayMode}, rule=${matchedRule?.title}, repeat=$alreadyRinging, hasAnswerPi=${voipAnswerIntent != null})")
+            updateNotification(context)
             if (shouldAutoAnswer && autoAnswerJob == null) startAutoAnswerCountdown(delaySec, matchedRule?.title)
         } else if (!isIncoming && cur.phase == Phase.IDLE) {
             shivHandledThisCall = false
@@ -855,7 +865,8 @@ object CallHandoffController {
                 updateNotification(ctx)
                 ShizukuCallBridge.ensureBound(2000L)
                 val answered = if (isVoip) {
-                    runCatching { voipAnswerIntent?.send(); voipAnswerIntent != null }.getOrDefault(false)
+                    val piSent = sendBackgroundAllowedPendingIntent(ctx, voipAnswerIntent)
+                    if (piSent) true else answerCallBestEffort(ctx)
                 } else {
                     answerCallBestEffort(ctx)
                 }
@@ -962,7 +973,7 @@ object CallHandoffController {
         val ctx = appContext ?: return
         cancelAutoAnswer()
         if (_state.value.isVoipCall) {
-            val sent = runCatching { voipEndIntent?.send(); voipEndIntent != null }.getOrDefault(false)
+            val sent = sendBackgroundAllowedPendingIntent(ctx, voipEndIntent)
             Log.i(TAG, "endCall (VoIP) -> $sent")
             val pkg = voipPackage ?: "com.whatsapp"
             onVoipCallEnded(ctx, pkg)
@@ -975,6 +986,29 @@ object CallHandoffController {
                 VoiceSession.get(ctx).finishCallHandoffSession()
             }
         }
+    }
+
+    /**
+     * Fires a PendingIntent with Android 14+ BAL opt-in so WhatsApp Answer / Decline actions are
+     * never silently dropped by background activity start restrictions.
+     */
+    private fun sendBackgroundAllowedPendingIntent(context: Context, pi: PendingIntent?): Boolean {
+        if (pi == null) return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val opts = android.app.ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                    .toBundle()
+                pi.send(context, 0, null, null, null, null, opts)
+            } else {
+                pi.send()
+            }
+            true
+        }.onFailure {
+            Log.w(TAG, "PendingIntent.send failed: ${it.message}")
+        }.getOrDefault(false)
     }
 
     @SuppressLint("MissingPermission")
