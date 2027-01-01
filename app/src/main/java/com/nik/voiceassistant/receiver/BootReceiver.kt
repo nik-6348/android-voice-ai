@@ -26,9 +26,16 @@ class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        // Exported for the system's boot broadcasts: anything else (another app's explicit intent) is ignored
-        if (action !in BOOT_ACTIONS) return
-        Log.i(TAG, "Received boot/update event: $action")
+        val isBootOrReplace = action in BOOT_ACTIONS
+        val isUnlock = action == Intent.ACTION_USER_UNLOCKED
+        // Exported for the system's boot/unlock broadcasts: anything else is ignored
+        if (!isBootOrReplace && !isUnlock) return
+        Log.i(TAG, "Received system event: $action")
+
+        // On first user unlock after reboot (with Wi-Fi ready), wake Shizuku automatically without needing a PC
+        com.nik.voiceassistant.shizuku.ShizukuAutoStarter.onBootOrUnlock(context, action)
+
+        if (!isBootOrReplace) return
 
         // Screen control switched off for a payment app before the reboot comes back on
         PaymentGuard.restore(context)

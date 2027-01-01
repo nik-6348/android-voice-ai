@@ -45,6 +45,9 @@ class VoicePersonaLogicTest {
         )
         assertTrue(clause.contains("bol rahi hoon"))
         assertTrue(clause.contains("FEMALE VOICE ACTIVE"))
+        assertTrue(clause.contains("20-year-old young Indian"))
+        assertTrue(clause.contains("Haan ji"))
+        assertTrue(clause.contains("Sorry, ek baar phir se bata sakte hain?"))
 
         val farewell = VoicePersonaLogic.callWrapUpFarewellExamples("Nikhil", VoicePersonaLogic.VoiceGender.FEMALE)
         assertTrue(farewell.contains("bata dungi"))
@@ -71,5 +74,15 @@ class VoicePersonaLogicTest {
         )
         assertTrue(waPrompt.contains("kar rahi hoon"))
         assertFalse(waPrompt.contains("assistant to"))
+
+        val whisper = VoicePersonaLogic.buildWhisperDirectivePrompt(
+            assistantName = "Shiv",
+            ownerName = "Nikhil",
+            gender = VoicePersonaLogic.VoiceGender.FEMALE,
+            instruction = "isko bolo main kal 5 baje aaunga"
+        )
+        assertTrue(whisper.contains("NEVER repeat or quote these words verbatim"))
+        assertTrue(whisper.contains("translate first-person"))
+        assertTrue(whisper.contains("Nikhil"))
     }
 }

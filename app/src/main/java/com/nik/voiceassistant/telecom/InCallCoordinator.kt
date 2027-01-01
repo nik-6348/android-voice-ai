@@ -11,10 +11,16 @@ import android.telecom.CallAudioState
 import android.telecom.InCallService
 import android.telecom.VideoProfile
 import android.util.Log
+import com.nik.voiceassistant.data.dialer.T9DialerLogic
 import com.nik.voiceassistant.service.CallHandoffController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -69,14 +75,20 @@ object InCallCoordinator {
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val contactNameCache = ConcurrentHashMap<String, String>()
+
+    @Volatile private var appContext: Context? = null
     @Volatile private var boundService: InCallService? = null
     @Volatile private var proximityLock: PowerManager.WakeLock? = null
 
     fun attachService(svc: InCallService?) {
+        if (svc != null) appContext = svc.applicationContext
         boundService = svc
         if (svc == null) {
             releaseProximityLock()
             activeCalls.clear()
+            contactNameCache.clear()
             synchronized(callIds) {
                 callIds.clear()
                 callConnectedTimes.clear()
@@ -86,6 +98,7 @@ object InCallCoordinator {
     }
 
     fun onCallAdded(context: Context, call: Call) {
+        appContext = context.applicationContext
         val id = synchronized(callIds) {
             callIds.getOrPut(call) { "call_${System.nanoTime()}" }
         }
@@ -119,6 +132,7 @@ object InCallCoordinator {
         activeCalls.remove(call)
         val id = synchronized(callIds) { callIds.remove(call) }
         if (id != null) synchronized(callIds) { callConnectedTimes.remove(id) }
+        if (activeCalls.isEmpty()) contactNameCache.clear()
         publishSnapshots()
         updateProximityLock(context)
     }
@@ -151,6 +165,37 @@ object InCallCoordinator {
         if (target.state == Call.STATE_HOLDING) target.unhold() else target.hold()
     }
 
+    fun canHoldPrimaryCall(): Boolean {
+        val snap = _uiState.value.primaryCall ?: return false
+        val target = findCall(snap.id) ?: return false
+        val caps = target.details?.callCapabilities ?: 0
+        val supportsHold = (caps and Call.Details.CAPABILITY_SUPPORT_HOLD) != 0 ||
+            (caps and Call.Details.CAPABILITY_HOLD) != 0
+        return supportsHold && (target.state == Call.STATE_ACTIVE || target.state == Call.STATE_HOLDING)
+    }
+
+    fun isPrimaryCallHolding(): Boolean {
+        val snap = _uiState.value.primaryCall ?: return false
+        val target = findCall(snap.id) ?: return false
+        return target.state == Call.STATE_HOLDING
+    }
+
+    fun setPrimaryCallHeld(held: Boolean): Boolean {
+        val target = findCall(_uiState.value.primaryCall?.id) ?: return false
+        if (held) {
+            if (target.state == Call.STATE_HOLDING) return true
+            if (target.state != Call.STATE_ACTIVE || !canHoldPrimaryCall()) return false
+            target.hold()
+            return true
+        } else {
+            if (target.state == Call.STATE_HOLDING) {
+                target.unhold()
+                return true
+            }
+            return false
+        }
+    }
+
     fun mergeCalls() {
         val primary = findCall(_uiState.value.primaryCall?.id) ?: return
         val other = activeCalls.firstOrNull { it !== primary } ?: return
@@ -169,6 +214,10 @@ object InCallCoordinator {
     fun toggleMute() {
         val next = !_uiState.value.muted
         boundService?.setMuted(next)
+    }
+
+    fun setMuted(muted: Boolean) {
+        boundService?.setMuted(muted)
     }
 
     fun cycleAudioRoute() {
@@ -216,10 +265,32 @@ object InCallCoordinator {
             val id = synchronized(callIds) { callIds[call] ?: "call_${call.hashCode()}" }
             val details = call.details
             val number = details?.handle?.schemeSpecificPart?.trim().orEmpty()
-            val name = details?.callerDisplayName?.trim()
-                ?.takeIf { it.isNotBlank() }
-                ?: details?.contactDisplayName?.trim()?.takeIf { it.isNotBlank() }
-                ?: number.ifBlank { "Unknown" }
+            val cacheKey = T9DialerLogic.normalizeDigits(number).let { d ->
+                if (d.length >= 10) d.takeLast(10) else d.ifEmpty { number }
+            }
+            val telecomName = details?.contactDisplayName?.trim()
+                ?.takeIf { !T9DialerLogic.isNumericLabel(it, number) }
+                ?: details?.callerDisplayName?.trim()?.takeIf { !T9DialerLogic.isNumericLabel(it, number) }
+            val cachedContact = if (cacheKey.isNotBlank()) contactNameCache[cacheKey]?.takeIf { it.isNotBlank() } else null
+            val resolvedName = telecomName ?: cachedContact
+            val ctx = appContext ?: boundService
+            if (resolvedName == null && number.isNotBlank() && cacheKey.isNotBlank() && ctx != null &&
+                !contactNameCache.containsKey(cacheKey)
+            ) {
+                // Sentinel avoids duplicate queries while async ContactsContract lookup runs on IO
+                contactNameCache[cacheKey] = ""
+                ioScope.launch {
+                    val found = T9DialerLogic.resolveContactName(ctx, number).orEmpty()
+                    contactNameCache[cacheKey] = found
+                    if (found.isNotBlank()) {
+                        CallHandoffController.updateResolvedCallerIdentity(ctx, number, found)
+                        publishSnapshots()
+                    }
+                }
+            } else if (!resolvedName.isNullOrBlank() && ctx != null) {
+                CallHandoffController.updateResolvedCallerIdentity(ctx, number, resolvedName)
+            }
+            val name = resolvedName ?: number.ifBlank { "Unknown" }
             val caps = details?.callCapabilities ?: 0
             val dir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) details?.callDirection else null
             val incoming = call.state == Call.STATE_RINGING || dir == Call.Details.DIRECTION_INCOMING

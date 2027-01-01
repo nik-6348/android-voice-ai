@@ -75,6 +75,11 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     }
     private var uplinkTrack: AudioTrack? = null
     private var downlinkRecord: AudioRecord? = null
+    private var privateMicRecord: AudioRecord? = null
+    private var savedUplinkSr: Int = 24000
+    private var savedUplinkStrategy: Int = STRATEGY_TELEPHONY_TX_COMM
+    private var savedDownlinkSr: Int = 16000
+    private var savedDownlinkSrc: Int = AUDIO_SOURCE_VOICE_DOWNLINK
     private var voipTxPolicy: Any? = null
     private var voipTxTrack: AudioTrack? = null
     private var voipRxPolicy: Any? = null
@@ -95,8 +100,10 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
         if (code != IBinder.INTERFACE_TRANSACTION && code != IBinder.PING_TRANSACTION) {
             val caller = Binder.getCallingUid()
             val allowed = resolveAuthorizedUid()
-            if (caller != Process.myUid() && caller != 0 && (allowed <= 0 || caller != allowed)) {
-                Log.e(TAG, "Blocked unauthorized binder transaction from UID $caller (expected $allowed)")
+            val callerAppId = caller % 100_000
+            val allowedAppId = allowed % 100_000
+            if (caller != Process.myUid() && caller != 0 && (allowed <= 0 || callerAppId != allowedAppId)) {
+                Log.e(TAG, "Blocked unauthorized binder transaction from UID $caller (expected appId $allowedAppId)")
                 throw SecurityException("Unauthorized caller UID: $caller")
             }
         }
@@ -533,6 +540,154 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     }
 
     @SuppressLint("PrivateApi")
+    private fun summarizeTelephonyPatches(): Pair<List<Any>, String> {
+        return runCatching {
+            val sysCls = Class.forName("android.media.AudioSystem")
+            val patches = ArrayList<Any>()
+            val gen = IntArray(1)
+            val rc = sysCls.getMethod("listAudioPatches", ArrayList::class.java, IntArray::class.java)
+                .invoke(null, patches, gen) as? Int ?: -1
+            if (rc != 0) return@runCatching emptyList<Any>() to "listAudioPatches rc=$rc"
+            val lines = mutableListOf<String>()
+            val matched = mutableListOf<Any>()
+            for (p in patches) {
+                val srcs = (runCatching { p.javaClass.getMethod("sources").invoke(p) }.getOrNull() as? Array<*>)?.filterNotNull().orEmpty()
+                val sinks = (runCatching { p.javaClass.getMethod("sinks").invoke(p) }.getOrNull() as? Array<*>)?.filterNotNull().orEmpty()
+                val srcDesc = srcs.joinToString("+") { describePortConfig(it) }
+                val sinkDesc = sinks.joinToString("+") { describePortConfig(it) }
+                if (srcDesc.contains("TELEPHONY", true) || srcDesc.contains("MIC", true) ||
+                    sinkDesc.contains("TELEPHONY", true)
+                ) {
+                    lines.add("$srcDesc -> $sinkDesc")
+                    if (sinkDesc.contains("TELEPHONY_TX", true) || sinkDesc.contains("type=18", true)) {
+                        matched.add(p)
+                    }
+                }
+            }
+            matched to (if (lines.isEmpty()) "(no active mic/telephony patches)" else lines.joinToString(" | "))
+        }.getOrElse { emptyList<Any>() to "patchErr=${it.javaClass.simpleName}:${it.message}" }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun describePortConfig(cfg: Any): String = runCatching {
+        val port = cfg.javaClass.getMethod("port").invoke(cfg) ?: return@runCatching cfg.toString()
+        val clsName = port.javaClass.simpleName
+        val name = runCatching { port.javaClass.getMethod("name").invoke(port)?.toString() }.getOrNull().orEmpty()
+        val type = runCatching { port.javaClass.getMethod("type").invoke(port)?.toString() }.getOrNull().orEmpty()
+        val role = runCatching { port.javaClass.getMethod("role").invoke(port)?.toString() }.getOrNull().orEmpty()
+        "$clsName(name=$name,type=$type,role=$role)"
+    }.getOrDefault(cfg.toString())
+
+    @SuppressLint("PrivateApi", "MissingPermission")
+    override fun probePrivateMicIsolation(): String {
+        val sb = StringBuilder()
+        val am = audioManager()
+        val wasMuted = runCatching { am.isMicrophoneMute }.getOrDefault(false)
+        sb.appendLine("=== Private In-Call Mic Probe (Strict Mute) ===")
+        sb.appendLine("SDK=${Build.VERSION.SDK_INT} | mode=${modeName(am.mode)} | wasMuted=$wasMuted")
+
+        val (_, beforeDesc) = summarizeTelephonyPatches()
+        sb.appendLine("Patches: $beforeDesc")
+
+        // Force strict hardware + AudioFlinger mic mute first (caller TX muted)
+        val muteOk = setMicMute(true)
+        Thread.sleep(150)
+        sb.appendLine("Forced setMicMute(true)=$muteOk actualMuted=${runCatching { am.isMicrophoneMute }.getOrNull()}")
+
+        val builtInMic = runCatching {
+            am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        }.getOrNull()
+
+        // Test 1: Check ALL candidate AudioRecord sources WHILE micMute=true!
+        for ((src, label) in listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION to "Muted+VR(6)",
+            1999 to "Muted+HOTWORD(1999)",
+            MediaRecorder.AudioSource.UNPROCESSED to "Muted+UNPROC(9)",
+            MediaRecorder.AudioSource.MIC to "Muted+MIC(1)"
+        )) {
+            sb.appendLine(probeInput(src, label, preferredIn = builtInMic))
+        }
+
+        // Test 2: Check setDeviceConnectionState capability for silent virtual headset mic (SDK 31-36 AudioDeviceAttributes + legacy)
+        val devConnRes = runCatching {
+            val sysCls = Class.forName("android.media.AudioSystem")
+            val overloads = sysCls.methods.filter { it.name == "setDeviceConnectionState" }
+            val sigs = overloads.joinToString("; ") { m ->
+                m.parameterTypes.joinToString(",") { it.simpleName }
+            }
+            val attrCls = Class.forName("android.media.AudioDeviceAttributes")
+            val roleInput = attrCls.getField("ROLE_INPUT").getInt(null)
+            val attrs = attrCls.getConstructor(
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java
+            ).newInstance(roleInput, AudioDeviceInfo.TYPE_WIRED_HEADSET, "")
+
+            val mAttr3 = overloads.firstOrNull {
+                it.parameterTypes.size == 3 && it.parameterTypes[0] == attrCls
+            }
+            val mAttr2 = overloads.firstOrNull {
+                it.parameterTypes.size == 2 && it.parameterTypes[0] == attrCls
+            }
+            val mLegacy4 = overloads.firstOrNull {
+                it.parameterTypes.size == 4 && it.parameterTypes[0] == Int::class.javaPrimitiveType
+            }
+
+            val rcOn: Int?
+            val rcOff: Int?
+            var extraProbe = ""
+            when {
+                mAttr3 != null -> {
+                    rcOn = mAttr3.invoke(null, attrs, 1, 0) as? Int
+                    Thread.sleep(120)
+                    if (rcOn == 0 && !wasMuted) {
+                        setMicMute(false)
+                        Thread.sleep(80)
+                        extraProbe = " | unmuted+VR(BUILTIN)=" + probeInput(
+                            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                            "VirtHeadset+BUILTIN",
+                            preferredIn = builtInMic
+                        )
+                    }
+                    rcOff = mAttr3.invoke(null, attrs, 0, 0) as? Int
+                }
+                mAttr2 != null -> {
+                    rcOn = mAttr2.invoke(null, attrs, 1) as? Int
+                    Thread.sleep(120)
+                    rcOff = mAttr2.invoke(null, attrs, 0) as? Int
+                }
+                mLegacy4 != null -> {
+                    val devInWiredHeadset = -2147483632
+                    rcOn = mLegacy4.invoke(null, devInWiredHeadset, 1, "", "ShivSilence") as? Int
+                    Thread.sleep(120)
+                    rcOff = mLegacy4.invoke(null, devInWiredHeadset, 0, "", "ShivSilence") as? Int
+                }
+                else -> {
+                    return@runCatching "no-known-overload sigs=[$sigs]"
+                }
+            }
+            "on=$rcOn off=$rcOff sigs=[$sigs]$extraProbe"
+        }.getOrElse { "err=${it.cause?.message ?: it.message}" }
+        sb.appendLine("setDeviceConnectionState(IN_WIRED_HEADSET): $devConnRes")
+
+        // Test 3: Check HAL getParameters for Qualcomm voice TX mute params & listAudioPatches
+        val halParams = runCatching {
+            am.getParameters("incall_music_enabled;voice_tx_mute;tx_mute;ul_mute;screen-call;all_call_states")
+        }.getOrDefault("")
+        sb.appendLine("HAL getParameters='$halParams'")
+        val (_, afterDesc) = summarizeTelephonyPatches()
+        if (afterDesc != beforeDesc) sb.appendLine("PatchesAfter: $afterDesc")
+
+        // Restore original mute cleanly (WITHOUT calling releaseAudioModeLock)
+        if (!wasMuted) setMicMute(false)
+
+        val out = sb.toString().trim()
+        Log.w(TAG, "\n$out")
+        return out
+    }
+
+    @SuppressLint("PrivateApi")
     private fun testAudioPolicyRx(am: AudioManager): String {
         var policy: Any? = null
         var rec: AudioRecord? = null
@@ -740,8 +895,8 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun probeInput(source: Int, label: String): String {
+    @SuppressLint("PrivateApi", "MissingPermission")
+    private fun probeInput(source: Int, label: String, preferredIn: AudioDeviceInfo? = null): String {
         val sampleRate = 16000
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val bufSize = maxOf(minBuf, 4096)
@@ -751,27 +906,38 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
             .build()
         val builder = try {
-            AudioRecord.Builder()
-                .setAudioSource(source)
+            val b = AudioRecord.Builder()
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufSize)
+            if (source >= 1997) {
+                val ab = AudioAttributes.Builder()
+                ab.javaClass.getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType).invoke(ab, source)
+                b.javaClass.getMethod("setAudioAttributes", AudioAttributes::class.java).invoke(b, ab.build())
+            } else {
+                b.setAudioSource(source)
+            }
+            b
         } catch (t: Throwable) {
-            return "$label: setAudioSource threw ${t.javaClass.simpleName}: ${t.message}"
+            return "$label: setAudioSource threw ${t.cause?.message ?: t.message}"
         }
         applyShellIdentity(builder)
         val rec = try {
             builder.build()
         } catch (t: Throwable) {
-            return "$label: build threw ${t.javaClass.simpleName}: ${t.message}"
+            return "$label: build threw ${t.cause?.message ?: t.message}"
         }
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             runCatching { rec.release() }
             return "$label: STATE_UNINITIALIZED"
         }
         return try {
-            val rxDev = findTelephonyDevice(isOutput = false)
-            if (rxDev != null && source == AUDIO_SOURCE_VOICE_DOWNLINK) {
-                rec.setPreferredDevice(rxDev)
+            if (preferredIn != null) {
+                rec.setPreferredDevice(preferredIn)
+            } else {
+                val rxDev = findTelephonyDevice(isOutput = false)
+                if (rxDev != null && source == AUDIO_SOURCE_VOICE_DOWNLINK) {
+                    rec.setPreferredDevice(rxDev)
+                }
             }
             rec.startRecording()
             val buf = ByteArray(1024)
@@ -904,6 +1070,8 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
                 return false
             }
             uplinkTrack = track
+            savedUplinkSr = sampleRate
+            savedUplinkStrategy = strategy
             return runCatching {
                 track.play()
                 val dev = runCatching { track.routedDevice }.getOrNull()
@@ -966,6 +1134,8 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
                     return@runCatching false
                 }
                 downlinkRecord = rec
+                savedDownlinkSr = sampleRate
+                savedDownlinkSrc = source
                 val dev = runCatching { rec.routedDevice }.getOrNull()
                 Log.i(TAG, "startDownlink OK source=$source sr=$sampleRate dev=${dev?.type}:${dev?.productName}(id=${dev?.id})")
                 true
@@ -992,6 +1162,99 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             runCatching { r.stop(); r.release() }
         }
         downlinkRecord = null
+    }
+
+    /**
+     * Captures the user's mic cleanly under UID 2000 during an isolated phase (such as Carrier Hold).
+     * Never unmutes hardware TX or enters MODE_CALL_REDIRECT during an unheld active call, because
+     * Qualcomm PAL keeps SessionAlsaVoice unmuted to the caller on setMicMute(false).
+     */
+    @SuppressLint("MissingPermission")
+    override fun beginPrivateMicCapture(sampleRate: Int): Boolean =
+        beginPrivateMicCaptureInternal(
+            sampleRate,
+            listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        )
+
+    @SuppressLint("MissingPermission")
+    override fun beginPrivateMicCaptureWithSource(sampleRate: Int, audioSource: Int): Boolean =
+        beginPrivateMicCaptureInternal(sampleRate, listOf(audioSource))
+
+    @SuppressLint("PrivateApi", "MissingPermission")
+    private fun beginPrivateMicCaptureInternal(sampleRate: Int, sources: List<Int>): Boolean {
+        synchronized(audioLock) {
+            stopPrivateMicLocked()
+            val sr = sampleRate.coerceIn(8000, 48000)
+            val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sr)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+            val builtInMic = runCatching {
+                audioManager().getDevices(AudioManager.GET_DEVICES_INPUTS)
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+            }.getOrNull()
+            for (src in sources) {
+                val builder = runCatching {
+                    val b = AudioRecord.Builder()
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(maxOf(minBuf, 4096))
+                    if (src >= 1997) {
+                        val ab = AudioAttributes.Builder()
+                        ab.javaClass.getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType).invoke(ab, src)
+                        b.javaClass.getMethod("setAudioAttributes", AudioAttributes::class.java).invoke(b, ab.build())
+                    } else {
+                        b.setAudioSource(src)
+                    }
+                    b
+                }.getOrNull() ?: continue
+                applyShellIdentity(builder)
+                val rec = runCatching { builder.build() }.getOrNull() ?: continue
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    runCatching { rec.release() }
+                    continue
+                }
+                if (builtInMic != null) {
+                    runCatching { rec.setPreferredDevice(builtInMic) }
+                }
+                val started = runCatching {
+                    rec.startRecording()
+                    rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                }.getOrDefault(false)
+                if (started) {
+                    privateMicRecord = rec
+                    Log.w(TAG, "beginPrivateMicCapture OK (src=$src, sr=$sr)")
+                    return true
+                }
+                runCatching { rec.release() }
+            }
+            return false
+        }
+    }
+
+    override fun readPrivateMicPcm(maxBytes: Int): ByteArray {
+        val rec = synchronized(audioLock) { privateMicRecord } ?: return ByteArray(0)
+        val buf = ByteArray(maxBytes.coerceIn(320, 16384))
+        val n = runCatching { rec.read(buf, 0, buf.size) }.getOrDefault(0)
+        return if (n > 0) buf.copyOf(n) else ByteArray(0)
+    }
+
+    override fun endPrivateMicCapture(restoreMuted: Boolean): Boolean {
+        synchronized(audioLock) {
+            stopPrivateMicLocked()
+            releaseAudioModeLock(force = false)
+            if (restoreMuted) setMicMute(true)
+            Log.i(TAG, "endPrivateMicCapture OK (restoreMuted=$restoreMuted)")
+            return true
+        }
+    }
+
+    private fun stopPrivateMicLocked() {
+        privateMicRecord?.let { r ->
+            runCatching { r.stop(); r.release() }
+        }
+        privateMicRecord = null
     }
 
     @SuppressLint("PrivateApi")
@@ -1349,11 +1612,14 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
     }
 
     private fun stopAllLocked() {
+        stopPrivateMicLocked()
         stopUplinkLocked()
         stopDownlinkLocked()
         stopVoipUplinkLocked()
         stopVoipDownlinkLocked()
-        releaseAudioModeLock(force = true)
+        // Only send MODE_NORMAL if this UID-2000 process actually held a mode lock; calling setMode(0)
+        // unconditionally mid-call triggers Motorola AudioService "Force unmute the mic when end the call."
+        releaseAudioModeLock(force = false)
     }
 
     override fun stopAllAudioAndReleaseMode() {
@@ -1484,6 +1750,27 @@ class CallAudioInjectionService : ICallAudioInjectionService.Stub {
             true
         }.onFailure {
             Log.w(TAG, "setCallVolume($index) failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    override fun ensureSelfWriteSecureSettings(): Boolean {
+        return runCatching {
+            val shivOk = runShellWithTimeout(
+                listOf("pm", "grant", "com.nik.voiceassistant", "android.permission.WRITE_SECURE_SETTINGS"),
+                1500L
+            ) == 0
+            val shizukuOk = runShellWithTimeout(
+                listOf("pm", "grant", "moe.shizuku.privileged.api", "android.permission.WRITE_SECURE_SETTINGS"),
+                1500L
+            ) == 0
+            // Exempt Shiv & Shizuku from Motorola Doze/AppStandby throttling so lockscreen WhatsApp replies never stall
+            runShellWithTimeout(listOf("cmd", "deviceidle", "whitelist", "+com.nik.voiceassistant"), 1500L)
+            runShellWithTimeout(listOf("cmd", "deviceidle", "whitelist", "+moe.shizuku.privileged.api"), 1500L)
+            runShellWithTimeout(listOf("cmd", "appops", "set", "com.nik.voiceassistant", "RUN_ANY_IN_BACKGROUND", "allow"), 1500L)
+            Log.i(TAG, "ensureSelfWriteSecureSettings(shiv=$shivOk, shizuku=$shizukuOk)")
+            shivOk
+        }.onFailure {
+            Log.w(TAG, "ensureSelfWriteSecureSettings failed: ${it.message}")
         }.getOrDefault(false)
     }
 

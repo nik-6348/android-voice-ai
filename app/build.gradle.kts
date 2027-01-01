@@ -24,8 +24,8 @@ fun gitExec(vararg args: String): String? = runCatching {
 
 val computedCommitCount: Int = (project.findProperty("versionCode")?.toString()?.toIntOrNull())
     ?: System.getenv("VERSION_CODE")?.toIntOrNull()
-    ?: gitExec("rev-list", "--count", "HEAD")?.toIntOrNull()
-    ?: 1
+    ?: gitExec("rev-list", "--count", "HEAD")?.toIntOrNull()?.let { it + 40 }
+    ?: 180
 
 val exactGitTag: String? = gitExec("describe", "--tags", "--exact-match")
     ?.removePrefix("v")

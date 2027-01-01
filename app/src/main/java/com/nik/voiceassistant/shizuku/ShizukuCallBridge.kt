@@ -67,6 +67,7 @@ object ShizukuCallBridge {
         Log.w(TAG, "Shizuku binder dead")
         service = null
         refreshState()
+        ShizukuAutoStarter.onBinderDied(appContext)
     }
 
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
@@ -97,6 +98,11 @@ object ShizukuCallBridge {
                     .onFailure { Log.w(TAG, "registerClientDeathToken failed: ${it.message}") }
                 val status = runCatching { iface.status }.getOrNull().orEmpty()
                 _state.value = _state.value.copy(serviceBound = true, lastOutput = status)
+                // Self-grant WRITE_SECURE_SETTINGS via UID 2000 so Shiv can re-enable Wireless Debugging after reboot without a PC
+                streamExecutor.execute {
+                    runCatching { iface.ensureSelfWriteSecureSettings() }
+                    appContext?.let { ShizukuAutoStarter.refreshSnapshot(it) }
+                }
             }
             refreshState()
         }
@@ -266,6 +272,24 @@ object ShizukuCallBridge {
         Log.i(TAG, "\n$out")
         _state.value = _state.value.copy(lastOutput = out)
         out
+    }
+
+    suspend fun runPrivateMicProbe(): String = withContext(Dispatchers.IO) {
+        val svc = getBoundService() ?: return@withContext "Service not bound. Tap 'Connect Shell Service' first."
+        val out = runCatching { svc.probePrivateMicIsolation() }
+            .getOrElse { "Private mic probe error: ${it.javaClass.simpleName}: ${it.message}" }
+        Log.w(TAG, "\n$out")
+        _state.value = _state.value.copy(lastOutput = out)
+        out
+    }
+
+    fun appendProbeOutput(extra: String) {
+        if (extra.isBlank()) return
+        val combined = listOf(_state.value.lastOutput.trim(), extra.trim())
+            .filter { it.isNotBlank() }
+            .joinToString("\n\n")
+        Log.w(TAG, "\n$extra")
+        _state.value = _state.value.copy(lastOutput = combined)
     }
 
     suspend fun playTestBeep(strategy: Int, freqHz: Int = 660, durationMs: Int = 2500): String =
@@ -473,6 +497,32 @@ object ShizukuCallBridge {
         return runCatching { svc.readDownlinkPcm(maxBytes) }.getOrDefault(ByteArray(0))
     }
 
+    fun beginPrivateMicCapture(sampleRate: Int = DOWNLINK_RATE): Boolean {
+        val svc = getBoundService() ?: return false
+        return runOnStreamExecutor(default = false) {
+            runCatching { svc.beginPrivateMicCapture(sampleRate) }.getOrDefault(false)
+        }
+    }
+
+    fun beginPrivateMicCaptureWithSource(sampleRate: Int = DOWNLINK_RATE, audioSource: Int): Boolean {
+        val svc = getBoundService() ?: return false
+        return runOnStreamExecutor(default = false) {
+            runCatching { svc.beginPrivateMicCaptureWithSource(sampleRate, audioSource) }.getOrDefault(false)
+        }
+    }
+
+    fun readPrivateMicPcm(maxBytes: Int = 1024): ByteArray {
+        val svc = getBoundService() ?: return ByteArray(0)
+        return runCatching { svc.readPrivateMicPcm(maxBytes) }.getOrDefault(ByteArray(0))
+    }
+
+    fun endPrivateMicCapture(restoreMuted: Boolean): Boolean {
+        val svc = getBoundService() ?: return false
+        return runOnStreamExecutor(default = false) {
+            runCatching { svc.endPrivateMicCapture(restoreMuted) }.getOrDefault(false)
+        }
+    }
+
     fun activeDownlinkSource(): Int = activeDownlinkSource
 
     fun stopCallStreams() {
@@ -497,6 +547,7 @@ object ShizukuCallBridge {
         downlinkActive = false
         activeDownlinkSource = -1
         if (svc != null) {
+            runCatching { svc.endPrivateMicCapture(false) }
             runCatching { svc.stopUplink() }
             runCatching { svc.stopDownlink() }
         }

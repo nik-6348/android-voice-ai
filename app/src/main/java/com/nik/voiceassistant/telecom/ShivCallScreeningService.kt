@@ -88,15 +88,6 @@ class ShivCallScreeningService : CallScreeningService() {
         respondToCall(callDetails, builder.build())
     }
 
-    private fun lookupContactName(number: String): String? {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            return null
-        }
-        return runCatching {
-            val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
-            contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
-            }
-        }.getOrNull()
-    }
+    private fun lookupContactName(number: String): String? =
+        com.nik.voiceassistant.data.dialer.T9DialerLogic.resolveContactName(this, number)
 }

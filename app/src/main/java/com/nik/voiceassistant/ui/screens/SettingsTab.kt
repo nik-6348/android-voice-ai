@@ -1078,6 +1078,42 @@ fun SettingsTab(
                         color = if (shizukuState.serviceBound) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.size(Spacing.xs))
+                    LaunchedEffect(shizukuState.serviceBound) {
+                        com.nik.voiceassistant.shizuku.ShizukuAutoStarter.refreshSnapshot(context)
+                    }
+                    val autoStartState by com.nik.voiceassistant.shizuku.ShizukuAutoStarter.status.collectAsState()
+                    SwitchRow(
+                        title = "Auto-start Shizuku after reboot",
+                        description = "Uses Wireless Debugging (${if (autoStartState.writeSecureGranted) "WRITE_SECURE_SETTINGS ready" else "connect Shizuku once to self-grant"}) to restart automatically without a PC.\n" +
+                            "Note: Android OS blocks Wireless Debugging on pure Mobile Data — connect any Wi-Fi or 2nd-phone hotspot for 5s once per reboot; once started, Shizuku stays running on Mobile Data.\n" +
+                            "Wi-Fi: ${if (autoStartState.wifiConnected) "Connected" else "Disconnected"} • Status: ${autoStartState.lastMessage}",
+                        checked = autoStartState.enabled,
+                        onCheckedChange = { com.nik.voiceassistant.shizuku.ShizukuAutoStarter.setEnabled(context, it) }
+                    )
+                    Spacer(Modifier.size(Spacing.xs))
+                    OutlinedButton(
+                        onClick = {
+                            if (shizukuBusy) return@OutlinedButton
+                            shizukuBusy = true
+                            scope.launch {
+                                val started = com.nik.voiceassistant.shizuku.ShizukuAutoStarter.triggerAutoStart(
+                                    context = context,
+                                    reason = "manual_settings",
+                                    forceManual = true
+                                )
+                                shizukuBusy = false
+                                snackbar.showSnackbar(
+                                    if (started) "Shizuku auto-started & connected"
+                                    else com.nik.voiceassistant.shizuku.ShizukuAutoStarter.status.value.lastMessage
+                                )
+                            }
+                        },
+                        enabled = !shizukuBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Auto-Start Shizuku Now (Wireless Debugging)")
+                    }
+                    Spacer(Modifier.size(Spacing.xs))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
                         OutlinedButton(
                             onClick = {
@@ -1132,6 +1168,22 @@ fun SettingsTab(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Probe WhatsApp / VoIP AudioPolicy (RX + TX)")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (shizukuBusy) return@OutlinedButton
+                            shizukuBusy = true
+                            scope.launch {
+                                ShizukuCallBridge.runPrivateMicProbe()
+                                val speechRes = com.nik.voiceassistant.VoiceSession.get(context).testNoHoldMutedSpeechCapture()
+                                ShizukuCallBridge.appendProbeOutput(speechRes)
+                                shizukuBusy = false
+                            }
+                        },
+                        enabled = shizukuState.serviceBound && !shizukuBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Probe Private Mic Isolation (No Hold)")
                     }
                     Spacer(Modifier.size(Spacing.xs))
                     val beepStrategies = listOf(
@@ -1416,6 +1468,46 @@ fun SettingsTab(
                         onClear = { withSecurityAuth("Clear LLM Gateway Key") { viewModel.clearKey(SecurePrefs.LLM_API_KEY) } },
                         error = saveError == VoiceSession.SaveResult.INVALID_KEY || saveError == VoiceSession.SaveResult.KEY_NOT_STORED
                     )
+                    Spacer(Modifier.size(Spacing.xs))
+                    var llmProxyTestMsg by remember { mutableStateOf<String?>(null) }
+                    var llmProxyTesting by remember { mutableStateOf(false) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.s)
+                    ) {
+                        Text(
+                            text = if (currentApiKey.isNotBlank()) {
+                                "WhatsApp replies active via ${com.nik.voiceassistant.data.whatsapp.WhatsAppRuleLogic.normalizeGatewayChatUrl(currentLlmBase)}"
+                            } else {
+                                "LLM Key missing — save LLM Key to route WhatsApp replies via ai.nik6348.in"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (currentApiKey.isNotBlank()) NikTheme.extended.success else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                if (llmProxyTesting) return@OutlinedButton
+                                llmProxyTesting = true
+                                scope.launch {
+                                    llmProxyTestMsg = com.nik.voiceassistant.service.WhatsAppAutoReplyEngine.testLlmGateway(context)
+                                    llmProxyTesting = false
+                                }
+                            },
+                            enabled = !llmProxyTesting
+                        ) {
+                            Text(if (llmProxyTesting) "Testing…" else "Test Proxy")
+                        }
+                    }
+                    if (!llmProxyTestMsg.isNullOrBlank()) {
+                        Spacer(Modifier.size(Spacing.xs))
+                        Text(
+                            llmProxyTestMsg!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Spacer(Modifier.size(Spacing.s))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Outlined.Lock, contentDescription = null, tint = NikTheme.extended.success, modifier = Modifier.size(16.dp))

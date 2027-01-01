@@ -489,6 +489,13 @@ class DeviceToolExecutor(
             )
         ),
         function(
+            "get_catchup_digest",
+            "Returns Shiv's live Catch-Up briefing: unreviewed AI call summaries, person-wise WhatsApp auto-reply thread summaries, open call action items, and active reminders.",
+            optional = listOf(
+                "max_items" to param("integer", "Maximum items per section (default 5)")
+            )
+        ),
+        function(
             "get_time",
             "Returns the phone's current local date, time, day of week, and timezone — live from the device. " +
                 "Call this whenever the user asks what time or date it is, or when you need the current time for a calculation. " +
@@ -657,7 +664,7 @@ class DeviceToolExecutor(
         "find_contact", "list_recent_messages", "list_automations",
         "web_search", "research", "get_time", "show_choices",
         "remember_fact", "recall_memory", "forget_fact",
-        "search_knowledge",
+        "search_knowledge", "get_catchup_digest",
         "create_automation", "edit_automation", "delete_automation",
         "schedule_ai_call", "add_incoming_call_rule", "list_call_automations", "manage_call_automation",
         "end_conversation", "wait"
@@ -1079,6 +1086,20 @@ class DeviceToolExecutor(
                                 "type" to h.type.key
                             )
                         }
+                    )
+                }
+
+                "get_catchup_digest" -> {
+                    val maxItems = (args["max_items"] as? Number)?.toInt()?.coerceIn(1, 12) ?: 5
+                    val snap = com.nik.voiceassistant.service.CatchUpStore.buildLiveSnapshot(context)
+                    mapOf(
+                        "headline" to snap.headline,
+                        "unreviewed_calls_count" to snap.unreviewedCalls.size,
+                        "unreviewed_whatsapp_chats_count" to snap.unreviewedWaThreads.size,
+                        "open_tasks_count" to snap.openCallTasks.size,
+                        "active_reminders_count" to snap.activeReminders.size,
+                        "attention_count" to snap.attentionCount,
+                        "digest" to com.nik.voiceassistant.service.CatchUpLogic.formatSpokenDigest(snap, maxItems)
                     )
                 }
 

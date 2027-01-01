@@ -145,7 +145,7 @@ else
   fi
 fi
 
-VERSION_CODE="${COMMIT_COUNT}"
+VERSION_CODE="$((COMMIT_COUNT + 40))"
 
 info "Pipeline target: Shiv ${RELEASE_TAG} (versionCode=${VERSION_CODE}, sha=${GIT_SHA}, mode=${MODE})"
 

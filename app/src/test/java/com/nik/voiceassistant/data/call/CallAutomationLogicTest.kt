@@ -207,9 +207,43 @@ class CallAutomationLogicTest {
         )
         val now = timeAt(2026, 12, 29, 15, 0)
 
-        assertEquals("fam", CallAutomationLogic.matchBestIncomingRule(listOf(familyRule), "09876500002", null, now)?.id)
+        assertEquals("fam", CallAutomationLogic.matchBestIncomingRule(listOf(familyRule), "+91 98765 00002", null, now)?.id)
         assertEquals("fam", CallAutomationLogic.matchBestIncomingRule(listOf(familyRule), null, "Brother", now)?.id)
         assertNull(CallAutomationLogic.matchBestIncomingRule(listOf(familyRule), "+911111122222", "Stranger", now))
         assertEquals("Mom +2 more", CallAutomationLogic.describeRuleMatcher(familyRule))
+    }
+
+    @Test
+    fun `auto disconnect matches Devanagari, female Hinglish, and English farewells with negative guard`() {
+        assertTrue(CallAutomationLogic.shouldDisconnectOnAssistantText("ठीक है, मैं कॉल रखती हूँ, बाय!", callerSignaledBye = false, callWrapUpTriggered = false))
+        assertTrue(CallAutomationLogic.shouldDisconnectOnAssistantText("Theek hai, main yeh message Nikhil ko de dungi. Ab rakhti hoon!", callerSignaledBye = false, callWrapUpTriggered = false))
+        assertTrue(CallAutomationLogic.shouldDisconnectOnAssistantText("Chaliye main call rakh rahi hoon, take care!", callerSignaledBye = false, callWrapUpTriggered = false))
+        assertTrue(CallAutomationLogic.shouldDisconnectOnAssistantText("Okay, bye!", callerSignaledBye = false, callWrapUpTriggered = false))
+        // Negative phrases must NOT disconnect
+        assertFalse(CallAutomationLogic.shouldDisconnectOnAssistantText("Ek second rukiye, call mat rakhna.", callerSignaledBye = false, callWrapUpTriggered = false))
+        assertFalse(CallAutomationLogic.shouldDisconnectOnAssistantText("कॉल मत रखिए, मैं पूछ रही हूँ", callerSignaledBye = true, callWrapUpTriggered = false))
+        // Caller farewell in Devanagari + Hinglish
+        assertTrue(CallAutomationLogic.isCallerFarewell("ठीक है रख रहा हूँ बाय"))
+        assertTrue(CallAutomationLogic.isCallerFarewell("ok theek hai baad mein baat karte hain"))
+    }
+
+    @Test
+    fun `raw whisper PCM boost and adaptive VAD handle quiet unprocessed call mic levels`() {
+        // Quiet raw speech peaking at 300 (typical UNPROCESSED/HOTWORD raw ADC)
+        val quiet = ByteArray(4) { idx ->
+            when (idx) {
+                0 -> (300 and 0xFF).toByte()
+                1 -> ((300 shr 8) and 0xFF).toByte()
+                2 -> ((-150) and 0xFF).toByte()
+                else -> (((-150) shr 8) and 0xFF).toByte()
+            }
+        }
+        val (boosted, peak) = CallAutomationLogic.normalizeRawMicPcmForStt(quiet)
+        assertEquals(300, peak)
+        val boostedPeak = kotlin.math.abs(((boosted[0].toInt() and 0xFF) or (boosted[1].toInt() shl 8)).toShort().toInt())
+        assertTrue(boostedPeak >= 15_000)
+
+        assertTrue(CallAutomationLogic.isAdaptiveSpeechChunk(chunkRmsScaled = 120.0, chunkPeak = 350, baselineRmsScaled = 45.0, baselinePeak = 130))
+        assertFalse(CallAutomationLogic.isAdaptiveSpeechChunk(chunkRmsScaled = 30.0, chunkPeak = 90, baselineRmsScaled = 45.0, baselinePeak = 130))
     }
 }

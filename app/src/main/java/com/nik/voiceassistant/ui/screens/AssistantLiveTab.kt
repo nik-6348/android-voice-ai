@@ -492,6 +492,27 @@ private fun Hero(
                 )
             }
         }
+        val catchUpSnapshot = com.nik.voiceassistant.ui.components.rememberCatchUpSnapshot()
+        var showCatchUpHub by remember { mutableStateOf(false) }
+        com.nik.voiceassistant.ui.components.HomeCatchUpCard(
+            snapshot = catchUpSnapshot,
+            onOpenHub = { showCatchUpHub = true },
+            onSpeakBrief = {
+                onSuggestion("Use get_catchup_digest tool right now and give me a concise Hindi/Hinglish Catch-Up summary of all unreviewed calls, WhatsApp threads, open tasks, and upcoming reminders.")
+            },
+            onMarkAllSeen = { com.nik.voiceassistant.service.CatchUpStore.markAllReviewed(context) },
+            modifier = Modifier.padding(bottom = Spacing.s)
+        )
+        if (showCatchUpHub) {
+            com.nik.voiceassistant.ui.components.CatchUpHubDialog(
+                snapshot = catchUpSnapshot,
+                onDismiss = { showCatchUpHub = false },
+                onSpeakBrief = {
+                    showCatchUpHub = false
+                    onSuggestion("Use get_catchup_digest tool right now and give me a concise Hindi/Hinglish Catch-Up summary of all unreviewed calls, WhatsApp threads, open tasks, and upcoming reminders.")
+                }
+            )
+        }
         VoiceOrb(
             level = level,
             mode = phase.orb,

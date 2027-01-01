@@ -96,18 +96,6 @@ class VoiceSession private constructor(val context: Context) {
             """\b(otp|one[\s-]?time[\s-]?password|verification\s+code|security\s+code|cvv|mpin|upi\s+pin|atm\s+pin|debit\s+card|credit\s+card|card\s+number|bank\s+account|net\s*banking|ifsc|aadhaar|aadhar|pan\s+card|kyc|passcode|password|banking\s+verification|fraud\s+department|rbi|cyber\s+crime)\b""",
             RegexOption.IGNORE_CASE
         )
-        private val CALLER_BYE_REGEX = Regex(
-            """\b(bye|goodbye|bye\s*bye|see\s+you|take\s+care|have\s+a\s+(good|nice|great)\s+day|hang\s+up|disconnect|cut\s+(the\s+)?call|end\s+(the\s+)?call|that'?s\s+all|nothing\s+else|i'?ll\s+hang\s+up|alvida|rakhta\s+hoon|rakhti\s+hoon|rakh\s+raha|rakh\s+rahi|call\s+rakh|phone\s+rakh|baad\s+mein\s+baat|baat\s+karte\s+hain|kuch\s+nahi|bas\s+itna|aur\s+kuch\s+nahi|chalo\s+bye|chalo\s+theek|ok\s+bye|okay\s+bye|thanks?\s+bye|thank\s+you\s+bye|good\s+night)\b""",
-            RegexOption.IGNORE_CASE
-        )
-        private val ASSISTANT_BYE_REGEX = Regex(
-            """\b(bye|goodbye|bye\s*bye|take\s+care|have\s+a\s+(good|nice|great|wonderful)\s+day|good\s+night|alvida|call\s+rakh(ta|ti|\s+raha|\s+rahi)|phone\s+rakh(ta|ti|\s+raha|\s+rahi)|rakhta\s+hoon|rakhti\s+hoon|disconnect(ing)?\s+(the\s+)?call|ending\s+(the\s+)?call|will\s+call\s+you\s+back.*bye|baad\s+mein\s+baat)\b""",
-            RegexOption.IGNORE_CASE
-        )
-        private val STRONG_ASSISTANT_BYE_REGEX = Regex(
-            """\b(goodbye|bye\s*bye|have\s+a\s+(good|nice|great|wonderful)\s+day|alvida|main\s+(ab\s+)?call\s+rakh|call\s+rakhta\s+hoon|call\s+rakhti\s+hoon|main\s+phone\s+rakh|disconnecting\s+the\s+call)\b""",
-            RegexOption.IGNORE_CASE
-        )
         private const val IDLE_END_MS = 30_000L
         // After end_conversation: let the goodbye finish playing first
         private const val END_AFTER_SILENT_MS = 800L
@@ -604,9 +592,11 @@ class VoiceSession private constructor(val context: Context) {
     @Volatile private var currentSession: ConversationSession? = null
     @Volatile private var lockedSessionTitle: String? = null
     @Volatile private var callSilenceCheckJob: Job? = null
+    @Volatile private var callIdleDisconnectJob: Job? = null
     @Volatile private var callMaxDurationJob: Job? = null
     @Volatile private var callEndJob: Job? = null
     @Volatile private var callMuteGuardJob: Job? = null
+    @Volatile private var callLastSpeechActivityAtMs: Long = 0L
 
     // Set when a background macro runs silently: watchdog ends session as soon as work+speech done
     @Volatile private var silentMacroRun = false
@@ -1379,6 +1369,9 @@ class VoiceSession private constructor(val context: Context) {
     @Volatile private var savedUserCallVolumeForSilent: Int? = null
     @Volatile private var desiredCallMuteUserMic: Boolean = true
     @Volatile private var desiredSilentCallerVolume: Boolean = true
+    private val _privateLiveVoiceActive = MutableStateFlow(false)
+    val privateLiveVoiceActive: StateFlow<Boolean> = _privateLiveVoiceActive.asStateFlow()
+    private var privateLiveVoiceJob: kotlinx.coroutines.Job? = null
 
     private fun handleIncomingPcmChunk(
         chunk: ByteArray,
@@ -1388,7 +1381,7 @@ class VoiceSession private constructor(val context: Context) {
         if (callHandoffActive && chunk.isNotEmpty()) {
             CallRecorder.appendCallerPcm16k(chunk)
         }
-        if (_isMicMuted.value || callHandoffPaused) {
+        if (_isMicMuted.value || callHandoffPaused || _privateLiveVoiceActive.value) {
             webSocketClient.sendAudioChunk(ByteArray(chunk.size))
             return
         }
@@ -1912,7 +1905,7 @@ class VoiceSession private constructor(val context: Context) {
         }
         audioTrackManager.startPlaybackWorker(scope)
         AssistantOverlay(this).bind(scope, appVisible)
-        com.nik.voiceassistant.ui.CallHandoffOverlay(this).bind(scope)
+        // CallHandoffOverlay removed: standalone Dialer, ShivInCallActivity & ongoing Notification handle calls cleanly.
         com.nik.voiceassistant.service.CallHandoffController.init(context)
 
         // Sensor-triggered macros (notification, call, charger, Wi-Fi): detecting and replaying runs
@@ -1933,21 +1926,13 @@ class VoiceSession private constructor(val context: Context) {
         scope.launch { loadHistory() }
     }
 
-    /** Saved conversations, read once off the main thread; the last active one is shown again. */
+    /** Saved conversations loaded into History; main screen starts fresh on New Chat unless resumed from History. */
     private suspend fun loadHistory() {
-        val lastId = prefs.getString("active_session_id", null)
-        val (all, last) = withContext(historyIo) {
+        val all = withContext(historyIo) {
             ConversationHistoryManager.prune(context, AgentPolicy.current.historyDays)
-            ConversationHistoryManager.getAllSessions(context) to lastId?.let { ConversationHistoryManager.getSession(context, it) }
+            ConversationHistoryManager.getAllSessions(context)
         }
         _historySessions.value = all
-        // Not if a conversation already started meanwhile
-        if (last != null && last.messages.isNotEmpty() && currentSession == null && _transcripts.value.none { it.sender != "system" }) {
-            currentSession = last
-            _currentSessionId.value = last.id
-            _currentSessionTitle.value = last.title
-            _transcripts.value = last.messages.takeLast(300)
-        }
     }
 
     val isActive: Boolean
@@ -2400,6 +2385,16 @@ class VoiceSession private constructor(val context: Context) {
         startNewChat()
     }
 
+    /** Starts app launch on a clean New Chat when idle, flushing any pending session to History first. */
+    fun resetToFreshChatIfIdle() {
+        if (isActive || _isRecording.value) return
+        val pending = currentSession
+        if (pending != null) {
+            scope.launch { flushHistory(pending) }
+        }
+        resetChat()
+    }
+
     /** A fresh conversation; a running one carries on as the new chat (new connection, no old context). */
     fun startNewChat() {
         val wasActive = _isRecording.value
@@ -2527,10 +2522,13 @@ class VoiceSession private constructor(val context: Context) {
 
         // Always start a brand-new isolated chat session for each phone call so old context/resumeHandle never leaks or errors.
         callSilenceCheckJob?.cancel()
+        callIdleDisconnectJob?.cancel()
         callMaxDurationJob?.cancel()
         callEndJob?.cancel()
+        callIdleDisconnectJob = null
         callMaxDurationJob = null
         callEndJob = null
+        callLastSpeechActivityAtMs = System.currentTimeMillis()
         if (_isRecording.value || _connectionStatus.value != ConnectionStatus.DISCONNECTED) {
             shutDown()
         }
@@ -2693,14 +2691,61 @@ class VoiceSession private constructor(val context: Context) {
         pendingText = greetTrigger
         start()
 
-        // If caller hasn't said anything ~6.5s after connection, politely check "can you hear me?" once.
-        if (waitForCallerHello) {
-            callSilenceCheckJob = scope.launch {
+        // Silent-caller watchdog: check once around 6.5s if caller hasn't spoken, then auto-hang-up
+        // around ~14.5s total if the caller still says nothing (instead of leaving the line open).
+        callSilenceCheckJob = scope.launch {
+            if (waitForCallerHello) {
                 delay(6_500L)
-                if (!isActive || !callHandoffActive || callHandoffPaused) return@launch
+                if (!isActive || !callHandoffActive || callHandoffPaused || callEndScheduled) return@launch
                 val callerSpoke = _transcripts.value.any { it.sender == "user" }
-                if (!callerSpoke && _isRecording.value && _connectionStatus.value == ConnectionStatus.CONNECTED) {
+                if (!callerSpoke && !_privateLiveVoiceActive.value &&
+                    _isRecording.value && _connectionStatus.value == ConnectionStatus.CONNECTED
+                ) {
                     sendTextNow("(The caller has not replied yet. Ask one very short, polite check-in line: \"$hearCheckLine\" and wait silently for their reply.)")
+                }
+                delay(8_000L)
+            } else {
+                delay(14_500L)
+            }
+            if (!isActive || !callHandoffActive || callHandoffPaused || callEndScheduled) return@launch
+            val callerSpokeAfterWait = _transcripts.value.any { it.sender == "user" }
+            if (!callerSpokeAfterWait && !_privateLiveVoiceActive.value) {
+                Log.i(TAG, "Caller completely silent — closing call automatically")
+                if (_isRecording.value && _connectionStatus.value == ConnectionStatus.CONNECTED) {
+                    sendTextNow(
+                        "(CALLER SILENT — END CALL NOW: Say ONLY one brief goodbye line like " +
+                            "'Awaaz nahi aa rahi hai, main call rakh rahi hoon, bye!' and stop.)"
+                    )
+                }
+                if (autoDisconnect) {
+                    scheduleAutoCallEnd("Caller did not speak", waitQuietMs = 600L, maxWaitMs = 5_500L)
+                }
+            }
+        }
+
+        // Dead-air guard after conversation: if caller stops responding for 16s with no audio activity,
+        // politely say bye and disconnect instead of keeping the line open indefinitely.
+        if (autoDisconnect) {
+            callIdleDisconnectJob = scope.launch {
+                while (isActive && callHandoffActive && !callEndScheduled) {
+                    delay(2_000L)
+                    if (!callHandoffActive || callHandoffPaused || callEndScheduled || _privateLiveVoiceActive.value) continue
+                    if (audioTrackManager.isAudible()) {
+                        callLastSpeechActivityAtMs = System.currentTimeMillis()
+                        continue
+                    }
+                    val callerSpoke = _transcripts.value.any { it.sender == "user" }
+                    if (callerSpoke && (System.currentTimeMillis() - callLastSpeechActivityAtMs >= 16_000L)) {
+                        Log.i(TAG, "Post-conversation dead air (16s) — auto-wrapping up call")
+                        if (_isRecording.value && _connectionStatus.value == ConnectionStatus.CONNECTED) {
+                            sendTextNow(
+                                "(CALLER QUIET FOR 16 SECONDS — END CALL NOW: Say ONE short warm closing line " +
+                                    "like 'Theek hai, main call rakh rahi hoon, bye!' and stop.)"
+                            )
+                        }
+                        scheduleAutoCallEnd("Caller stopped responding", waitQuietMs = 600L, maxWaitMs = 5_000L)
+                        break
+                    }
                 }
             }
         }
@@ -2737,17 +2782,19 @@ class VoiceSession private constructor(val context: Context) {
     }
 
     /** Waits for Shiv's goodbye audio to finish playing, then disconnects the cellular call cleanly. */
-    private fun scheduleAutoCallEnd(reason: String, waitQuietMs: Long = 1_600L, maxWaitMs: Long = 14_000L) {
+    private fun scheduleAutoCallEnd(reason: String, waitQuietMs: Long = 600L, maxWaitMs: Long = 9_000L) {
         if (callEndScheduled || !callHandoffActive || callHandoffPaused) return
         callEndScheduled = true
+        callSilenceCheckJob?.cancel()
+        callIdleDisconnectJob?.cancel()
         Log.i(TAG, "Scheduling auto call disconnect: $reason")
         CallHandoffController.updateStatusNote("Wrapping up • ending call…")
         callEndJob?.cancel()
         callEndJob = scope.launch {
             val deadline = System.currentTimeMillis() + maxWaitMs
             var quietSince = 0L
-            // Brief initial wait so streaming TTS starts playing before checking silence.
-            delay(650L)
+            // Brief initial wait so streaming TTS begins playing before checking trailing silence.
+            delay(450L)
             while (isActive && callHandoffActive && !callHandoffPaused && System.currentTimeMillis() < deadline) {
                 if (audioTrackManager.isAudible()) {
                     quietSince = 0L
@@ -2783,6 +2830,7 @@ class VoiceSession private constructor(val context: Context) {
             if (shouldMute) {
                 if (savedMicMuted == null) savedMicMuted = am.isMicrophoneMute
                 am.isMicrophoneMute = true
+                com.nik.voiceassistant.telecom.InCallCoordinator.setMuted(true)
                 startCallMuteGuard()
                 scope.launch(Dispatchers.IO) {
                     val ok = com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
@@ -2795,6 +2843,7 @@ class VoiceSession private constructor(val context: Context) {
                 callMuteGuardJob?.cancel()
                 callMuteGuardJob = null
                 am.isMicrophoneMute = false
+                com.nik.voiceassistant.telecom.InCallCoordinator.setMuted(false)
                 scope.launch(Dispatchers.IO) {
                     com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(false)
                 }
@@ -2810,11 +2859,16 @@ class VoiceSession private constructor(val context: Context) {
         callMuteGuardJob?.cancel()
         callMuteGuardJob = scope.launch(Dispatchers.IO) {
             while (isActive && callHandoffActive && !callHandoffPaused && desiredCallMuteUserMic) {
-                val am = audioManager
-                if (am != null && !am.isMicrophoneMute) {
-                    runCatching { am.isMicrophoneMute = true }
+                if (!_privateLiveVoiceActive.value) {
+                    val am = audioManager
+                    if (am != null && !am.isMicrophoneMute) {
+                        runCatching { am.isMicrophoneMute = true }
+                    }
+                    if (!com.nik.voiceassistant.telecom.InCallCoordinator.uiState.value.muted) {
+                        com.nik.voiceassistant.telecom.InCallCoordinator.setMuted(true)
+                    }
+                    com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
                 }
-                com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
                 delay(1200L)
             }
         }
@@ -2887,7 +2941,12 @@ class VoiceSession private constructor(val context: Context) {
 
     /** Temporarily releases Shiv's call audio streams, unmutes the user's mic, and restores call volume so the human has clean stock call audio. */
     fun pauseCallHandoff() {
+        stopPrivateLiveVoiceInstruction()
         callHandoffPaused = true
+        callSilenceCheckJob?.cancel()
+        callSilenceCheckJob = null
+        callIdleDisconnectJob?.cancel()
+        callIdleDisconnectJob = null
         callMuteGuardJob?.cancel()
         callMuteGuardJob = null
         callEndJob?.cancel()
@@ -2905,6 +2964,7 @@ class VoiceSession private constructor(val context: Context) {
     /** Re-attaches Shiv's call streams and resumes listening/speaking after Take Over. */
     fun resumeCallHandoff(muteUserMic: Boolean = CallHandoffController.state.value.muteUserMic) {
         callHandoffPaused = false
+        callLastSpeechActivityAtMs = System.currentTimeMillis()
         desiredCallMuteUserMic = muteUserMic
         audioTrackManager.externalUplinkMuted = false
         addTranscript("system", "Handed call back to Shiv.")
@@ -2925,13 +2985,420 @@ class VoiceSession private constructor(val context: Context) {
         val clean = instruction.trim()
         if (clean.isEmpty()) return
         addTranscript("system", "Whisper to Shiv: $clean")
-        val prompt = "(PRIVATE INSTRUCTION FROM THE USER — do NOT read this literally or say 'the user whispered'. Naturally say/convey this to the caller right now: \"$clean\")"
+        val owner = CallHandoffController.getOwnerName(context)
+        val prompt = VoicePersonaLogic.buildWhisperDirectivePrompt(
+            assistantName = _assistantName.value,
+            ownerName = owner,
+            gender = effectiveVoiceGender(),
+            instruction = clean
+        )
         if (_isRecording.value && _connectionStatus.value == ConnectionStatus.CONNECTED) {
             sendTextNow(prompt)
         } else {
             pendingText = prompt
             start()
         }
+    }
+
+    private fun pcm16MonoToWav(pcm: ByteArray, sampleRate: Int = 16000): ByteArray {
+        val dataLen = pcm.size
+        val byteRate = sampleRate * 2
+        val out = ByteArray(44 + dataLen)
+        out[0] = 'R'.code.toByte(); out[1] = 'I'.code.toByte(); out[2] = 'F'.code.toByte(); out[3] = 'F'.code.toByte()
+        val chunkSize = 36 + dataLen
+        out[4] = (chunkSize and 0xff).toByte(); out[5] = ((chunkSize shr 8) and 0xff).toByte()
+        out[6] = ((chunkSize shr 16) and 0xff).toByte(); out[7] = ((chunkSize shr 24) and 0xff).toByte()
+        out[8] = 'W'.code.toByte(); out[9] = 'A'.code.toByte(); out[10] = 'V'.code.toByte(); out[11] = 'E'.code.toByte()
+        out[12] = 'f'.code.toByte(); out[13] = 'm'.code.toByte(); out[14] = 't'.code.toByte(); out[15] = ' '.code.toByte()
+        out[16] = 16; out[20] = 1; out[22] = 1
+        out[24] = (sampleRate and 0xff).toByte(); out[25] = ((sampleRate shr 8) and 0xff).toByte()
+        out[26] = ((sampleRate shr 16) and 0xff).toByte(); out[27] = ((sampleRate shr 24) and 0xff).toByte()
+        out[28] = (byteRate and 0xff).toByte(); out[29] = ((byteRate shr 8) and 0xff).toByte()
+        out[30] = ((byteRate shr 16) and 0xff).toByte(); out[31] = ((byteRate shr 24) and 0xff).toByte()
+        out[32] = 2; out[34] = 16
+        out[36] = 'd'.code.toByte(); out[37] = 'a'.code.toByte(); out[38] = 't'.code.toByte(); out[39] = 'a'.code.toByte()
+        out[40] = (dataLen and 0xff).toByte(); out[41] = ((dataLen shr 8) and 0xff).toByte()
+        out[42] = ((dataLen shr 16) and 0xff).toByte(); out[43] = ((dataLen shr 24) and 0xff).toByte()
+        System.arraycopy(pcm, 0, out, 44, dataLen)
+        return out
+    }
+
+    /** Auto-normalizes quiet raw mic PCM (e.g. UNPROCESSED/HOTWORD) for clear Gemini speech transcription. */
+    private fun boostPcmForStt(pcm: ByteArray): Pair<ByteArray, Int> =
+        com.nik.voiceassistant.data.call.CallAutomationLogic.normalizeRawMicPcmForStt(pcm)
+
+    /**
+     * Strict-mute No-Hold speech test: keeps hardware mic locked MUTED (zero caller leak, NO Hold)
+     * and records 1.5s each from UNPROC(9) & HOTWORD(1999) + runs Gemini STT to verify real words.
+     */
+    suspend fun testNoHoldMutedSpeechCapture(): String = withContext(Dispatchers.IO) {
+        if (!com.nik.voiceassistant.shizuku.ShizukuCallBridge.isReady()) {
+            return@withContext "Shizuku shell service not bound"
+        }
+        val wasMuted = runCatching { audioManager?.isMicrophoneMute }.getOrNull() ?: false
+        val report = StringBuilder("=== 1.5s Muted Speech Capture Test (NO Hold) ===\n")
+        try {
+            for ((src, label) in listOf(
+                android.media.MediaRecorder.AudioSource.UNPROCESSED to "Muted+UNPROC(9)",
+                1999 to "Muted+HOTWORD(1999)"
+            )) {
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
+                audioManager?.let { runCatching { it.isMicrophoneMute = true } }
+                val started = com.nik.voiceassistant.shizuku.ShizukuCallBridge.beginPrivateMicCaptureWithSource(16000, src)
+                if (!started) {
+                    report.appendLine("$label: beginCapture=false")
+                    continue
+                }
+                val buf = java.io.ByteArrayOutputStream(52000)
+                val endAt = System.currentTimeMillis() + 1500L
+                while (System.currentTimeMillis() < endAt) {
+                    val chunk = com.nik.voiceassistant.shizuku.ShizukuCallBridge.readPrivateMicPcm(1024)
+                    if (chunk.isNotEmpty()) buf.write(chunk) else delay(15L)
+                }
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.endPrivateMicCapture(true)
+                val rawPcm = buf.toByteArray()
+                val (boosted, rawPeak) = boostPcmForStt(rawPcm)
+                val rawRms = rms(rawPcm)
+                val heard = if (rawPeak >= 25) transcribePrivateWhisper(boosted).orEmpty() else ""
+                report.appendLine("$label: bytes=${rawPcm.size} rawPeak=$rawPeak rms=${"%.4f".format(rawRms)} heard='${heard.ifBlank { "<none>" }}'")
+            }
+        } finally {
+            if (!wasMuted && !callHandoffActive) {
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(false)
+                audioManager?.let { runCatching { it.isMicrophoneMute = false } }
+            }
+        }
+        report.toString().trim()
+    }
+
+    @Volatile private var lastPrivateSttError: String? = null
+
+    /** Discovers available Flash `generateContent` models for this key if static model names return 404. */
+    private fun discoverFlashContentModels(geminiKey: String): List<String> {
+        val req = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
+            .header("x-goog-api-key", geminiKey)
+            .build()
+        return runCatching {
+            http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@use emptyList()
+                val arr = JSONObject(res.body?.string().orEmpty()).optJSONArray("models") ?: return@use emptyList()
+                val found = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val id = m.optString("name").removePrefix("models/")
+                    val methods = m.optJSONArray("supportedGenerationMethods") ?: continue
+                    val supportsGen = (0 until methods.length()).any { methods.optString(it) == "generateContent" }
+                    if (supportsGen && id.contains("flash", ignoreCase = true) &&
+                        !id.contains("tts", ignoreCase = true) &&
+                        !id.contains("image", ignoreCase = true) &&
+                        !id.contains("native-audio", ignoreCase = true)
+                    ) {
+                        found.add(id)
+                    }
+                }
+                found.sortedWith(
+                    compareByDescending<String> { it.contains("flash-lite", ignoreCase = true) }
+                        .thenByDescending { it }
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** Transcribes private owner whisper PCM without injecting it into the caller's Gemini audio stream. */
+    private fun transcribePrivateWhisper(pcm: ByteArray): String? {
+        lastPrivateSttError = null
+        val geminiKey = SecurePrefs.secret(context, SecurePrefs.GEMINI_API_KEY)?.trim().orEmpty()
+        if (geminiKey.isBlank()) {
+            lastPrivateSttError = "GEMINI_API_KEY missing for whisper STT"
+            return null
+        }
+        val wavB64 = Base64.encodeToString(pcm16MonoToWav(pcm, 16000), Base64.NO_WRAP)
+        val prompt = "Transcribe ONLY the user's private spoken voice instruction accurately in Hindi, Hinglish, or English. " +
+            "Ignore any faint phone-call hold phrase from the assistant (like 'ek second rukiye, main Nikhil se poochh ke batati hoon') " +
+            "or background noise. Return ONLY the spoken instruction words with no quotes, labels, or explanation. " +
+            "If there is no spoken instruction, return empty."
+        val parts = JSONArray()
+            .put(JSONObject().put("text", prompt))
+            .put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject().put("mimeType", "audio/wav").put("data", wavB64)
+                )
+            )
+        // Omit deprecated sampling params (temperature/top_p/top_k) for Gemini 3.5+/3.8 compatibility
+        val body = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+            .put("generationConfig", JSONObject().put("maxOutputTokens", 512))
+            .toString()
+
+        val staticModels = listOf("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite")
+        val tried = mutableSetOf<String>()
+
+        fun tryModel(model: String): Pair<String?, Int> {
+            tried.add(model)
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                .header("x-goog-api-key", geminiKey)
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .build()
+            return runCatching {
+                http.newCall(req).execute().use { res ->
+                    val raw = res.body?.string().orEmpty()
+                    if (!res.isSuccessful) {
+                        val snippet = raw.replace('\n', ' ').take(180)
+                        Log.w(TAG, "Private whisper STT $model HTTP ${res.code}: $snippet")
+                        lastPrivateSttError = "Gemini STT ($model) HTTP ${res.code}"
+                        return@use null to res.code
+                    }
+                    val candidateText = JSONObject(raw)
+                        .optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.let { pArr ->
+                            (0 until pArr.length()).mapNotNull { idx ->
+                                val p = pArr.optJSONObject(idx) ?: return@mapNotNull null
+                                if (p.optBoolean("thought", false)) null
+                                else p.optString("text").takeIf { it.isNotBlank() }
+                            }.joinToString(" ")
+                        }
+                        ?.trim()
+                        ?.trim('"', '\'')
+                        ?.takeIf { it.isNotBlank() && !it.equals("empty", ignoreCase = true) }
+                    lastPrivateSttError = null
+                    candidateText to res.code
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Private whisper STT $model failed: ${e.message}")
+                lastPrivateSttError = "Gemini STT error: ${e.message?.take(60)}"
+            }.getOrDefault(null to 0)
+        }
+
+        var saw404 = false
+        for (model in staticModels) {
+            val (text, code) = tryModel(model)
+            if (!text.isNullOrBlank()) return text
+            if (code == 200) return null
+            if (code == 404) saw404 = true
+        }
+        if (saw404) {
+            for (model in discoverFlashContentModels(geminiKey)) {
+                if (model in tried) continue
+                val (text, code) = tryModel(model)
+                if (!text.isNullOrBlank()) return text
+                if (code == 200) return null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Captures owner's spoken instruction safely in 2 seamless steps with ZERO leak to caller:
+     * 1) With TX mic strictly muted on active call, prompts Shiv over IN_CALL_MUSIC to say
+     *    "Ek second rukiye, main Nikhil se poochh ke batati hoon" and waits for it to finish.
+     * 2) Briefly places call on Carrier Hold (since Moto/Qualcomm PAL hardware-mutes physical ADC
+     *    during active unheld MODE_IN_CALL mute), captures crisp VOICE_RECOGNITION(6) PCM,
+     *    re-mutes FIRST -> unholds -> passes transcribed whisper to Shiv via [whisperInCall].
+     */
+    fun startPrivateLiveVoiceInstruction(onError: ((String) -> Unit)? = null) {
+        if (_privateLiveVoiceActive.value) return
+        if (!callHandoffActive || callHandoffPaused || activeCallIsVoip ||
+            _connectionStatus.value != ConnectionStatus.CONNECTED ||
+            !com.nik.voiceassistant.shizuku.ShizukuCallBridge.isReady()
+        ) {
+            onError?.invoke("Shizuku & active Shiv cellular call required for voice whisper")
+            return
+        }
+        if (!com.nik.voiceassistant.telecom.InCallCoordinator.canHoldPrimaryCall()) {
+            onError?.invoke("Call Hold ready nahi — silent text whisper type karein")
+            return
+        }
+
+        privateLiveVoiceJob?.cancel()
+        callMuteGuardJob?.cancel()
+        callMuteGuardJob = null
+        _privateLiveVoiceActive.value = true
+
+        privateLiveVoiceJob = scope.launch(Dispatchers.IO) {
+            var placedHold = false
+            var captureStarted = false
+            var speechDetected = false
+            var maxRawPeak = 0
+            val pcmBuffer = java.io.ByteArrayOutputStream(128 * 1024)
+            try {
+                // Step 1: Keep caller TX strictly muted while Shiv naturally alerts the caller.
+                audioTrackManager.externalUplinkMuted = false
+                audioManager?.let { runCatching { it.isMicrophoneMute = true } }
+                com.nik.voiceassistant.telecom.InCallCoordinator.setMuted(true)
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
+
+                addTranscript("system", "Shiv caller ko 'Ek sec rukiye…' bol rahi hai…")
+                if (audioTrackManager.isAudible()) {
+                    webSocketClient.interrupt()
+                    delay(120L)
+                }
+                sendTextNow(
+                    "(PRIVATE SYSTEM CUE: Right now say ONLY ONE brief, sweet phrase to the caller: " +
+                        "'Ek second rukiye, main Nikhil se poochh ke batati hoon.' Say nothing else and pause.)"
+                )
+                Log.w(TAG, "Whisper Phase 1: stalling cue sent, waiting for Shiv audio")
+
+                // Wait for Shiv to start & finish speaking the stalling line (max 3.8s total)
+                val stallDeadline = System.currentTimeMillis() + 3_800L
+                var heardStallStart = audioTrackManager.isAudible()
+                var stallQuietSince = 0L
+                val phase1Start = System.currentTimeMillis()
+                while (isActive && _privateLiveVoiceActive.value && callHandoffActive && !callHandoffPaused &&
+                    System.currentTimeMillis() < stallDeadline
+                ) {
+                    val speaking = audioTrackManager.isAudible()
+                    if (speaking) {
+                        heardStallStart = true
+                        stallQuietSince = 0L
+                    } else if (heardStallStart) {
+                        if (stallQuietSince == 0L) stallQuietSince = System.currentTimeMillis()
+                        if (System.currentTimeMillis() - stallQuietSince >= 280L) break
+                    } else if (System.currentTimeMillis() - phase1Start >= 2_400L) {
+                        // Do not leave the user waiting forever if Gemini didn't start audio
+                        break
+                    }
+                    delay(60L)
+                }
+                if (!isActive || !_privateLiveVoiceActive.value || !callHandoffActive || callHandoffPaused) {
+                    return@launch
+                }
+
+                // Step 2: Brief Carrier Hold so caller is isolated at network level while hardware mic unmutes cleanly.
+                if (!com.nik.voiceassistant.telecom.InCallCoordinator.isPrimaryCallHolding()) {
+                    placedHold = com.nik.voiceassistant.telecom.InCallCoordinator.setPrimaryCallHeld(true)
+                    if (!placedHold) {
+                        Log.w(TAG, "Whisper Phase 2: setPrimaryCallHeld(true) returned false")
+                        withContext(Dispatchers.Main) {
+                            onError?.invoke("Call Hold fail hua — caller safety ke liye mic muted hi hai")
+                        }
+                        return@launch
+                    }
+                    val holdDeadline = System.currentTimeMillis() + 1_600L
+                    while (isActive && _privateLiveVoiceActive.value && callHandoffActive && !callHandoffPaused &&
+                        !com.nik.voiceassistant.telecom.InCallCoordinator.isPrimaryCallHolding() &&
+                        System.currentTimeMillis() < holdDeadline
+                    ) {
+                        delay(70L)
+                    }
+                }
+                if (!com.nik.voiceassistant.telecom.InCallCoordinator.isPrimaryCallHolding() ||
+                    !callHandoffActive || callHandoffPaused || !_privateLiveVoiceActive.value
+                ) {
+                    withContext(Dispatchers.Main) {
+                        onError?.invoke("Call Hold confirm nahi hua — mic muted hi hai")
+                    }
+                    return@launch
+                }
+
+                audioTrackManager.externalUplinkMuted = true
+                audioManager?.let { runCatching { it.isMicrophoneMute = false } }
+                com.nik.voiceassistant.telecom.InCallCoordinator.setMuted(false)
+                com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(false)
+
+                captureStarted = com.nik.voiceassistant.shizuku.ShizukuCallBridge.beginPrivateMicCapture(16000)
+                if (!captureStarted) {
+                    Log.w(TAG, "Whisper Phase 2: beginPrivateMicCapture returned false")
+                    withContext(Dispatchers.Main) {
+                        onError?.invoke("Private Shizuku mic start nahi ho paya")
+                    }
+                    return@launch
+                }
+
+                Log.w(TAG, "Whisper Phase 2: Call on brief Hold, VR(6) mic listening")
+                addTranscript("system", "Hold active · Ab apna instruction bolein…")
+                val startedAt = System.currentTimeMillis()
+                var lastSpeechAt = startedAt
+                while (isActive && _privateLiveVoiceActive.value && callHandoffActive && !callHandoffPaused) {
+                    val pcm = com.nik.voiceassistant.shizuku.ShizukuCallBridge.readPrivateMicPcm(1024)
+                    if (pcm.isEmpty()) {
+                        delay(15)
+                        continue
+                    }
+                    if (pcmBuffer.size() + pcm.size <= 384_000) {
+                        pcmBuffer.write(pcm)
+                    }
+                    var chunkPeak = 0
+                    var i = 0
+                    while (i + 1 < pcm.size) {
+                        val s = kotlin.math.abs(((pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)).toShort().toInt())
+                        if (s > chunkPeak) chunkPeak = s
+                        i += 2
+                    }
+                    if (chunkPeak > maxRawPeak) maxRawPeak = chunkPeak
+                    val level = rms(pcm) * 32768.0
+                    val now = System.currentTimeMillis()
+                    if (now - startedAt >= 150L && (level > 180.0 || chunkPeak > 550)) {
+                        speechDetected = true
+                        lastSpeechAt = now
+                    }
+                    val silentStop = speechDetected && (now - lastSpeechAt >= 850L) && (now - startedAt >= 900L)
+                    val noSpeechTimeout = !speechDetected && (now - startedAt >= 5_000L)
+                    val maxCap = (now - startedAt) >= 12_000L
+                    if (silentStop || noSpeechTimeout || maxCap) break
+                }
+            } finally {
+                val capturedPcm = pcmBuffer.toByteArray()
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    if (captureStarted) {
+                        com.nik.voiceassistant.shizuku.ShizukuCallBridge.endPrivateMicCapture(desiredCallMuteUserMic)
+                    }
+                    if (desiredCallMuteUserMic && callHandoffActive && !callHandoffPaused) {
+                        audioManager?.let { runCatching { it.isMicrophoneMute = true } }
+                        com.nik.voiceassistant.telecom.InCallCoordinator.setMuted(true)
+                        com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
+                        delay(180L)
+                    }
+                    if (placedHold && com.nik.voiceassistant.telecom.InCallCoordinator.isPrimaryCallHolding()) {
+                        com.nik.voiceassistant.telecom.InCallCoordinator.setPrimaryCallHeld(false)
+                        val resumeDeadline = System.currentTimeMillis() + 1_200L
+                        while (com.nik.voiceassistant.telecom.InCallCoordinator.isPrimaryCallHolding() &&
+                            System.currentTimeMillis() < resumeDeadline
+                        ) {
+                            delay(70L)
+                        }
+                    }
+                    audioTrackManager.externalUplinkMuted = false
+                    if (desiredCallMuteUserMic && callHandoffActive && !callHandoffPaused) {
+                        audioManager?.let { runCatching { it.isMicrophoneMute = true } }
+                        com.nik.voiceassistant.telecom.InCallCoordinator.setMuted(true)
+                        com.nik.voiceassistant.shizuku.ShizukuCallBridge.setMicMute(true)
+                        startCallMuteGuard()
+                    }
+                    _privateLiveVoiceActive.value = false
+
+                    val (boostedPcm, finalPeak) = boostPcmForStt(capturedPcm)
+                    val effectivePeak = maxOf(finalPeak, maxRawPeak)
+                    Log.w(TAG, "Whisper Phase 3: ended bytes=${capturedPcm.size} speech=$speechDetected peak=$effectivePeak")
+
+                    if (capturedPcm.size >= 3200 && (speechDetected || effectivePeak >= 350) && callHandoffActive && !callHandoffPaused) {
+                        val transcript = transcribePrivateWhisper(boostedPcm)
+                        Log.w(TAG, "Whisper STT result=${transcript?.take(60) ?: "<empty>"} err=$lastPrivateSttError")
+                        withContext(Dispatchers.Main) {
+                            if (!transcript.isNullOrBlank()) {
+                                whisperInCall(transcript)
+                            } else {
+                                onError?.invoke(lastPrivateSttError ?: "Voice clear nahi samajh aayi — dubara bolein ya type karein")
+                            }
+                        }
+                    } else if (captureStarted && !speechDetected && effectivePeak < 350) {
+                        withContext(Dispatchers.Main) {
+                            onError?.invoke("Koi voice detect nahi hui (peak=$effectivePeak)")
+                        }
+                    }
+                    Unit
+                }
+            }
+        }
+    }
+
+    fun stopPrivateLiveVoiceInstruction() {
+        _privateLiveVoiceActive.value = false
     }
 
     /** Enables or disables local speaker/earpiece mirroring so the user hears Shiv too during a call. */
@@ -3022,6 +3489,7 @@ class VoiceSession private constructor(val context: Context) {
                 isGenerating = false
             )
             CallSummaryStore.save(context, finalRecord)
+            com.nik.voiceassistant.service.CatchUpStore.notifyActivityChanged(context, postRollingNotif = true)
             withContext(Dispatchers.Main) {
                 onSummaryReady?.invoke(finalRecord)
             }
@@ -3033,6 +3501,8 @@ class VoiceSession private constructor(val context: Context) {
     fun finishCallHandoffSession() {
         callSilenceCheckJob?.cancel()
         callSilenceCheckJob = null
+        callIdleDisconnectJob?.cancel()
+        callIdleDisconnectJob = null
         callMaxDurationJob?.cancel()
         callMaxDurationJob = null
         callEndJob?.cancel()
@@ -3170,7 +3640,12 @@ class VoiceSession private constructor(val context: Context) {
         responseSpeed: String = _responseSpeed.value
     ): SaveResult {
         val effectiveMode = MODE_DIRECT
-        val llmBase = llmBaseUrl.trim().ifBlank { DEFAULT_LLM_BASE_URL }
+        val rawBase = llmBaseUrl.trim().ifBlank { DEFAULT_LLM_BASE_URL }.trimEnd('/')
+        val llmBase = rawBase
+            .replace(Regex("/v1/chat/completions$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("/v1$", RegexOption.IGNORE_CASE), "")
+            .trimEnd('/')
+            .ifBlank { DEFAULT_LLM_BASE_URL }
         if (!isSecureUrl(llmBase, "https://")) return SaveResult.INVALID_LLM_URL
         val newGeminiKey = geminiKey?.let(::cleanKey)?.ifEmpty { null }
         val newLlmKey = llmKey?.let(::cleanKey)?.ifEmpty { null }
@@ -3471,22 +3946,26 @@ class VoiceSession private constructor(val context: Context) {
                 }
             }
 
-            // Smart auto-disconnect when the caller & Shiv say goodbye or after max-duration wrap-up
+            if (sender == "user" || sender == "assistant") {
+                callLastSpeechActivityAtMs = System.currentTimeMillis()
+            }
+
+            // Smart auto-disconnect when the caller & Shiv say goodbye (Roman, English, or Devanagari)
             if (callHandoffActive && callAutoDisconnect && !callHandoffPaused && !callEndScheduled) {
-                val lower = item.text.lowercase()
-                if (sender == "user" && CALLER_BYE_REGEX.containsMatchIn(lower)) {
+                if (sender == "user" && com.nik.voiceassistant.data.call.CallAutomationLogic.isCallerFarewell(item.text)) {
                     callerSignaledBye = true
-                } else if (sender == "assistant") {
-                    val strongFarewell = STRONG_ASSISTANT_BYE_REGEX.containsMatchIn(lower)
-                    val mutualFarewell = (callerSignaledBye || callWrapUpTriggered) && ASSISTANT_BYE_REGEX.containsMatchIn(lower)
-                    if (strongFarewell || mutualFarewell) {
-                        val reason = when {
-                            callWrapUpTriggered -> "Max call duration ($callMaxDurationMin min) reached"
-                            callerSignaledBye -> "Caller said goodbye"
-                            else -> "Call wrapped up"
-                        }
-                        scheduleAutoCallEnd(reason)
+                } else if (sender == "assistant" && com.nik.voiceassistant.data.call.CallAutomationLogic.shouldDisconnectOnAssistantText(
+                        text = item.text,
+                        callerSignaledBye = callerSignaledBye,
+                        callWrapUpTriggered = callWrapUpTriggered
+                    )
+                ) {
+                    val reason = when {
+                        callWrapUpTriggered -> "Max call duration ($callMaxDurationMin min) reached"
+                        callerSignaledBye -> "Caller said goodbye"
+                        else -> "Shiv wrapped up call"
                     }
+                    scheduleAutoCallEnd(reason)
                 }
             }
 

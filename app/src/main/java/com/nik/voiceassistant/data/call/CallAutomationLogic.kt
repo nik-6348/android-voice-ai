@@ -304,4 +304,102 @@ object CallAutomationLogic {
         callHandoffPaused: Boolean,
         directDownlinkActive: Boolean
     ): Boolean = muteUserMicPref && !callHandoffPaused && directDownlinkActive
+
+    private val NEGATIVE_FAREWELL_GUARD = Regex(
+        """(mat\s+rakh|mat\s+kaat|nahi\s+rakh|don'?t\s+hang\s+up|do\s+not\s+hang\s+up|नहीं\s+रख|मत\s+रख|मत\s+काट)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CALLER_BYE_ROMAN = Regex(
+        """\b(bye|goodbye|bye\s*bye|see\s+you|take\s+care|have\s+a\s+(good|nice|great)\s+day|hang\s+up|disconnect|cut\s+(the\s+)?call|end\s+(the\s+)?call|that'?s\s+all|nothing\s+else|i'?ll\s+hang\s+up|alvida|rakhta\s+hoon|rakhta\s+hun|rakhti\s+hoon|rakhti\s+hun|rakh\s+raha|rakh\s+rahi|call\s+rakh|phone\s+rakh|baad\s+mein\s+baat|baad\s+me\s+baat|kuch\s+nahi|bas\s+itna|aur\s+kuch\s+nahi|chalo\s+bye|chalo\s+theek|chalta\s+hoon|chalti\s+hoon|ok\s+bye|okay\s+bye|thanks?\s+bye|thank\s+you\s+bye|good\s+night)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CALLER_BYE_HINDI_SUBSTRINGS = listOf(
+        "बाय", "गुडबाय", "अलविदा", "रखता हूँ", "रखता हूं", "रखती हूँ", "रखती हूं",
+        "रख रहा", "रख रही", "कॉल रख", "फोन रख", "बाद में बात", "कुछ नहीं",
+        "और कुछ नहीं", "बस इतना", "चलो ठीक", "चलता हूँ", "चलती हूँ", "गुड नाइट",
+        "ठीक है रख", "ओके बाय"
+    )
+
+    private val STRONG_ASSISTANT_BYE_ROMAN = Regex(
+        """\b(goodbye|bye\s*bye|(?:ok|okay|theek\s+hai|thik\s+hai|chalo|chaliye|thanks?|thank\s+you|alright|shukriya|dhanyavaad|namaste),?\s+bye|have\s+a\s+(?:good|nice|great|wonderful)\s+day|good\s+night|alvida|call\s+rakh(?:ta|ti|\s+raha|\s+rahi)|phone\s+rakh(?:ta|ti|\s+raha|\s+rahi)|rakh(?:ta|ti|\s+raha|\s+rahi)\s+(?:hoon|hun|hu)|call\s+cut\s+kar|phone\s+cut\s+kar|disconnect(?:ing)?\s+(?:the\s+)?call|ending\s+(?:the\s+)?call|hanging\s+up)\b|\bbye\s*[!.]*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val STRONG_ASSISTANT_BYE_HINDI_SUBSTRINGS = listOf(
+        "कॉल रख", "फोन रख", "कॉल काट", "फोन काट", "डिस्कनेक्ट कर",
+        "रखती हूँ", "रखती हूं", "रखता हूँ", "रखता हूं", "रख रही हूँ", "रख रही हूं",
+        "रख रहा हूँ", "रख रहा हूं", "बाय", "गुडबाय", "अलविदा", "शुभ रात्रि",
+        "आपका दिन शुभ", "हैव अ गुड डे"
+    )
+
+    private val MUTUAL_ASSISTANT_BYE_ROMAN = Regex(
+        """\b(bye|goodbye|bye\s*bye|take\s+care|have\s+a\s+(?:good|nice|great|wonderful)\s+day|good\s+night|alvida|namaste|dhanyavaad|shukriya|baad\s+mein\s+baat|baad\s+me\s+baat|rakhta|rakhti|rakh\s+raha|rakh\s+rahi|disconnect|ending\s+the\s+call)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val MUTUAL_ASSISTANT_BYE_HINDI_SUBSTRINGS = listOf(
+        "नमस्ते", "धन्यवाद", "शुक्रिया", "टेक केयर", "बाद में बात", "बोल दूँगी", "बोल दूंगा", "बता दूँगी", "बता दूंगा"
+    )
+
+    fun isCallerFarewell(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty() || NEGATIVE_FAREWELL_GUARD.containsMatchIn(clean)) return false
+        return CALLER_BYE_ROMAN.containsMatchIn(clean) ||
+            CALLER_BYE_HINDI_SUBSTRINGS.any { clean.contains(it) }
+    }
+
+    fun shouldDisconnectOnAssistantText(
+        text: String,
+        callerSignaledBye: Boolean,
+        callWrapUpTriggered: Boolean
+    ): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty() || NEGATIVE_FAREWELL_GUARD.containsMatchIn(clean)) return false
+        val strong = STRONG_ASSISTANT_BYE_ROMAN.containsMatchIn(clean) ||
+            STRONG_ASSISTANT_BYE_HINDI_SUBSTRINGS.any { clean.contains(it) }
+        if (strong) return true
+        if (!callerSignaledBye && !callWrapUpTriggered) return false
+        return MUTUAL_ASSISTANT_BYE_ROMAN.containsMatchIn(clean) ||
+            MUTUAL_ASSISTANT_BYE_HINDI_SUBSTRINGS.any { clean.contains(it) }
+    }
+
+    /**
+     * Normalizes low-gain raw 16-bit mono PCM (such as UNPROCESSED(9) or HOTWORD(1999) during
+     * hardware-muted cellular calls) toward an audible ~18,000 peak for Gemini Flash STT.
+     */
+    fun normalizeRawMicPcmForStt(pcm: ByteArray): Pair<ByteArray, Int> {
+        if (pcm.size < 4) return pcm to 0
+        var peak = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val s = kotlin.math.abs(((pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)).toShort().toInt())
+            if (s > peak) peak = s
+            i += 2
+        }
+        if (peak !in 25..12_000) return pcm to peak
+        val gain = (18_000f / peak.toFloat()).coerceIn(1f, 60f)
+        val out = ByteArray(pcm.size)
+        i = 0
+        while (i + 1 < pcm.size) {
+            val s = ((pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)).toShort().toInt()
+            val scaled = (s * gain).toInt().coerceIn(-32767, 32767)
+            out[i] = (scaled and 0xFF).toByte()
+            out[i + 1] = ((scaled shr 8) and 0xFF).toByte()
+            i += 2
+        }
+        return out to peak
+    }
+
+    fun isAdaptiveSpeechChunk(
+        chunkRmsScaled: Double,
+        chunkPeak: Int,
+        baselineRmsScaled: Double,
+        baselinePeak: Int
+    ): Boolean {
+        val rmsGate = maxOf(42.0, baselineRmsScaled * 1.9)
+        val peakGate = maxOf(140, (baselinePeak * 1.9).toInt())
+        return chunkRmsScaled > rmsGate || chunkPeak >= peakGate
+    }
 }

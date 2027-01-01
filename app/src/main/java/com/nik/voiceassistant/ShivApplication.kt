@@ -33,6 +33,7 @@ class ShivApplication : Application() {
         OtaUpdateManager.cleanupDeliveredApksIfUpdated(this)
         com.nik.voiceassistant.security.EncryptedFileVault.cleanupTempPlaybackFiles(this)
         com.nik.voiceassistant.service.DailyBriefManager.init(this)
+        com.nik.voiceassistant.service.WhatsAppAutoReplyEngine.ensureNetworkWatcherRegistered(this)
         com.nik.voiceassistant.worker.ShivSyncWorker.schedule(this)
 
         Log.i(

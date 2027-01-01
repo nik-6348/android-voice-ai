@@ -307,6 +307,14 @@ class WhatsAppRuleLogicTest {
     }
 
     @Test
+    fun normalizeGatewayChatUrl_handlesBaseV1AndFullUrls() {
+        assertEquals("https://ai.nik6348.in/v1/chat/completions", WhatsAppRuleLogic.normalizeGatewayChatUrl(null))
+        assertEquals("https://ai.nik6348.in/v1/chat/completions", WhatsAppRuleLogic.normalizeGatewayChatUrl("https://ai.nik6348.in"))
+        assertEquals("https://ai.nik6348.in/v1/chat/completions", WhatsAppRuleLogic.normalizeGatewayChatUrl("https://ai.nik6348.in/v1"))
+        assertEquals("https://ai.nik6348.in/v1/chat/completions", WhatsAppRuleLogic.normalizeGatewayChatUrl("https://ai.nik6348.in/v1/chat/completions"))
+    }
+
+    @Test
     fun detectIsGroup_catchesAllWhatsAppGroupFormatsAndAllowsPersonalChats() {
         // Group via "GroupName (2 messages): Sender" even if flags are false
         assertTrue(
@@ -364,18 +372,43 @@ class WhatsAppRuleLogicTest {
                 distinctSenderCount = 1
             )
         )
-        // Group via "(3 messages)" count suffix alone
+        // Group with "(3 messages): Sender" stays detected as group
         assertTrue(
             WhatsAppRuleLogic.detectIsGroup(
                 extraIsGroup = false,
                 msIsGroup = false,
                 conversationTitle = "",
-                rawTitle = "SSS - Team (3 messages)",
-                lastSenderName = "SSS - Team",
+                rawTitle = "SSS - Team (3 messages): Keshav",
+                lastSenderName = "Keshav",
                 distinctSenderCount = 1
             )
         )
-        // Normal 1:1 personal chat MUST stay false
+        // Normal 1:1 personal chat MUST stay false even when WhatsApp appends "(4 messages)"
+        assertFalse(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "",
+                rawTitle = "Rahul Sharma (4 messages)",
+                lastSenderName = "Rahul Sharma",
+                distinctSenderCount = 1,
+                rawText = "Check karo bhai",
+                shortcutId = "919876543210@s.whatsapp.net"
+            )
+        )
+        // Normal 1:1 personal chat MUST stay false even without shortcutId when "(4 messages)" appears
+        assertFalse(
+            WhatsAppRuleLogic.detectIsGroup(
+                extraIsGroup = false,
+                msIsGroup = false,
+                conversationTitle = "",
+                rawTitle = "Rahul Sharma (4 messages)",
+                lastSenderName = "Rahul Sharma",
+                distinctSenderCount = 1,
+                rawText = "Check karo bhai"
+            )
+        )
+        // Normal 1:1 personal chat without "(N messages)" MUST stay false
         assertFalse(
             WhatsAppRuleLogic.detectIsGroup(
                 extraIsGroup = false,
@@ -388,5 +421,47 @@ class WhatsAppRuleLogicTest {
                 shortcutId = "919876543210@s.whatsapp.net"
             )
         )
+    }
+
+    @Test
+    fun isEligibleForCatchup_allowsRecentUnreadAndBlocksAlreadyRepliedOrStale() {
+        val now = 1_000_000_000L
+        assertTrue(
+            WhatsAppRuleLogic.isEligibleForCatchup(
+                postTimeMs = now - 5 * 60_000L,
+                lastHandledPostTimeMs = now - 10 * 60_000L,
+                nowMs = now
+            )
+        )
+        assertFalse(
+            WhatsAppRuleLogic.isEligibleForCatchup(
+                postTimeMs = now - 5 * 60_000L,
+                lastHandledPostTimeMs = now - 5 * 60_000L,
+                nowMs = now
+            )
+        )
+        assertFalse(
+            WhatsAppRuleLogic.isEligibleForCatchup(
+                postTimeMs = now - 35 * 60_000L,
+                lastHandledPostTimeMs = 0L,
+                nowMs = now
+            )
+        )
+    }
+
+    @Test
+    fun nativeWhatsAppUri_normalizesPhoneDigitsAndAvoidsBrowser() {
+        assertEquals("919713286914", WhatsAppRuleLogic.normalizeWhatsAppPhoneDigits("9713286914"))
+        assertEquals("919713286914", WhatsAppRuleLogic.normalizeWhatsAppPhoneDigits("09713286914"))
+        assertEquals("919713286914", WhatsAppRuleLogic.normalizeWhatsAppPhoneDigits("+91 97132-86914"))
+        assertEquals(
+            "whatsapp://send?phone=919713286914",
+            WhatsAppRuleLogic.buildNativeWhatsAppUriString("9713286914")
+        )
+        assertEquals(
+            "whatsapp://send?phone=919713286914&text=Hello+bro",
+            WhatsAppRuleLogic.buildNativeWhatsAppUriString("+91 9713286914", "Hello bro")
+        )
+        assertNull(WhatsAppRuleLogic.buildNativeWhatsAppUriString("", ""))
     }
 }

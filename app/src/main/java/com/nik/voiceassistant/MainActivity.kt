@@ -49,10 +49,16 @@ class MainActivity : FragmentActivity() {
         // (the system trimmed it in the background), so savedInstanceState alone can't tell "rotated"
         // from "genuinely reopened" — isActive can.
         val inSafeMode = com.nik.voiceassistant.watchdog.CrashWatchdog.isInSafeMode(this)
-        autoStart = !inSafeMode && !VoiceSession.get(this).isActive && com.nik.voiceassistant.security.AgentPolicy.current.autoStartOnOpen
+        val session = VoiceSession.get(this)
+        if (savedInstanceState == null && !session.isActive && !com.nik.voiceassistant.service.CallHandoffController.state.value.inCall) {
+            session.resetToFreshChatIfIdle()
+        }
+        autoStart = !inSafeMode && !session.isActive && com.nik.voiceassistant.security.AgentPolicy.current.autoStartOnOpen
         checkAndRequestPermissions()
-        // Only background "Hi Nik" listening needs this
-        if (VoiceSession.get(this).isWakeWordEnabled.value) askToSkipBatteryOptimization()
+        val needsBackgroundWake = VoiceSession.get(this).isWakeWordEnabled.value ||
+            com.nik.voiceassistant.data.whatsapp.WhatsAppRuleStore.isMasterEnabled(this) ||
+            com.nik.voiceassistant.service.CallHandoffController.state.value.awayMode
+        if (needsBackgroundWake) askToSkipBatteryOptimization()
         // Initialize Shizuku bridge early so live calls can auto-use IN_CALL_MUSIC uplink / TELEPHONY_RX downlink
         com.nik.voiceassistant.shizuku.ShizukuCallBridge.init(this)
         if (com.nik.voiceassistant.shizuku.ShizukuCallBridge.state.value.let { it.binderAlive && it.permissionGranted && !it.serviceBound }) {

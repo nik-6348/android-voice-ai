@@ -4,6 +4,8 @@ import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -28,6 +30,47 @@ class MacroNotificationListener : NotificationListenerService() {
         private const val TAG = "MacroNotifications"
         private val VOIP_CALL_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
         @Volatile private var activeVoipNotifKey: String? = null
+        @Volatile private var liveInstance: MacroNotificationListener? = null
+
+        fun catchUpActiveWhatsApp() {
+            val svc = liveInstance ?: return
+            runCatching {
+                val active = svc.activeNotifications ?: return
+                for (sbn in active) {
+                    if (sbn.packageName in VOIP_CALL_PACKAGES &&
+                        DirectReplyManager.findReplyAction(sbn.notification) != null
+                    ) {
+                        svc.handle(sbn, triggerMacros = false, allowWhatsAppCatchUp = true)
+                    }
+                }
+            }
+        }
+
+        fun refreshWhatsAppSessions() {
+            val svc = liveInstance ?: return
+            runCatching {
+                val active = svc.activeNotifications ?: return
+                for (sbn in active) {
+                    if (sbn.packageName in VOIP_CALL_PACKAGES &&
+                        (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
+                    ) {
+                        val (rawTitle, rawText) = svc.extractDetails(sbn.notification)
+                        val title = Redactor.forModel(rawTitle)
+                        val text = Redactor.forModel(rawText)
+                        if (title.isNotBlank() && text.isNotBlank()) {
+                            DirectReplyManager.register(svc.applicationContext, sbn, "WhatsApp", title, text)
+                        }
+                    }
+                }
+            }
+        }
+
+        fun isNotificationActive(notificationKey: String): Boolean {
+            val svc = liveInstance ?: return false
+            return runCatching {
+                svc.activeNotifications?.any { it.key == notificationKey } == true
+            }.getOrDefault(false)
+        }
 
         fun isEnabled(context: Context): Boolean {
             val me = ComponentName(context, MacroNotificationListener::class.java).flattenToString()
@@ -43,12 +86,16 @@ class MacroNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        // Seed existing active notifications (e.g. WhatsApp/SMS already sitting in the shade)
-        // so list_recent_messages works immediately without waiting for a brand-new message.
+        liveInstance = this
+        WhatsAppAutoReplyEngine.ensureNetworkWatcherRegistered(applicationContext)
+        // Seed existing active notifications and safely catch up recent unread WhatsApp messages (<= 30m)
         try {
             val active = activeNotifications ?: return
             for (sbn in active) {
-                runCatching { handle(sbn, triggerMacros = false) }
+                runCatching {
+                    val isWa = sbn.packageName in VOIP_CALL_PACKAGES
+                    handle(sbn, triggerMacros = false, allowWhatsAppCatchUp = isWa)
+                }
             }
             Log.i(TAG, "Notification listener connected; seeded ${active.size} active notifications")
         } catch (e: Exception) {
@@ -56,17 +103,32 @@ class MacroNotificationListener : NotificationListenerService() {
         }
     }
 
-    override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        val n = sbn ?: return
-        try {
-            handle(n, triggerMacros = true)
-        } catch (e: Exception) {
-            // One odd notification (a malformed extras bundle on some OEM app) must not take the listener down
-            Log.w(TAG, "Couldn't read a notification: ${e.javaClass.simpleName}")
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        liveInstance = null
+        Log.w(TAG, "Notification listener disconnected — requesting rebind")
+        runCatching {
+            requestRebind(ComponentName(this, MacroNotificationListener::class.java))
         }
     }
 
-    private fun handle(sbn: StatusBarNotification, triggerMacros: Boolean) {
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        val n = sbn ?: return
+        val wl = runCatching {
+            getSystemService(PowerManager::class.java)?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Shiv:NotifPosted")
+                ?.apply { setReferenceCounted(false); acquire(12_000L) }
+        }.getOrNull()
+        try {
+            handle(n, triggerMacros = true, allowWhatsAppCatchUp = false)
+        } catch (e: Exception) {
+            // One odd notification (a malformed extras bundle on some OEM app) must not take the listener down
+            Log.w(TAG, "Couldn't read a notification: ${e.javaClass.simpleName}")
+        } finally {
+            runCatching { if (wl?.isHeld == true) wl.release() }
+        }
+    }
+
+    private fun handle(sbn: StatusBarNotification, triggerMacros: Boolean, allowWhatsAppCatchUp: Boolean = false) {
         if (sbn.packageName == packageName) return // never trigger on our own notifications
         val notification = sbn.notification ?: return
         val appLabel = try {
@@ -134,10 +196,9 @@ class MacroNotificationListener : NotificationListenerService() {
         // Register with DirectReplyManager for list_recent_messages and headless background replies
         DirectReplyManager.register(applicationContext, sbn, appLabel, title, text)
 
-        if (!triggerMacros) return
-
         // Route WhatsApp / WhatsApp Business messages into our multi-turn, group-aware auto-reply engine
-        if (sbn.packageName in VOIP_CALL_PACKAGES &&
+        if ((triggerMacros || allowWhatsAppCatchUp) &&
+            sbn.packageName in VOIP_CALL_PACKAGES &&
             (notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0 &&
             title.isNotBlank() && text.isNotBlank()
         ) {
@@ -150,10 +211,14 @@ class MacroNotificationListener : NotificationListenerService() {
                     chatTitle = waMeta.chatTitle,
                     senderName = waMeta.senderName,
                     messageText = waMeta.messageText,
-                    isGroup = waMeta.isGroup
+                    isGroup = waMeta.isGroup,
+                    messagePostTimeMs = sbn.postTime,
+                    isCatchUp = !triggerMacros && allowWhatsAppCatchUp
                 )
             }
         }
+
+        if (!triggerMacros) return
 
         if (title.isBlank() && text.isBlank()) {
             Log.d(TAG, "Notification has no text/title, skipping macro match: ${sbn.packageName}")
@@ -275,7 +340,9 @@ class MacroNotificationListener : NotificationListenerService() {
                         if (selfName.isNotEmpty() && personName.equals(selfName, ignoreCase = true)) {
                             isSelf = true
                         }
-                    } else if (selfName.isNotEmpty() && last.person == null) {
+                    } else if (selfName.isNotEmpty() && last.person == null &&
+                        ms.messages.size > 1 && ms.messages.any { it.person != null }
+                    ) {
                         isSelf = true
                     }
                     val lastText = last.text?.toString()?.trim().orEmpty()
@@ -343,6 +410,9 @@ class MacroNotificationListener : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val n = sbn ?: return
         DirectReplyManager.unregister(n.key)
+        if (n.packageName in VOIP_CALL_PACKAGES) {
+            WhatsAppAutoReplyEngine.onNotificationCleared(n.key)
+        }
         if (n.key == activeVoipNotifKey && n.packageName in VOIP_CALL_PACKAGES) {
             activeVoipNotifKey = null
             CallHandoffController.onVoipCallEnded(applicationContext, n.packageName)

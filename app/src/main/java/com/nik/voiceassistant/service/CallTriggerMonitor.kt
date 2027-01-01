@@ -227,15 +227,6 @@ object CallTriggerMonitor {
         return contactName?.contains(filter, ignoreCase = true) == true
     }
 
-    private fun lookupContact(context: Context, number: String): String? {
-        if (!granted(context, Manifest.permission.READ_CONTACTS)) return null
-        return try {
-            val uri = android.net.Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, android.net.Uri.encode(number))
-            context.contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
-        } catch (e: Exception) {
-            null
-        }
-    }
+    private fun lookupContact(context: Context, number: String): String? =
+        com.nik.voiceassistant.data.dialer.T9DialerLogic.resolveContactName(context, number)
 }

@@ -203,7 +203,8 @@ class AssistantOverlay(private val session: VoiceSession) {
                 session.isSilentAutomation,
                 com.nik.voiceassistant.service.CallHandoffController.state
             ) { live, visible, silent, handoff ->
-                val callCardUp = handoff.phase == com.nik.voiceassistant.service.CallHandoffController.Phase.SHIV_ACTIVE ||
+                val callCardUp = handoff.inCall ||
+                    handoff.phase == com.nik.voiceassistant.service.CallHandoffController.Phase.SHIV_ACTIVE ||
                     handoff.phase == com.nik.voiceassistant.service.CallHandoffController.Phase.SHIV_PAUSED
                 live && !visible && !silent && !callCardUp
             }

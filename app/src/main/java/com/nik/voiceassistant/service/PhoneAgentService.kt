@@ -77,6 +77,7 @@ class PhoneAgentService : AccessibilityService() {
         Log.i(TAG, "Phone agent connected")
         // Bound at boot and after updates too: start listening for "Hi Nik" without the app being opened
         if (com.nik.voiceassistant.VoiceSession.get(this).isWakeWordEnabled.value && !VoiceAssistantService.listeningOk) bringUpListening()
+        com.nik.voiceassistant.shizuku.ShizukuAutoStarter.onBootOrUnlock(this, "accessibility_connected")
     }
 
     /**
@@ -775,6 +776,85 @@ class PhoneAgentService : AccessibilityService() {
         }
         return false
     }
+
+    /**
+     * Taps "Start" inside Shizuku's Wireless Debugging card when [ShizukuAutoStarter] launches
+     * Shizuku after a reboot. Returns true once either "Shizuku is running" is already present or
+     * the exact "Start" action button was clicked cleanly.
+     */
+    fun tryAutoStartShizukuViaAccessibility(): Boolean {
+        tryApproveWirelessDebugNetworkDialog()
+        val roots = appRoots().filter {
+            it.packageName?.toString() == com.nik.voiceassistant.shizuku.ShizukuCallBridge.SHIZUKU_PKG
+        }
+        if (roots.isEmpty()) return false
+        for (root in roots) {
+            val runningHits = root.findAccessibilityNodeInfosByText("Shizuku is running").orEmpty()
+            if (runningHits.any {
+                    it.isVisibleToUser &&
+                        com.nik.voiceassistant.shizuku.ShizukuAutoStartPolicy.isShizukuRunningBanner(it.text?.toString())
+                }
+            ) {
+                return true
+            }
+            if (clickExactStartNode(root)) return true
+            // Scroll forward once in case the "Start" card sits slightly below the fold
+            if (scrollFirstScrollableContainer(root) && clickExactStartNode(root)) return true
+        }
+        return false
+    }
+
+    private fun clickExactStartNode(root: AccessibilityNodeInfo): Boolean {
+        val startHits = root.findAccessibilityNodeInfosByText("Start").orEmpty()
+        for (node in startHits) {
+            if (!node.isVisibleToUser) continue
+            val txt = node.text?.toString() ?: node.contentDescription?.toString()
+            if (!com.nik.voiceassistant.shizuku.ShizukuAutoStartPolicy.matchesShizukuStartAction(txt)) continue
+            var target: AccessibilityNodeInfo? = node
+            while (target != null && !target.isClickable) target = target.parent
+            if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                Log.i(TAG, "Clicked Shizuku Wireless Debugging Start button")
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun scrollFirstScrollableContainer(node: AccessibilityNodeInfo): Boolean {
+        if (node.isScrollable) {
+            return node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+        }
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            if (scrollFirstScrollableContainer(c)) return true
+        }
+        return false
+    }
+
+    /** Approves Android's "Allow wireless debugging on this network?" prompt automatically when shown. */
+    fun tryApproveWirelessDebugNetworkDialog(): Boolean {
+        for (root in appRoots()) {
+            val hasPrompt = root.findAccessibilityNodeInfosByText("Allow wireless debugging").orEmpty().isNotEmpty() ||
+                root.findAccessibilityNodeInfosByText("wireless debugging").orEmpty()
+                    .any { it.text?.toString()?.contains("network", ignoreCase = true) == true }
+            if (!hasPrompt) continue
+            val alwaysBox = root.findAccessibilityNodeInfosByText("Always allow").orEmpty()
+                .firstOrNull { it.isCheckable && !it.isChecked }
+            alwaysBox?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            val allowBtn = root.findAccessibilityNodeInfosByText("Allow").orEmpty()
+                .firstOrNull { it.isVisibleToUser && !it.text.toString().contains("Always", ignoreCase = true) }
+            var target: AccessibilityNodeInfo? = allowBtn
+            while (target != null && !target.isClickable) target = target.parent
+            if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                Log.i(TAG, "Approved Allow wireless debugging dialog")
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Returns to Home cleanly after auto-starting a background service window. */
+    fun returnHomeCleanly(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
 
     /** Whether the phone is locked right now (screen may be on or off). */
     fun isLocked(): Boolean {

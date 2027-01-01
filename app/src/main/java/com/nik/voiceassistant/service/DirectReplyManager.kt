@@ -62,14 +62,19 @@ object DirectReplyManager {
             sessions.entries.removeIf { now - it.value.timestamp > SESSION_TTL_MS }
         }
 
+        val existing = sessions[sbn.key]
+        // Preserve previous non-null RemoteInput replyAction if WhatsApp updates the notification bundle without it
+        val resolvedReplyAction = replyPair?.first ?: existing?.replyAction
+        val resolvedRemoteInput = replyPair?.second ?: existing?.remoteInput
+
         val session = ReplySession(
             notificationKey = sbn.key,
             packageName = sbn.packageName,
             appLabel = appLabel,
             sender = sender,
             snippet = snippet,
-            replyAction = replyPair?.first,
-            remoteInput = replyPair?.second,
+            replyAction = resolvedReplyAction,
+            remoteInput = resolvedRemoteInput,
             timestamp = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
         )
         sessions[sbn.key] = session
@@ -208,12 +213,21 @@ object DirectReplyManager {
         }
 
         return try {
-            val intent = Intent()
+            val intent = Intent().addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
             val bundle = Bundle()
             bundle.putCharSequence(ri.resultKey, cleanReply)
             RemoteInput.addResultsToIntent(arrayOf(ri), intent, bundle)
 
-            pendingIntent.send(context, 0, intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val opts = android.app.ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                    .toBundle()
+                pendingIntent.send(context, 0, intent, null, null, null, opts)
+            } else {
+                pendingIntent.send(context, 0, intent)
+            }
             Log.i(TAG, "Direct reply dispatched headlessly to '${target.sender}' on ${target.appLabel}")
             mapOf(
                 "success" to true,

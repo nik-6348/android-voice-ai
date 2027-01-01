@@ -10,6 +10,7 @@ interface ICallAudioInjectionService {
     String getStatus();
     String probeCapabilities();
     String probeVoipAudioPolicy();
+    String probePrivateMicIsolation();
     String playTestBeep(int freqHz, int durationMs, int strategy);
     boolean startUplink(int sampleRate, int strategy);
     int writeUplinkPcm(in byte[] data, int offset, int length);
@@ -17,6 +18,10 @@ interface ICallAudioInjectionService {
     boolean startDownlink(int sampleRate, int source);
     byte[] readDownlinkPcm(int maxBytes);
     void stopDownlink();
+    boolean beginPrivateMicCapture(int sampleRate);
+    boolean beginPrivateMicCaptureWithSource(int sampleRate, int audioSource);
+    byte[] readPrivateMicPcm(int maxBytes);
+    boolean endPrivateMicCapture(boolean restoreMuted);
     boolean startVoipUplink(int sampleRate);
     int writeVoipUplinkPcm(in byte[] data, int offset, int length);
     void stopVoipUplink();
@@ -35,5 +40,6 @@ interface ICallAudioInjectionService {
     boolean setMicMute(boolean muted);
     int getCallVolume();
     boolean setCallVolume(int index);
+    boolean ensureSelfWriteSecureSettings();
     void destroy();
 }

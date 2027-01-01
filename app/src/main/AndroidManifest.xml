@@ -17,6 +17,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <!-- Flashlight: CameraManager.setTorchMode needs no camera permission -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -45,8 +46,9 @@
     <!-- Contacts lookup for "call / message <name>" (find_contact tool), and to name a caller in a
          call-triggered macro ("jab Mummy ka call aaye…") -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
-    <!-- Missed-call-triggered macros read the call log, the only reliable way to know a call was missed -->
+    <!-- Missed-call-triggered macros read the call log; CallLog delete/clear requires WRITE_CALL_LOG -->
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
     <!-- The user's own numbers (SIMs), for "send it to me" (e.g. WhatsApp's "Message yourself" chat) -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
@@ -93,8 +95,14 @@
             <data android:scheme="upi" />
         </intent>
         <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="whatsapp" />
+        </intent>
+        <intent>
             <action android:name="com.android.settings.action.SETTINGS_SEARCH" />
         </intent>
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
         <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
@@ -129,7 +137,24 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Required for Android ROLE_DIALER (Default Phone App) -->
+        </activity>
+
+        <!-- Standalone Google/iOS-style Phone Dialer app icon + Default Phone (ROLE_DIALER) entrypoint -->
+        <activity
+            android:name=".telecom.ShivDialerActivity"
+            android:exported="true"
+            android:label="@string/tab_phone"
+            android:icon="@mipmap/ic_dialer_launcher"
+            android:roundIcon="@mipmap/ic_dialer_launcher_round"
+            android:taskAffinity="com.nik.voiceassistant.dialer"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.NikVoiceAssistant">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.DIAL" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -221,16 +246,15 @@
             </intent-filter>
         </service>
 
-        <!-- Native In-Call UI Service when Shiv is selected as Default Phone app (ROLE_DIALER) -->
+        <!-- Native In-Call UI Service when Shiv is selected as Default Phone app (ROLE_DIALER).
+             Do NOT declare IN_CALL_SERVICE_RINGING unless this service plays its own ringtone,
+             otherwise Android Telecom suppresses the device's incoming ringtone & vibration. -->
         <service
             android:name=".telecom.ShivInCallService"
             android:exported="true"
             android:permission="android.permission.BIND_INCALL_SERVICE">
             <meta-data
                 android:name="android.telecom.IN_CALL_SERVICE_UI"
-                android:value="true" />
-            <meta-data
-                android:name="android.telecom.IN_CALL_SERVICE_RINGING"
                 android:value="true" />
             <intent-filter>
                 <action android:name="android.telecom.InCallService" />
@@ -271,6 +295,17 @@
             android:name=".service.ScheduledCallReceiver"
             android:exported="false" />
 
+        <!-- Fires Catch-Up follow-up reminders with Mark Done / Snooze / Call actions -->
+        <receiver
+            android:name=".service.CatchUpReminderReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.nik.voiceassistant.action.FIRE_CATCHUP_REMINDER" />
+                <action android:name="com.nik.voiceassistant.action.REMINDER_DONE" />
+                <action android:name="com.nik.voiceassistant.action.REMINDER_SNOOZE" />
+            </intent-filter>
+        </receiver>
+
         <!-- Handles Send / Ignore buttons on WhatsApp Draft-First auto-reply notifications -->
         <receiver
             android:name=".service.WhatsAppDraftActionReceiver"
@@ -279,6 +314,11 @@
         <!-- Notification actions for Send to Shiv / Take Over / Resume / End Call -->
         <receiver
             android:name=".service.CallHandoffActionReceiver"
+            android:exported="false" />
+
+        <!-- Google-Dialer-style CallStyle incoming notification actions (Answer / Decline) -->
+        <receiver
+            android:name=".telecom.CallNotificationHelper$ActionReceiver"
             android:exported="false" />
 
         <!-- Receives PackageInstaller session status callbacks for non-Shizuku OTA updates -->
@@ -301,6 +341,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.USER_UNLOCKED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />

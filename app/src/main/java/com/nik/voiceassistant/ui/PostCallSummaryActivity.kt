@@ -1114,7 +1114,6 @@ private fun PostCallSummaryScreen(
 
         // 1-Tap WhatsApp Follow-up Composer
         waFollowUpActionText?.let {
-            val digits = record.callerNumber.orEmpty().filter { c -> c.isDigit() }
             AlertDialog(
                 onDismissRequest = { waFollowUpActionText = null },
                 title = { Text("WhatsApp Follow-up") },
@@ -1129,11 +1128,11 @@ private fun PostCallSummaryScreen(
                 },
                 confirmButton = {
                     Button(onClick = {
-                        val encoded = runCatching { URLEncoder.encode(waFollowUpMessage, "UTF-8") }.getOrDefault(waFollowUpMessage)
-                        val url = if (digits.isNotBlank()) "https://wa.me/$digits?text=$encoded" else "https://wa.me/?text=$encoded"
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        }
+                        com.nik.voiceassistant.service.WhatsAppLauncher.openChat(
+                            context = context,
+                            rawPhone = record.callerNumber.orEmpty(),
+                            message = waFollowUpMessage
+                        )
                         waFollowUpActionText = null
                     }) {
                         Text("Open WhatsApp")

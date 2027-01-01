@@ -1,6 +1,7 @@
 package com.nik.voiceassistant.service
 
 import android.app.AlarmManager
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -157,7 +158,10 @@ object DailyBriefManager {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "Shiv Daily Brief", NotificationManager.IMPORTANCE_DEFAULT)
-                    .apply { description = "Morning & evening digests of calls, tasks, and WhatsApp activity." }
+                    .apply {
+                        description = "Morning & evening digests of calls, tasks, and WhatsApp activity."
+                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                    }
             )
         }
         val pi = PendingIntent.getActivity(
@@ -173,6 +177,7 @@ object DailyBriefManager {
             .setContentText(summaryLine)
             .setStyle(NotificationCompat.BigTextStyle().bigText(brief.highlights.joinToString("\n• ", prefix = "• ")))
             .setContentIntent(pi)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .build()
         runCatching { nm.notify(NOTIF_ID, notif) }

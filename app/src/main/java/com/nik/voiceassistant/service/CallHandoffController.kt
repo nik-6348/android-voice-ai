@@ -2,6 +2,7 @@ package com.nik.voiceassistant.service
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -148,6 +149,7 @@ object CallHandoffController {
     @Volatile private var voipEndIntent: PendingIntent? = null
     @Volatile private var voipPackage: String? = null
     @Volatile private var activeMatchedRule: com.nik.voiceassistant.data.call.IncomingCallRule? = null
+    @Volatile private var pendingPostAttachWhisper: String? = null
     private var autoAnswerJob: Job? = null
 
     fun init(context: Context) {
@@ -156,6 +158,7 @@ object CallHandoffController {
         if (initialized) return
         initialized = true
         createNotificationChannel(app)
+        com.nik.voiceassistant.telecom.CallNotificationHelper.init(app)
         ShizukuCallBridge.init(app)
         com.nik.voiceassistant.data.call.CallAutomationStore.ensureLoaded(app)
         CallAutomationScheduler.rescheduleAll(app)
@@ -446,6 +449,13 @@ object CallHandoffController {
     }
 
     fun openLiveFullScreen(context: Context) {
+        val usingNativeDialerScreen = !_state.value.isVoipCall &&
+            com.nik.voiceassistant.telecom.InCallCoordinator.uiState.value.calls.isNotEmpty()
+        if (usingNativeDialerScreen) {
+            // Inline Shiv AI drawer lives directly inside ShivInCallActivity — never interrupt with a second page.
+            com.nik.voiceassistant.telecom.InCallCoordinator.launchInCallScreen(context)
+            return
+        }
         runCatching {
             context.startActivity(
                 Intent(context, PostCallSummaryActivity::class.java)
@@ -498,7 +508,14 @@ object CallHandoffController {
                     activeMatchedRule = null
                 }
                 val effectiveNumber = number ?: cur.callerNumber
-                val effectiveName = contactName ?: cur.callerName
+                val nonNumericCandidate = contactName?.takeIf {
+                    !com.nik.voiceassistant.data.dialer.T9DialerLogic.isNumericLabel(it, effectiveNumber)
+                }
+                val resolvedLive = nonNumericCandidate
+                    ?: effectiveNumber?.let { com.nik.voiceassistant.data.dialer.T9DialerLogic.resolveContactName(context, it) }
+                val effectiveName = resolvedLive ?: cur.callerName?.takeIf {
+                    !com.nik.voiceassistant.data.dialer.T9DialerLogic.isNumericLabel(it, effectiveNumber)
+                }
                 val excluded = isNumberExcluded(effectiveNumber)
                 val matchedRule = if (!excluded) {
                     com.nik.voiceassistant.data.call.CallAutomationStore.findMatchingIncomingRule(
@@ -608,10 +625,17 @@ object CallHandoffController {
                     cur.phase == Phase.SHIV_PAUSED -> Phase.SHIV_PAUSED
                     else -> Phase.USER_CALL
                 }
+                val offhookNumber = number ?: cur.callerNumber
+                val offhookContact = contactName?.takeIf {
+                    !com.nik.voiceassistant.data.dialer.T9DialerLogic.isNumericLabel(it, offhookNumber)
+                } ?: offhookNumber?.let { com.nik.voiceassistant.data.dialer.T9DialerLogic.resolveContactName(context, it) }
+                val resolvedOffhookName = offhookContact ?: cur.callerName?.takeIf {
+                    !com.nik.voiceassistant.data.dialer.T9DialerLogic.isNumericLabel(it, offhookNumber)
+                }
                 _state.value = cur.copy(
                     phase = nextPhase,
-                    callerNumber = number ?: cur.callerNumber,
-                    callerName = contactName ?: cur.callerName,
+                    callerNumber = offhookNumber,
+                    callerName = resolvedOffhookName,
                     isVoipCall = detectedVoip,
                     autoAnswerRemainingSec = 0,
                     statusNote = if (nextPhase == Phase.SHIV_ACTIVE) "Shiv is handling the call" else "Ready to send to Shiv"
@@ -646,6 +670,7 @@ object CallHandoffController {
                 }
                 shivHandledThisCall = false
                 activeMatchedRule = null
+                pendingPostAttachWhisper = null
                 voipPackage = null
                 voipAnswerIntent = null
                 voipEndIntent = null
@@ -783,6 +808,7 @@ object CallHandoffController {
         }
         shivHandledThisCall = false
         activeMatchedRule = null
+        pendingPostAttachWhisper = null
         voipAnswerIntent = null
         voipEndIntent = null
         voipPackage = null
@@ -821,7 +847,11 @@ object CallHandoffController {
             )
         }
         val lang = languageKey?.let { CallLanguage.fromKey(it) } ?: _state.value.initialLanguage
-        val label = contactLabel?.trim()?.takeIf { it.isNotBlank() } ?: number.trim()
+        val cleanNum = number.trim()
+        val label = contactLabel?.trim()?.takeIf {
+            !com.nik.voiceassistant.data.dialer.T9DialerLogic.isNumericLabel(it, cleanNum)
+        } ?: com.nik.voiceassistant.data.dialer.T9DialerLogic.resolveContactName(context, cleanNum)
+            ?: cleanNum
         pendingOutgoingAiCall = OutgoingAiCallLogic.PendingCall(
             number = number.trim(),
             contactLabel = label,
@@ -846,6 +876,22 @@ object CallHandoffController {
             pendingOutgoingAiCall = null
         }
         return res
+    }
+
+    /**
+     * Keeps active Telecom/InCallService caller number & saved contact name synced with
+     * [CallHandoffController] so VoLTE/outgoing calls on API 31+ never display raw numbers or "Caller".
+     */
+    fun updateResolvedCallerIdentity(context: Context, number: String?, contactName: String?) {
+        val cur = _state.value
+        if (cur.phase == Phase.IDLE) return
+        val nextNum = number?.trim()?.takeIf { it.isNotBlank() } ?: cur.callerNumber
+        val nextName = contactName?.trim()?.takeIf {
+            !com.nik.voiceassistant.data.dialer.T9DialerLogic.isNumericLabel(it, nextNum)
+        } ?: cur.callerName
+        if (nextNum == cur.callerNumber && nextName == cur.callerName) return
+        _state.value = cur.copy(callerNumber = nextNum, callerName = nextName)
+        updateNotification(context)
     }
 
     fun sendToShiv(context: Context) {
@@ -941,6 +987,28 @@ object CallHandoffController {
                 statusNote = if (matchedRule != null) "Rule: ${matchedRule.title}" else "Shiv is talking"
             )
             updateNotification(ctx)
+            val queuedWhisper = pendingPostAttachWhisper?.takeIf { it.isNotBlank() }
+            pendingPostAttachWhisper = null
+            if (queuedWhisper != null) {
+                delay(250L)
+                session.whisperInCall(queuedWhisper)
+            }
+        }
+    }
+
+    /** Hands the call to Shiv (if not already active) and delivers a custom instruction right after attach. */
+    fun sendToShivWithWhisper(context: Context, instruction: String) {
+        val clean = instruction.trim()
+        if (clean.isEmpty()) return
+        init(context)
+        when (_state.value.phase) {
+            Phase.SHIV_ACTIVE -> whisperToShiv(clean)
+            Phase.SHIV_PAUSED -> whisperToShiv(clean)
+            Phase.RINGING, Phase.USER_CALL -> {
+                pendingPostAttachWhisper = clean
+                sendToShiv(context)
+            }
+            Phase.IDLE -> Unit
         }
     }
 
@@ -998,9 +1066,13 @@ object CallHandoffController {
             onVoipCallEnded(ctx, pkg)
             return
         }
+        val hasInCall = com.nik.voiceassistant.telecom.InCallCoordinator.uiState.value.calls.isNotEmpty()
+        if (hasInCall) {
+            com.nik.voiceassistant.telecom.InCallCoordinator.disconnect()
+        }
         scope.launch(Dispatchers.IO) {
-            val ok = ShizukuCallBridge.endCall() || endCallViaTelecom(ctx)
-            Log.i(TAG, "endCall -> $ok")
+            val ok = hasInCall || ShizukuCallBridge.endCall() || endCallViaTelecom(ctx)
+            Log.i(TAG, "endCall -> $ok (inCall=$hasInCall)")
             if (!ok) {
                 VoiceSession.get(ctx).finishCallHandoffSession()
             }
@@ -1072,6 +1144,7 @@ object CallHandoffController {
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
                     description = "Send to Shiv / Take Over controls during phone calls and post-call summaries."
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                     setShowBadge(false)
                 }
             )
@@ -1087,12 +1160,11 @@ object CallHandoffController {
     }
 
     private fun updateNotification(context: Context) {
-        // Ongoing "Send to Shiv" / active call notification removed to avoid duplicating the floating overlay.
-        cancelCallNotification(context)
+        com.nik.voiceassistant.telecom.CallNotificationHelper.syncNow(context)
     }
 
     private fun cancelCallNotification(context: Context) {
-        runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_CALL_ACTIVE) }
+        com.nik.voiceassistant.telecom.CallNotificationHelper.cancel(context)
     }
 
     private fun postSummaryNotification(context: Context, record: CallSummaryRecord) {

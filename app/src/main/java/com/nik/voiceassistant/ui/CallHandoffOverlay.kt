@@ -230,9 +230,15 @@ class CallHandoffOverlay(private val session: VoiceSession) {
     fun bind(scope: CoroutineScope) {
         scope.launch {
             combine(
-                CallHandoffController.state.map { it.inCall }.distinctUntilChanged(),
-                CallHandoffController.fullScreenVisible
-            ) { inCall, fullScreen -> inCall && !fullScreen }
+                CallHandoffController.state.map { it.inCall to it.isVoipCall }.distinctUntilChanged(),
+                CallHandoffController.fullScreenVisible,
+                com.nik.voiceassistant.telecom.InCallCoordinator.uiState.map { it.calls.isNotEmpty() }.distinctUntilChanged()
+            ) { (inCall, isVoip), fullScreen, nativeInCallActive ->
+                val defaultDialerHandling = !isVoip && (
+                    nativeInCallActive || com.nik.voiceassistant.telecom.TelecomRoleHelper.isDefaultDialer(session.context)
+                    )
+                inCall && !fullScreen && !defaultDialerHandling
+            }
                 .distinctUntilChanged()
                 .collect { shouldShow ->
                     wanted = shouldShow
