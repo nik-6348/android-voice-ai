@@ -464,4 +464,46 @@ class WhatsAppRuleLogicTest {
         )
         assertNull(WhatsAppRuleLogic.buildNativeWhatsAppUriString("", ""))
     }
+
+    @Test
+    fun evaluateHourlyQuota_perChatCapIsolatesOneNoisyUserWithoutBlockingOtherChats() {
+        val now = 4_000_000L
+        val chatASent = List(30) { idx -> now - (idx + 1) * 30_000L }
+        val globalSent = chatASent
+
+        assertEquals(
+            WhatsAppRuleLogic.WhatsAppQuotaDecision.CHAT_HOURLY_CAP,
+            WhatsAppRuleLogic.evaluateHourlyQuota(
+                chatSentTimesMs = chatASent,
+                globalSentTimesMs = globalSent,
+                nowMs = now
+            )
+        )
+        assertEquals(
+            WhatsAppRuleLogic.WhatsAppQuotaDecision.ALLOWED,
+            WhatsAppRuleLogic.evaluateHourlyQuota(
+                chatSentTimesMs = emptyList(),
+                globalSentTimesMs = globalSent,
+                nowMs = now
+            )
+        )
+        val expiredChatASent = List(30) { now - 65 * 60_000L }
+        assertEquals(
+            WhatsAppRuleLogic.WhatsAppQuotaDecision.ALLOWED,
+            WhatsAppRuleLogic.evaluateHourlyQuota(
+                chatSentTimesMs = expiredChatASent,
+                globalSentTimesMs = expiredChatASent,
+                nowMs = now
+            )
+        )
+        val runawayGlobal = List(180) { idx -> now - (idx + 1) * 10_000L }
+        assertEquals(
+            WhatsAppRuleLogic.WhatsAppQuotaDecision.GLOBAL_HOURLY_CAP,
+            WhatsAppRuleLogic.evaluateHourlyQuota(
+                chatSentTimesMs = emptyList(),
+                globalSentTimesMs = runawayGlobal,
+                nowMs = now
+            )
+        )
+    }
 }

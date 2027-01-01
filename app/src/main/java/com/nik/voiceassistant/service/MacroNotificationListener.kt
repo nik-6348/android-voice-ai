@@ -58,7 +58,7 @@ class MacroNotificationListener : NotificationListenerService() {
                         val title = Redactor.forModel(rawTitle)
                         val text = Redactor.forModel(rawText)
                         if (title.isNotBlank() && text.isNotBlank()) {
-                            DirectReplyManager.register(svc.applicationContext, sbn, "WhatsApp", title, text)
+                            DirectReplyManager.register(svc.applicationContext, sbn, "WhatsApp", title, text, isLivePost = false)
                         }
                     }
                 }
@@ -194,7 +194,7 @@ class MacroNotificationListener : NotificationListenerService() {
         Log.i(TAG, "Notification received: pkg=${sbn.packageName} app='$appLabel' sender='$title' text='${text.take(60)}'")
 
         // Register with DirectReplyManager for list_recent_messages and headless background replies
-        DirectReplyManager.register(applicationContext, sbn, appLabel, title, text)
+        DirectReplyManager.register(applicationContext, sbn, appLabel, title, text, isLivePost = triggerMacros)
 
         // Route WhatsApp / WhatsApp Business messages into our multi-turn, group-aware auto-reply engine
         if ((triggerMacros || allowWhatsAppCatchUp) &&

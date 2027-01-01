@@ -48,7 +48,14 @@ object DirectReplyManager {
     /**
      * Captures an incoming notification (and its inline RemoteInput reply action if present).
      */
-    fun register(context: Context, sbn: StatusBarNotification, appLabel: String, sender: String, snippet: String) {
+    fun register(
+        context: Context,
+        sbn: StatusBarNotification,
+        appLabel: String,
+        sender: String,
+        snippet: String,
+        isLivePost: Boolean = true
+    ) {
         val notification = sbn.notification ?: return
         if (sender.isBlank() && snippet.isBlank()) return
         // Skip persistent foreground-service / silent progress notifications unless they support reply
@@ -57,15 +64,22 @@ object DirectReplyManager {
         if (isOngoing && replyPair == null) return
 
         // Prune stale sessions if nearing capacity
+        val now = System.currentTimeMillis()
         if (sessions.size >= MAX_SESSIONS) {
-            val now = System.currentTimeMillis()
             sessions.entries.removeIf { now - it.value.timestamp > SESSION_TTL_MS }
+            if (sessions.size >= MAX_SESSIONS * 2) {
+                val oldest = sessions.entries.minByOrNull { it.value.timestamp }?.key
+                if (oldest != null) sessions.remove(oldest)
+            }
         }
 
         val existing = sessions[sbn.key]
         // Preserve previous non-null RemoteInput replyAction if WhatsApp updates the notification bundle without it
         val resolvedReplyAction = replyPair?.first ?: existing?.replyAction
         val resolvedRemoteInput = replyPair?.second ?: existing?.remoteInput
+        val postTime = sbn.postTime.takeIf { it > 0L } ?: now
+        // Live notification posts must never expire just because an ongoing chat notification kept an older postTime
+        val resolvedTimestamp = if (isLivePost) maxOf(postTime, now) else postTime
 
         val session = ReplySession(
             notificationKey = sbn.key,
@@ -75,7 +89,7 @@ object DirectReplyManager {
             snippet = snippet,
             replyAction = resolvedReplyAction,
             remoteInput = resolvedRemoteInput,
-            timestamp = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
+            timestamp = resolvedTimestamp
         )
         sessions[sbn.key] = session
         Log.d(TAG, "Registered notification: app='$appLabel' pkg='${sbn.packageName}' sender='$sender' canReply=${session.canReply}")

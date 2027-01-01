@@ -428,4 +428,31 @@ $fencedIncoming
             .ifBlank { "https://ai.nik6348.in" }
         return "$root/v1/chat/completions"
     }
+
+    enum class WhatsAppQuotaDecision {
+        ALLOWED,
+        CHAT_HOURLY_CAP,
+        GLOBAL_HOURLY_CAP
+    }
+
+    /**
+     * Checks hourly quota per chat first so one noisy contact never freezes other chats,
+     * while still keeping a high global safety ceiling against runaway loops.
+     */
+    fun evaluateHourlyQuota(
+        chatSentTimesMs: List<Long>,
+        globalSentTimesMs: List<Long>,
+        nowMs: Long,
+        maxPerChatPerHour: Int = 30,
+        maxGlobalPerHour: Int = 180
+    ): WhatsAppQuotaDecision {
+        val cutoff = nowMs - 60 * 60_000L
+        if (chatSentTimesMs.count { it >= cutoff } >= maxPerChatPerHour) {
+            return WhatsAppQuotaDecision.CHAT_HOURLY_CAP
+        }
+        if (globalSentTimesMs.count { it >= cutoff } >= maxGlobalPerHour) {
+            return WhatsAppQuotaDecision.GLOBAL_HOURLY_CAP
+        }
+        return WhatsAppQuotaDecision.ALLOWED
+    }
 }

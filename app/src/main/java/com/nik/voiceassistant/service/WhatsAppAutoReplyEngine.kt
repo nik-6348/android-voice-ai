@@ -60,15 +60,19 @@ object WhatsAppAutoReplyEngine {
     private const val TAG = "WhatsAppAutoReply"
     private const val CHANNEL_ID = "whatsapp_auto_reply_channel"
     private const val NOTIF_DRAFT_BASE = 4600
-    private const val MAX_REPLIES_PER_HOUR = 45
+    private const val MAX_REPLIES_PER_CHAT_PER_HOUR = 30
+    private const val MAX_GLOBAL_REPLIES_PER_HOUR = 180
     private const val MAX_HISTORY_TURNS = 14
     private const val SENT_ECHO_WINDOW_MS = 30_000L
     private const val COALESCE_DELAY_MS = 850L
-    private const val MAX_INFLIGHT_RECOMBINE = 2
+    private const val MAX_BATCH_MESSAGES = 20
+    private const val MAX_RECOMBINE_MESSAGES = 24
+    private const val MAX_INFLIGHT_RECOMBINE = 3
     private const val BURST_WINDOW_MS = 2 * 60_000L
-    private const val BURST_MAX_IN_WINDOW = 18
-    private const val BURST_PAUSE_MS = 2 * 60_000L
+    private const val BURST_MAX_IN_WINDOW = 20
+    private const val BURST_PAUSE_MS = 90_000L
     private const val MAX_CATCHUP_AGE_MS = 30 * 60_000L
+    private const val MAX_OFFLINE_RETRIES = 2
     private const val PREFS_CATCHUP = "shiv_wa_catchup"
 
     const val ACTION_DRAFT_SEND = "com.nik.voiceassistant.wa.DRAFT_SEND"
@@ -85,6 +89,7 @@ object WhatsAppAutoReplyEngine {
         val ownerName: String,
         val assistantName: String,
         var postTimeMs: Long = 0L,
+        var retryCount: Int = 0,
         val messages: MutableList<String> = mutableListOf()
     )
 
@@ -140,7 +145,8 @@ object WhatsAppAutoReplyEngine {
         chatEpochs.getOrPut(chatKey) { AtomicLong(0L) }
     private val chatBurstTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
     private val chatPausedUntil = ConcurrentHashMap<String, Long>()
-    private val hourlySentTimes = ArrayDeque<Long>()
+    private val perChatHourlySentTimes = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val globalHourlySentTimes = ArrayDeque<Long>()
     @Volatile private var networkCallbackRegistered = false
 
     fun ensureNetworkWatcherRegistered(context: Context) {
@@ -375,7 +381,10 @@ object WhatsAppAutoReplyEngine {
                 this.notificationKey = notificationKey
                 this.senderName = cleanSender
                 this.postTimeMs = maxOf(this.postTimeMs, safePostMs)
-                if (messages.size < 8) messages.add(cleanMsg)
+                if (messages.size >= MAX_BATCH_MESSAGES) {
+                    messages.removeAt(0)
+                }
+                messages.add(cleanMsg)
             }
         } ?: return
 
@@ -394,26 +403,45 @@ object WhatsAppAutoReplyEngine {
         coalesceJobs[chatKey] = scope.launch {
             try {
                 delay(COALESCE_DELAY_MS)
-                val ready = pendingBatches.remove(chatKey) ?: return@launch
                 val chatMutex = chatMutexes.getOrPut(chatKey) { Mutex() }
                 chatMutex.withLock {
-                    if (!checkAndReserveHourlyQuota(System.currentTimeMillis())) {
-                        Log.w(TAG, "WhatsApp hourly auto-reply cap ($MAX_REPLIES_PER_HOUR) reached")
-                        WhatsAppRuleStore.appendLog(
-                            app,
-                            WhatsAppReplyLog(
-                                chatTitle = ready.chatTitle,
-                                sender = ready.senderName,
-                                isGroup = ready.isGroup,
-                                incomingPreview = ready.messages.joinToString("\n").trim(),
-                                replyPreview = "Skipped: hourly cap ($MAX_REPLIES_PER_HOUR/hr) reached",
-                                ruleTitle = ready.rule.title,
-                                status = "Paused"
+                    // Remove inside the lock so any mid-reply recombinePass wins cleanly without spawning duplicate calls
+                    val ready = pendingBatches.remove(chatKey) ?: return@withLock
+                    when (evaluateHourlyQuotaForChat(chatKey, System.currentTimeMillis())) {
+                        WhatsAppRuleLogic.WhatsAppQuotaDecision.CHAT_HOURLY_CAP -> {
+                            Log.w(TAG, "Per-chat hourly cap ($MAX_REPLIES_PER_CHAT_PER_HOUR/hr) reached for '${ready.chatTitle}'")
+                            WhatsAppRuleStore.appendLog(
+                                app,
+                                WhatsAppReplyLog(
+                                    chatTitle = ready.chatTitle,
+                                    sender = ready.senderName,
+                                    isGroup = ready.isGroup,
+                                    incomingPreview = ready.messages.joinToString("\n").trim(),
+                                    replyPreview = "Skipped: this chat hit $MAX_REPLIES_PER_CHAT_PER_HOUR/hr limit (other chats stay active)",
+                                    ruleTitle = ready.rule.title,
+                                    status = "Paused"
+                                )
                             )
-                        )
-                        return@withLock
+                            return@withLock
+                        }
+                        WhatsAppRuleLogic.WhatsAppQuotaDecision.GLOBAL_HOURLY_CAP -> {
+                            Log.w(TAG, "Global hourly safety cap ($MAX_GLOBAL_REPLIES_PER_HOUR/hr) reached")
+                            WhatsAppRuleStore.appendLog(
+                                app,
+                                WhatsAppReplyLog(
+                                    chatTitle = ready.chatTitle,
+                                    sender = ready.senderName,
+                                    isGroup = ready.isGroup,
+                                    incomingPreview = ready.messages.joinToString("\n").trim(),
+                                    replyPreview = "Skipped: global safety cap ($MAX_GLOBAL_REPLIES_PER_HOUR/hr) reached",
+                                    ruleTitle = ready.rule.title,
+                                    status = "Paused"
+                                )
+                            )
+                            return@withLock
+                        }
+                        WhatsAppRuleLogic.WhatsAppQuotaDecision.ALLOWED -> Unit
                     }
-                    synchronized(burstQueue) { burstQueue.addLast(System.currentTimeMillis()) }
                     processReadyBatch(app, chatKey, ready)
                 }
             } finally {
@@ -424,7 +452,6 @@ object WhatsAppAutoReplyEngine {
 
     private fun processReadyBatch(app: Context, chatKey: String, ready: CoalescedBatch) {
         val now = System.currentTimeMillis()
-        lastReplyTimeByChat[chatKey] = now
         if (!isNetworkAvailable(app)) {
             queueOfflineRetry(app, chatKey, ready, now, "Offline: queued to auto-reply when net returns", "Queued")
             return
@@ -486,7 +513,8 @@ object WhatsAppAutoReplyEngine {
                 ready.senderName = extraPending.senderName
                 ready.postTimeMs = maxOf(ready.postTimeMs, extraPending.postTimeMs)
                 for (m in extraPending.messages) {
-                    if (ready.messages.size < 12) ready.messages.add(m)
+                    if (ready.messages.size >= MAX_RECOMBINE_MESSAGES) ready.messages.removeAt(0)
+                    ready.messages.add(m)
                 }
                 recombinePass++
                 Log.w(TAG, "Merged ${extraPending.messages.size} mid-reply message(s) for '${ready.chatTitle}' (pass=$recombinePass)")
@@ -500,7 +528,8 @@ object WhatsAppAutoReplyEngine {
                     ready.senderName = lateBatch.senderName
                     ready.postTimeMs = maxOf(ready.postTimeMs, lateBatch.postTimeMs)
                     for (m in lateBatch.messages) {
-                        if (ready.messages.size < 12) ready.messages.add(m)
+                        if (ready.messages.size >= MAX_RECOMBINE_MESSAGES) ready.messages.removeAt(0)
+                        ready.messages.add(m)
                     }
                     recombinePass++
                     continue
@@ -529,6 +558,7 @@ object WhatsAppAutoReplyEngine {
             syncDraftsFlow()
             postDraftNotification(app, draft)
             markHandledPostTime(app, chatKey, ready.postTimeMs)
+            recordSuccessfulReplyCounters(chatKey, System.currentTimeMillis())
             WhatsAppRuleStore.appendLog(
                 app,
                 WhatsAppReplyLog(
@@ -559,6 +589,7 @@ object WhatsAppAutoReplyEngine {
         )
         if (sentOk) {
             markHandledPostTime(app, chatKey, ready.postTimeMs)
+            recordSuccessfulReplyCounters(chatKey, System.currentTimeMillis())
         }
     }
 
@@ -629,6 +660,11 @@ object WhatsAppAutoReplyEngine {
         note: String,
         status: String
     ) {
+        if (ready.retryCount >= MAX_OFFLINE_RETRIES) {
+            Log.w(TAG, "Max retries reached for '${ready.chatTitle}' ($note)")
+            return
+        }
+        ready.retryCount += 1
         if (pendingOffline.size >= 25) {
             val oldestKey = pendingOffline.entries.minByOrNull { it.value.queuedAtMs }?.key
             if (oldestKey != null) pendingOffline.remove(oldestKey)
@@ -862,6 +898,8 @@ object WhatsAppAutoReplyEngine {
                             ?.trim()
                             ?.takeIf { it.isNotBlank() }
                     }
+                }.onFailure { e ->
+                    Log.w(TAG, "Gemini $model failed: ${e.message}")
                 }.getOrNull()
                 if (text != null) return text
             }
@@ -901,14 +939,44 @@ object WhatsAppAutoReplyEngine {
         }
     }
 
-    private fun checkAndReserveHourlyQuota(nowMs: Long): Boolean = synchronized(hourlySentTimes) {
+    private fun evaluateHourlyQuotaForChat(chatKey: String, nowMs: Long): WhatsAppRuleLogic.WhatsAppQuotaDecision {
         val cutoff = nowMs - 60 * 60_000L
-        while (hourlySentTimes.isNotEmpty() && hourlySentTimes.first() < cutoff) {
-            hourlySentTimes.removeFirst()
+        val chatQueue = perChatHourlySentTimes.getOrPut(chatKey) { ArrayDeque() }
+        val chatSnapshot = synchronized(chatQueue) {
+            while (chatQueue.isNotEmpty() && chatQueue.first() < cutoff) chatQueue.removeFirst()
+            chatQueue.toList()
         }
-        if (hourlySentTimes.size >= MAX_REPLIES_PER_HOUR) return false
-        hourlySentTimes.addLast(nowMs)
-        true
+        val globalSnapshot = synchronized(globalHourlySentTimes) {
+            while (globalHourlySentTimes.isNotEmpty() && globalHourlySentTimes.first() < cutoff) globalHourlySentTimes.removeFirst()
+            globalHourlySentTimes.toList()
+        }
+        return WhatsAppRuleLogic.evaluateHourlyQuota(
+            chatSentTimesMs = chatSnapshot,
+            globalSentTimesMs = globalSnapshot,
+            nowMs = nowMs,
+            maxPerChatPerHour = MAX_REPLIES_PER_CHAT_PER_HOUR,
+            maxGlobalPerHour = MAX_GLOBAL_REPLIES_PER_HOUR
+        )
+    }
+
+    private fun recordSuccessfulReplyCounters(chatKey: String, nowMs: Long) {
+        lastReplyTimeByChat[chatKey] = nowMs
+        val cutoff = nowMs - 60 * 60_000L
+        val chatQueue = perChatHourlySentTimes.getOrPut(chatKey) { ArrayDeque() }
+        synchronized(chatQueue) {
+            while (chatQueue.isNotEmpty() && chatQueue.first() < cutoff) chatQueue.removeFirst()
+            chatQueue.addLast(nowMs)
+        }
+        synchronized(globalHourlySentTimes) {
+            while (globalHourlySentTimes.isNotEmpty() && globalHourlySentTimes.first() < cutoff) globalHourlySentTimes.removeFirst()
+            globalHourlySentTimes.addLast(nowMs)
+        }
+        val burstQueue = chatBurstTimestamps.getOrPut(chatKey) { ArrayDeque() }
+        synchronized(burstQueue) {
+            val burstCutoff = nowMs - BURST_WINDOW_MS
+            while (burstQueue.isNotEmpty() && burstQueue.first() < burstCutoff) burstQueue.removeFirst()
+            burstQueue.addLast(nowMs)
+        }
     }
 
     private fun postDraftNotification(context: Context, draft: PendingDraft) {
