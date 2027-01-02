@@ -246,4 +246,25 @@ class CallAutomationLogicTest {
         assertTrue(CallAutomationLogic.isAdaptiveSpeechChunk(chunkRmsScaled = 120.0, chunkPeak = 350, baselineRmsScaled = 45.0, baselinePeak = 130))
         assertFalse(CallAutomationLogic.isAdaptiveSpeechChunk(chunkRmsScaled = 30.0, chunkPeak = 90, baselineRmsScaled = 45.0, baselinePeak = 130))
     }
+
+    @Test
+    fun `classifySensitiveCallCue distinguishes verification code readout from OTP asks`() {
+        val readoutEn = CallAutomationLogic.classifySensitiveCallCue("Your verification code is 492011")
+        assertNotNull(readoutEn)
+        assertEquals(CallAutomationLogic.SensitiveCallKind.VERIFICATION_CODE_READOUT, readoutEn?.kind)
+
+        val readoutHi = CallAutomationLogic.classifySensitiveCallCue("Aapka OTP hai 834921")
+        assertNotNull(readoutHi)
+        assertEquals(CallAutomationLogic.SensitiveCallKind.VERIFICATION_CODE_READOUT, readoutHi?.kind)
+
+        val askOtp = CallAutomationLogic.classifySensitiveCallCue("Sir apna OTP bata dijiye KYC ke liye")
+        assertNotNull(askOtp)
+        assertEquals(CallAutomationLogic.SensitiveCallKind.OTP_OR_SECRET_REQUEST, askOtp?.kind)
+
+        val askPin = CallAutomationLogic.classifySensitiveCallCue("Please share your UPI PIN to verify")
+        assertNotNull(askPin)
+        assertEquals(CallAutomationLogic.SensitiveCallKind.OTP_OR_SECRET_REQUEST, askPin?.kind)
+
+        assertNull(CallAutomationLogic.classifySensitiveCallCue("Hey Nikhil, kal 5 baje milte hain"))
+    }
 }

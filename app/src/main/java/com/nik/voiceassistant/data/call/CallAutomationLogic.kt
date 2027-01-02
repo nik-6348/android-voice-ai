@@ -402,4 +402,61 @@ object CallAutomationLogic {
         val peakGate = maxOf(140, (baselinePeak * 1.9).toInt())
         return chunkRmsScaled > rmsGate || chunkPeak >= peakGate
     }
+
+    enum class SensitiveCallKind {
+        VERIFICATION_CODE_READOUT,
+        OTP_OR_SECRET_REQUEST
+    }
+
+    data class SensitiveCallMatch(
+        val kind: SensitiveCallKind,
+        val keyword: String
+    )
+
+    private val SENSITIVE_CALL_REGEX = Regex(
+        """\b(otp|one[\s-]?time[\s-]?password|verification\s+code|security\s+code|cvv|mpin|upi\s+pin|atm\s+pin|debit\s+card|credit\s+card|card\s+number|bank\s+account|net\s*banking|ifsc|aadhaar|aadhar|pan\s+card|kyc|passcode|password|banking\s+verification|fraud\s+department|rbi|cyber\s+crime)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SENSITIVE_CALL_HINDI_SUBSTRINGS = listOf(
+        "ओटीपी", "वेरिफिकेशन कोड", "सिक्योरिटी कोड", "यूपीआई पिन", "पिन नंबर", "बैंक अकाउंट"
+    )
+
+    private val VERIFICATION_READOUT_REGEX = Regex(
+        """(?i)(?:\b(?:your|aapka|the)\s+(?:otp|one[\s-]?time\s*password|verification\s+code|security\s+code|passcode)\s+(?:is|hai|:)|\b(?:otp|verification\s+code|security\s+code|passcode)\s+(?:is|hai|:)\s*\d|\bpress\s+\d\b.*\b(?:code|otp|verification)\b|(?:ओटीपी|कोड)\s*(?:है|:))"""
+    )
+
+    private val VERIFICATION_ASK_GUARD_REGEX = Regex(
+        """(?i)\b(batao|bataiye|bata\s*do|bata\s*dijiye|tell|share|give|provide|send|enter|read|kya\s+hai|what\s+is)\b"""
+    )
+
+    /**
+     * Classifies sensitive call speech without unmuting the owner's mic:
+     * - VERIFICATION_CODE_READOUT: automated/IVR verification code readout -> end call immediately
+     * - OTP_OR_SECRET_REQUEST: caller asking for OTP/PIN/KYC/bank info -> politely refuse & end call
+     */
+    fun classifySensitiveCallCue(text: String): SensitiveCallMatch? {
+        val clean = text.trim()
+        if (clean.isEmpty()) return null
+        val matchedKeyword = SENSITIVE_CALL_REGEX.find(clean)?.value
+            ?: SENSITIVE_CALL_HINDI_SUBSTRINGS.firstOrNull { clean.contains(it) }
+            ?: return null
+
+        val lower = clean.lowercase(Locale.ENGLISH)
+        val hasCodeDigits = Regex("""\b\d[\d\s-]{2,7}\d\b""").containsMatchIn(lower)
+        val isCodePhrase = lower.contains("verification code") ||
+            lower.contains("one-time password") ||
+            lower.contains("one time password") ||
+            lower.contains("security code") ||
+            lower.contains("otp") ||
+            clean.contains("ओटीपी") ||
+            clean.contains("वेरिफिकेशन कोड")
+        val looksLikeReadout = VERIFICATION_READOUT_REGEX.containsMatchIn(clean) ||
+            (isCodePhrase && hasCodeDigits && !VERIFICATION_ASK_GUARD_REGEX.containsMatchIn(clean))
+
+        return SensitiveCallMatch(
+            kind = if (looksLikeReadout) SensitiveCallKind.VERIFICATION_CODE_READOUT else SensitiveCallKind.OTP_OR_SECRET_REQUEST,
+            keyword = matchedKeyword
+        )
+    }
 }

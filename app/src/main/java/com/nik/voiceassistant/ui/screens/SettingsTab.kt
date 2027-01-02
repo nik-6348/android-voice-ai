@@ -694,7 +694,7 @@ fun SettingsTab(
                         "Block bank / OTP / verification calls",
                         handoffState.blockSensitiveCalls,
                         { com.nik.voiceassistant.service.CallHandoffController.setBlockSensitiveCalls(it) },
-                        description = "Recommended: auto-pauses Shiv and shows a warning alert if a caller mentions OTP, bank account, card, UPI PIN, KYC, or verification codes."
+                        description = "Recommended: keeps your mic muted, refuses OTP/PIN/KYC requests, auto-ends verification code calls, and shows a warning alert."
                     )
                     SwitchRow(
                         "Auto-disconnect when done or too long",

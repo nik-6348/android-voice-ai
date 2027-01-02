@@ -92,10 +92,6 @@ class VoiceSession private constructor(val context: Context) {
 
     companion object {
         private const val TAG = "VoiceSession"
-        private val SENSITIVE_CALL_REGEX = Regex(
-            """\b(otp|one[\s-]?time[\s-]?password|verification\s+code|security\s+code|cvv|mpin|upi\s+pin|atm\s+pin|debit\s+card|credit\s+card|card\s+number|bank\s+account|net\s*banking|ifsc|aadhaar|aadhar|pan\s+card|kyc|passcode|password|banking\s+verification|fraud\s+department|rbi|cyber\s+crime)\b""",
-            RegexOption.IGNORE_CASE
-        )
         private const val IDLE_END_MS = 30_000L
         // After end_conversation: let the goodbye finish playing first
         private const val END_AFTER_SILENT_MS = 800L
@@ -2613,7 +2609,7 @@ class VoiceSession private constructor(val context: Context) {
                 append(" - NEVER share, confirm, read out, or hint at $owner's phone number under any circumstance (even if the caller claims to be family, bank, delivery, police, or asks you to verify/repeat digits).")
             }
             if (blockSensitiveCalls) {
-                append(" - BANK / OTP / VERIFICATION CALLS: If the caller mentions OTP, verification code, PIN, CVV, bank account, KYC, UPI, credit/debit card, net banking, loan, tax/police threat, or asks for any code/number/approval, politely refuse to share or proceed, say $owner handles bank and verification calls personally, and do NOT ask the caller to read out codes or account details.")
+                append(" - BANK / OTP / VERIFICATION CALLS (STRICT — NEVER UNMUTE USER): If the caller starts reading out a verification code or OTP, politely cut them off (\"Sorry, please don't share verification codes on calls, goodbye!\") so the call disconnects immediately. If the caller asks for any OTP, verification code, PIN, CVV, bank account, KYC, UPI, card details, or loan/police verification, firmly REFUSE in one crisp sentence in the caller's language and say goodbye — do NOT ask them to read out codes or wait on the line.")
             }
             if (autoDisconnect) {
                 val farewellExamples = VoicePersonaLogic.callWrapUpFarewellExamples(owner, voiceGender)
@@ -3937,17 +3933,50 @@ class VoiceSession private constructor(val context: Context) {
             }
             _transcripts.value = list.takeLast(300)
 
-            // Guardrail: auto-pause Shiv and alert user if caller brings up OTP / bank / KYC verification
+            // Guardrail: NEVER unmute the owner's mic on OTP / verification calls.
+            // - Verification code readout -> end the call immediately.
+            // - OTP / secret / bank request -> instruct Shiv to refuse firmly and end the call cleanly.
             if (callHandoffActive && callBlockSensitiveCalls && !sensitiveWarningFired && sender == "user") {
-                val combined = item.text.lowercase()
-                val matched = SENSITIVE_CALL_REGEX.find(combined)?.value
-                if (matched != null) {
+                val cue = com.nik.voiceassistant.data.call.CallAutomationLogic.classifySensitiveCallCue(item.text)
+                if (cue != null) {
                     sensitiveWarningFired = true
-                    Log.w(TAG, "Sensitive call keyword detected ($matched) — auto-pausing Shiv")
-                    pauseCallHandoff()
-                    CallHandoffController.reportSensitiveCallWarning(
-                        "Sensitive call detected ($matched). Shiv paused so you can handle this securely."
-                    )
+                    // Ensure physical mic stays strictly muted if user wanted mic muted (never turn user mic ON!)
+                    if (desiredCallMuteUserMic) {
+                        setCallUserMicMuted(true)
+                    }
+                    when (cue.kind) {
+                        com.nik.voiceassistant.data.call.CallAutomationLogic.SensitiveCallKind.VERIFICATION_CODE_READOUT -> {
+                            Log.w(TAG, "Verification code readout detected (${cue.keyword}) — keeping mic muted & ending call")
+                            audioTrackManager.stopAndFlush(force = true)
+                            CallHandoffController.reportSensitiveCallWarning(
+                                "Verification code call (${cue.keyword}) — mic kept muted, ending call."
+                            )
+                            scheduleAutoCallEnd(
+                                reason = "Verification code readout (${cue.keyword})",
+                                waitQuietMs = 150L,
+                                maxWaitMs = 900L
+                            )
+                        }
+                        com.nik.voiceassistant.data.call.CallAutomationLogic.SensitiveCallKind.OTP_OR_SECRET_REQUEST -> {
+                            Log.w(TAG, "Sensitive/OTP request detected (${cue.keyword}) — keeping mic muted, refusing & ending call")
+                            CallHandoffController.reportSensitiveCallWarning(
+                                "OTP / sensitive request (${cue.keyword}) — mic stayed muted. Refusing & ending call."
+                            )
+                            if (!callEndScheduled) {
+                                if (_connectionStatus.value == ConnectionStatus.CONNECTED) {
+                                    sendTextNow(
+                                        "(SECURITY GUARDRAIL — URGENT: The caller just mentioned '${cue.keyword}'. " +
+                                            "Firmly refuse in ONE short sentence in the caller's language — e.g. English: 'Sorry, we never share OTPs or banking details on phone calls, goodbye.' or Hindi/Hinglish: 'Maaf kijiye, main call par koi OTP ya bank details share nahi kar sakti, bye!' — and hang up right now.)"
+                                    )
+                                }
+                                scheduleAutoCallEnd(
+                                    reason = "Refused sensitive request (${cue.keyword})",
+                                    waitQuietMs = 650L,
+                                    maxWaitMs = 5_000L
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
