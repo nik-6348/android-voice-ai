@@ -46,6 +46,8 @@ class VoicePersonaLogicTest {
         assertTrue(clause.contains("bol rahi hoon"))
         assertTrue(clause.contains("FEMALE VOICE ACTIVE"))
         assertTrue(clause.contains("20-year-old young Indian"))
+        assertTrue(clause.contains("LANGUAGE MIRRORING (STRICT)"))
+        assertTrue(clause.contains("pure English"))
         assertTrue(clause.contains("Haan ji"))
         assertTrue(clause.contains("Sorry, ek baar phir se bata sakte hain?"))
 
