@@ -48,6 +48,8 @@ class VoicePersonaLogicTest {
         assertTrue(clause.contains("20-year-old young Indian"))
         assertTrue(clause.contains("LANGUAGE MIRRORING (STRICT)"))
         assertTrue(clause.contains("pure English"))
+        assertTrue(clause.contains("Ohh"))
+        assertTrue(clause.contains("Uh-huh"))
         assertTrue(clause.contains("Haan ji"))
         assertTrue(clause.contains("Sorry, ek baar phir se bata sakte hain?"))
 
