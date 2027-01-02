@@ -77,6 +77,7 @@ object InCallCoordinator {
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val contactNameCache = ConcurrentHashMap<String, String>()
+    @Volatile private var dtmfStopJob: kotlinx.coroutines.Job? = null
 
     @Volatile private var appContext: Context? = null
     @Volatile private var boundService: InCallService? = null
@@ -238,9 +239,12 @@ object InCallCoordinator {
 
     fun sendDtmf(digit: Char) {
         val target = findCall(_uiState.value.primaryCall?.id) ?: return
-        runCatching {
-            target.playDtmfTone(digit)
-            target.stopDtmfTone()
+        dtmfStopJob?.cancel()
+        runCatching { target.stopDtmfTone() }
+        runCatching { target.playDtmfTone(digit) }
+        dtmfStopJob = ioScope.launch {
+            kotlinx.coroutines.delay(180L)
+            runCatching { target.stopDtmfTone() }
         }
     }
 

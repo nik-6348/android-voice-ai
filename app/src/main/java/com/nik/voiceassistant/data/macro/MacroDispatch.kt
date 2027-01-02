@@ -22,6 +22,12 @@ object MacroDispatch {
     /** Set once by VoiceSession. Runs `instruction` live (the same as the user having said it). */
     @Volatile var onAgentGoalRequested: ((instruction: String) -> Unit)? = null
 
+    /** Optional lazy initializer (wired in ShivApplication) to wake VoiceSession in background runs. */
+    @Volatile var ensureSessionReady: ((Context) -> Unit)? = null
+
+    private const val MAX_PENDING_GOALS = 16
+    private val pendingGoals = java.util.concurrent.ConcurrentLinkedQueue<String>()
+
     // A burst of events for the same macro (several notifications from one app, a flaky call-state
     // callback firing twice) only runs it once
     private val lastRunAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -56,20 +62,53 @@ object MacroDispatch {
                     val result = MacroEngine.replay(context, macro, executor)
                     if (!result.ok) {
                         Log.i(TAG, "Replay of a triggered macro failed; asking the AI to do it live")
-                        askAi(instruction)
+                        askAi(context, instruction)
                     }
                 }
-            } else askAi(instruction)
-            Action.AlwaysAsk -> askAi(instruction)
+            } else askAi(context, instruction)
+            Action.AlwaysAsk -> askAi(context, instruction)
         }
     }
 
-    private fun askAi(instruction: String) {
+    internal fun askAi(context: Context?, instruction: String) {
         val handler = onAgentGoalRequested
-        if (handler == null) {
-            Log.w(TAG, "A macro needs a live AI run but nothing is listening (app not running)")
+        if (handler != null) {
+            handler(instruction)
             return
         }
-        handler(instruction)
+        while (pendingGoals.size >= MAX_PENDING_GOALS) {
+            pendingGoals.poll()
+        }
+        pendingGoals.offer(instruction)
+        if (context != null) {
+            runCatching { ensureSessionReady?.invoke(context.applicationContext) }
+                .onFailure { logWarn("Failed waking VoiceSession for macro: ${it.message}") }
+        }
+        if (onAgentGoalRequested != null) {
+            drainPendingGoals()
+        } else {
+            logWarn("Queued live macro goal (${pendingGoals.size} pending) until VoiceSession is ready")
+        }
+    }
+
+    private fun logWarn(msg: String) {
+        runCatching { Log.w(TAG, msg) }
+    }
+
+    fun drainPendingGoals(): Int {
+        val handler = onAgentGoalRequested ?: return 0
+        var drained = 0
+        while (true) {
+            val next = pendingGoals.poll() ?: break
+            handler(next)
+            drained++
+        }
+        return drained
+    }
+
+    internal fun pendingGoalCount(): Int = pendingGoals.size
+
+    internal fun clearPendingGoalsForTest() {
+        pendingGoals.clear()
     }
 }

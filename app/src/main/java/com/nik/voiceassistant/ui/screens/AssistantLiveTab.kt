@@ -150,6 +150,8 @@ fun AssistantLiveTab(
     val isMicMuted by viewModel.isMicMuted.collectAsState()
     val toolStatus by viewModel.activeToolStatus.collectAsState()
     val plan by viewModel.plan.collectAsState()
+    val safeMode by com.nik.voiceassistant.watchdog.CrashWatchdog.safeMode.collectAsState()
+    val webhookRunning by com.nik.voiceassistant.service.WebhookServer.running.collectAsState()
     var showCompletionDetails by rememberSaveable { mutableStateOf(false) }
 
     // Voice levels are only read while drawing (orb, bars): the screen doesn't recompose with them
@@ -206,8 +208,20 @@ fun AssistantLiveTab(
         TopBar(
             name = assistantName,
             subtitle = if (sessionId == null) stringResource(R.string.new_chat) else sessionTitle,
+            isWakeWordEnabled = isWakeWordEnabled,
+            safeMode = safeMode,
             onNewChat = { viewModel.startNewChat() }
         )
+
+        AnimatedVisibility(visible = safeMode, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
+            InfoBanner(
+                icon = Icons.Outlined.ErrorOutline,
+                title = "Safe Mode active",
+                message = "24/7 background auto-start paused after repeated crashes.",
+                action = "Resume 24/7",
+                onAction = { com.nik.voiceassistant.watchdog.CrashWatchdog.clearSafeMode(context) }
+            )
+        }
 
         AnimatedVisibility(visible = !isAgentEnabled, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
             InfoBanner(
@@ -232,6 +246,8 @@ fun AssistantLiveTab(
                     level = level,
                     clock = clock,
                     lastSystem = lastSystem,
+                    isWakeWordEnabled = isWakeWordEnabled,
+                    webhookRunning = webhookRunning,
                     onOrbClick = onMainButton,
                     onSuggestion = { viewModel.sendText(it) },
                     onNavigateToSettings = onNavigateToSettings,
@@ -256,7 +272,14 @@ fun AssistantLiveTab(
                         }
                     }
                     plan?.let { p ->
-                        if (p.status != "done") {
+                        if (p.status == "done" && p.steps.isNotEmpty()) {
+                            TaskCompletionCard(
+                                plan = p,
+                                onViewDetails = { showCompletionDetails = true },
+                                onNewTask = { viewModel.startNewChat() },
+                                modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs)
+                            )
+                        } else if (p.status != "done") {
                             PlanCard(p, toolStatus = null, modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs))
                         }
                     }
@@ -321,7 +344,15 @@ fun AssistantLiveTab(
 }
 
 @Composable
-private fun TopBar(name: String, subtitle: String, onNewChat: () -> Unit) {
+private fun TopBar(
+    name: String,
+    subtitle: String,
+    isWakeWordEnabled: Boolean,
+    safeMode: Boolean,
+    onNewChat: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val ext = com.nik.voiceassistant.ui.theme.NikTheme.extended
     Row(
         Modifier.fillMaxWidth().padding(start = Spacing.m, end = Spacing.xs, top = Spacing.s, bottom = Spacing.xs),
         verticalAlignment = Alignment.CenterVertically
@@ -340,8 +371,35 @@ private fun TopBar(name: String, subtitle: String, onNewChat: () -> Unit) {
         )
         Spacer(Modifier.width(Spacing.m))
         Column(Modifier.weight(1f)) {
-            Text(name, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(name, style = MaterialTheme.typography.titleLarge, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        val badgeColor = when {
+            safeMode -> scheme.error
+            isWakeWordEnabled -> ext.success
+            else -> scheme.outline
+        }
+        val badgeLabel = when {
+            safeMode -> "Safe Mode"
+            isWakeWordEnabled -> "24/7 Wake"
+            else -> "Standby"
+        }
+        Surface(
+            shape = CircleShape,
+            color = badgeColor.copy(alpha = 0.14f),
+            border = androidx.compose.foundation.BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
+            modifier = Modifier.padding(end = Spacing.xs)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                androidx.compose.foundation.Canvas(Modifier.size(6.dp)) {
+                    drawCircle(color = badgeColor)
+                }
+                Text(badgeLabel, style = MaterialTheme.typography.labelSmall, color = badgeColor, maxLines = 1)
+            }
         }
         IconButton(onClick = onNewChat) {
             Icon(Icons.Outlined.AddComment, contentDescription = stringResource(R.string.new_chat))
@@ -411,6 +469,8 @@ private fun Hero(
     level: State<Float>,
     clock: State<Float>,
     lastSystem: String?,
+    isWakeWordEnabled: Boolean,
+    webhookRunning: Boolean,
     onOrbClick: () -> Unit,
     onSuggestion: (String) -> Unit,
     onNavigateToSettings: () -> Unit = {},
@@ -441,9 +501,25 @@ private fun Hero(
         ) {
             item {
                 ReadinessPill(
+                    label = if (isWakeWordEnabled) "Wake 24/7 ON" else "Wake Off",
+                    active = isWakeWordEnabled,
+                    activeColor = ext.success,
+                    onClick = onNavigateToSettings
+                )
+            }
+            item {
+                ReadinessPill(
                     label = if (shizukuState.serviceBound) "Shizuku HAL" else "Shizuku Off",
                     active = shizukuState.serviceBound,
                     activeColor = ext.success,
+                    onClick = onNavigateToSettings
+                )
+            }
+            item {
+                ReadinessPill(
+                    label = if (webhookRunning) "Webhook :7474" else "Webhook Off",
+                    active = webhookRunning,
+                    activeColor = scheme.tertiary,
                     onClick = onNavigateToSettings
                 )
             }

@@ -81,6 +81,8 @@ class DeviceToolExecutor(
 
     /** Resets prompt-injection taint state when a fresh user spoken/typed instruction arrives. */
     fun onNewUserTurn(text: String) {
+        pending = null
+        pendingReviewKey = null
         taintTracker.onNewUserTurn(text)
     }
 
@@ -489,6 +491,35 @@ class DeviceToolExecutor(
             )
         ),
         function(
+            "list_knowledge",
+            "Lists saved Knowledge Base entries (optionally filtered by scope or type) with their ids, titles, scopes, and previews.",
+            optional = listOf(
+                "scope" to param("string", "Optional scope filter", enum = listOf("public_callers", "contacts_only", "clients_business", "owner_only")),
+                "limit" to param("integer", "Max entries to return (default 15)")
+            )
+        ),
+        function(
+            "update_knowledge",
+            "Updates an existing Knowledge Base entry matched by id or title.",
+            required = listOf(
+                "id_or_title" to param("string", "Existing entry id or title to update")
+            ),
+            optional = listOf(
+                "title" to param("string", "New title"),
+                "content" to param("string", "New content"),
+                "scope" to param("string", "New privacy level", enum = listOf("public_callers", "contacts_only", "clients_business", "owner_only")),
+                "type" to param("string", "New entry type", enum = listOf("profile", "qa", "doc", "contact_note")),
+                "tags" to param("string", "New comma-separated tags")
+            )
+        ),
+        function(
+            "delete_knowledge",
+            "Deletes a Knowledge Base entry by its id or title.",
+            required = listOf(
+                "id_or_title" to param("string", "Entry id or title to delete")
+            )
+        ),
+        function(
             "get_catchup_digest",
             "Returns Shiv's live Catch-Up briefing: unreviewed AI call summaries, person-wise WhatsApp auto-reply thread summaries, open call action items, and active reminders.",
             optional = listOf(
@@ -664,7 +695,8 @@ class DeviceToolExecutor(
         "find_contact", "list_recent_messages", "list_automations",
         "web_search", "research", "get_time", "show_choices",
         "remember_fact", "recall_memory", "forget_fact",
-        "search_knowledge", "get_catchup_digest",
+        "search_knowledge", "list_knowledge", "add_knowledge", "update_knowledge", "delete_knowledge",
+        "get_catchup_digest",
         "create_automation", "edit_automation", "delete_automation",
         "schedule_ai_call", "add_incoming_call_rule", "list_call_automations", "manage_call_automation",
         "end_conversation", "wait"
@@ -682,7 +714,9 @@ class DeviceToolExecutor(
         )
         val taintConfirmed: Boolean
         if (taintReason != null) {
-            val taintKey = "taint:$toolName:${args["number"] ?: args["path"] ?: args["uri"] ?: ""}"
+            val taintTarget = args["number"] ?: args["path"] ?: args["uri"] ?: args["id_or_title"]
+                ?: args["sender"] ?: args["title"] ?: args["package"] ?: args["pkg"] ?: args["action"] ?: ""
+            val taintKey = "taint:$toolName:$taintTarget"
             val p = pending
             if (p != null && p.key == taintKey && System.currentTimeMillis() - p.at < CONFIRM_WINDOW_MS && confirmedSince(p.at)) {
                 pending = null
@@ -1127,6 +1161,75 @@ class DeviceToolExecutor(
                             mapOf("success" to false, "error" to (err.message ?: "Could not save knowledge entry"))
                         }
                     )
+                }
+
+                "list_knowledge" -> {
+                    val scopeFilter = str("scope")?.let { com.nik.voiceassistant.data.knowledge.KnowledgeScope.fromKey(it) }
+                    val limit = (args["limit"] as? Number)?.toInt()?.coerceIn(1, 40) ?: 15
+                    val all = com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore.getAll(context)
+                    val filtered = if (str("scope").isNullOrBlank()) all else all.filter { it.scope == scopeFilter }
+                    val items = filtered.take(limit)
+                    mapOf(
+                        "total" to filtered.size,
+                        "entries" to items.map { e ->
+                            mapOf(
+                                "id" to e.id,
+                                "title" to e.title,
+                                "scope" to e.scope.key,
+                                "type" to e.type.key,
+                                "tags" to e.tags,
+                                "preview" to e.content.take(160)
+                            )
+                        }
+                    )
+                }
+
+                "update_knowledge" -> {
+                    val idOrTitle = str("id_or_title") ?: return mapOf("error" to "Give id_or_title of the knowledge entry to update")
+                    val existing = com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore.findByIdOrTitle(context, idOrTitle)
+                        ?: return mapOf("success" to false, "error" to "No knowledge entry matches '$idOrTitle'")
+                    val updated = existing.copy(
+                        title = str("title")?.takeIf { it.isNotBlank() } ?: existing.title,
+                        content = str("content")?.takeIf { it.isNotBlank() } ?: existing.content,
+                        scope = str("scope")?.let { com.nik.voiceassistant.data.knowledge.KnowledgeScope.fromKey(it) } ?: existing.scope,
+                        type = str("type")?.let { com.nik.voiceassistant.data.knowledge.KnowledgeEntryType.fromKey(it) } ?: existing.type,
+                        tags = str("tags") ?: existing.tags
+                    )
+                    if (updated.scope != existing.scope && updated.scope != com.nik.voiceassistant.data.knowledge.KnowledgeScope.OWNER_ONLY) {
+                        gate(
+                            ActionGuard.Risk.SEND,
+                            "share_knowledge:${existing.id}:${updated.scope.key}",
+                            "Share '${existing.title}' with ${updated.scope.label}",
+                            trusted
+                        )?.let { return it }
+                    }
+                    com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore.upsert(context, updated).fold(
+                        onSuccess = { saved ->
+                            mapOf(
+                                "success" to true,
+                                "updated" to mapOf("id" to saved.id, "title" to saved.title, "scope" to saved.scope.key)
+                            )
+                        },
+                        onFailure = { err ->
+                            mapOf("success" to false, "error" to (err.message ?: "Could not update knowledge entry"))
+                        }
+                    )
+                }
+
+                "delete_knowledge" -> {
+                    val idOrTitle = str("id_or_title") ?: return mapOf("error" to "Give id_or_title of the knowledge entry to delete")
+                    gate(
+                        ActionGuard.Risk.DELETE,
+                        "delete_knowledge:${idOrTitle.lowercase()}",
+                        "Delete knowledge '$idOrTitle'",
+                        trusted
+                    )?.let { return it }
+                    val removed = com.nik.voiceassistant.data.knowledge.KnowledgeBaseStore.deleteByIdOrTitle(context, idOrTitle)
+                    if (removed != null) {
+                        mapOf("success" to true, "deleted" to mapOf("id" to removed.id, "title" to removed.title))
+                    } else {
+                        mapOf("success" to false, "error" to "No knowledge entry matches '$idOrTitle'")
+                    }
                 }
 
                 "schedule_followup" -> {

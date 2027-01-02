@@ -690,9 +690,12 @@ class VoiceSession private constructor(val context: Context) {
     private val NO = Regex("""(?i)\b(nahi|nahin|nai|no|mat|ruko|cancel|badal)\w*|नहीं|मत|रुको""")
 
     private fun noteAnswer(text: String) {
-        noteUserInput(text)
+        val hasOpenPrompt = choicesShownAt > 0L || _choices.value != null || _automationReview.value != null
+        val isPureReply = com.nik.voiceassistant.security.TaintTracker.isPureConfirmationReply(text, hasOpenPrompt)
+        noteUserInput(text, isPureReply)
         if (choicesShownAt == 0L) return
-        yesAt = if (YES.containsMatchIn(text) && !NO.containsMatchIn(text)) System.currentTimeMillis() else 0L
+        yesAt = if (isPureReply && YES.containsMatchIn(text) && !NO.containsMatchIn(text)) System.currentTimeMillis() else 0L
+        choicesShownAt = 0L
     }
 
     /** True once if the user said yes after this time, within 2 minutes. */
@@ -706,13 +709,13 @@ class VoiceSession private constructor(val context: Context) {
     // What the user said or typed lately: whether they asked for a call / message themself
     private val userInputs = ArrayDeque<Pair<Long, String>>()
 
-    private fun noteUserInput(text: String) {
+    private fun noteUserInput(text: String, isPureConfirmation: Boolean = false) {
         synchronized(userInputs) {
             userInputs.addLast(System.currentTimeMillis() to text)
             while (userInputs.size > 3) userInputs.removeFirst()
         }
-        // Only reset prompt-injection taint on a real new request (not yes/no replies to a prompt)
-        if (!YES.containsMatchIn(text) && !NO.containsMatchIn(text)) {
+        // Only preserve taint across a standalone yes/no reply to an open confirmation prompt
+        if (!isPureConfirmation) {
             toolExecutor.onNewUserTurn(text)
         }
     }
@@ -750,6 +753,7 @@ class VoiceSession private constructor(val context: Context) {
         _choices.value = null
         if (review != null) {
             _automationReview.value = null
+            choicesShownAt = 0L
             if (option.contains("Approve", ignoreCase = true) || YES.containsMatchIn(option)) {
                 review.onApprove.invoke()
                 return
@@ -758,7 +762,6 @@ class VoiceSession private constructor(val context: Context) {
                 return
             }
         }
-        noteAnswer(option)
         sendText(option)
     }
 
@@ -1914,6 +1917,7 @@ class VoiceSession private constructor(val context: Context) {
                 sendAutomation(instruction, silent = _silentAutomations.value)
             }
         }
+        com.nik.voiceassistant.data.macro.MacroDispatch.drainPendingGoals()
         com.nik.voiceassistant.service.ChargerAndWifiTriggerMonitor.start(context)
         com.nik.voiceassistant.service.ScheduledTriggerMonitor.rescheduleAll(context)
         com.nik.voiceassistant.service.ConditionPollingEngine.rescheduleAll(context)
@@ -3575,9 +3579,9 @@ class VoiceSession private constructor(val context: Context) {
                     append("\n\nLONG-TERM MEMORY: You can call remember_fact to save useful user preferences/rules/contact notes (never passwords/OTPs/PINs) and recall_memory to look them up later.")
                 }
                 if (kbSnippet.isNotBlank()) {
-                    append("\n\nKNOWLEDGE BASE (use search_knowledge/add_knowledge to query or add Q&As, schedules, docs & contact notes):\n$kbSnippet")
+                    append("\n\nKNOWLEDGE BASE (use search_knowledge/list_knowledge/add_knowledge/update_knowledge/delete_knowledge to manage Q&As, schedules, docs & contact notes):\n$kbSnippet")
                 } else {
-                    append("\nKNOWLEDGE BASE: Use search_knowledge / add_knowledge to manage user schedules, services, docs, and Q&A snippets.")
+                    append("\nKNOWLEDGE BASE: Use search_knowledge / list_knowledge / add_knowledge / update_knowledge / delete_knowledge to manage user schedules, services, docs, and Q&A snippets.")
                 }
             }
             DEFAULT_INSTRUCTIONS

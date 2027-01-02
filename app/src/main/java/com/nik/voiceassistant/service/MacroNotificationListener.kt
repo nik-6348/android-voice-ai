@@ -409,7 +409,7 @@ class MacroNotificationListener : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val n = sbn ?: return
-        DirectReplyManager.unregister(n.key)
+        DirectReplyManager.scheduleUnregister(n.key)
         if (n.packageName in VOIP_CALL_PACKAGES) {
             WhatsAppAutoReplyEngine.onNotificationCleared(n.key)
         }

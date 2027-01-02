@@ -79,17 +79,39 @@ object EncryptedFileVault {
                 out.flush()
             }
             if (!replaceTargetAtomically(stagedFile, targetFile)) {
-                Log.w(TAG, "Atomic rename failed for ${targetFile.name}; retrying direct write")
-                if (targetFile.exists()) targetFile.delete()
-                val encDirect = EncryptedFile.Builder(
-                    appCtx,
-                    targetFile,
-                    masterKey(appCtx),
-                    EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
-                ).build()
-                encDirect.openFileOutput().use { out ->
-                    writer(out)
-                    out.flush()
+                Log.w(TAG, "Atomic rename failed for ${targetFile.name}; retrying backup-protected direct write")
+                val backupFile = if (targetFile.exists()) {
+                    File(stagingDir, "${targetFile.name}.fallback.bak").also { bak ->
+                        if (!targetFile.renameTo(bak)) {
+                            targetFile.copyTo(bak, overwrite = true)
+                            targetFile.delete()
+                        }
+                    }
+                } else {
+                    null
+                }
+                try {
+                    val encDirect = EncryptedFile.Builder(
+                        appCtx,
+                        targetFile,
+                        masterKey(appCtx),
+                        EncryptedFile.FileEncryptionScheme.AES256_GCM_HKDF_4KB
+                    ).build()
+                    encDirect.openFileOutput().use { out ->
+                        writer(out)
+                        out.flush()
+                    }
+                    backupFile?.let { runCatching { it.delete() } }
+                } catch (directErr: Exception) {
+                    if (backupFile != null && backupFile.exists()) {
+                        runCatching {
+                            if (targetFile.exists()) targetFile.delete()
+                            if (!backupFile.renameTo(targetFile)) {
+                                backupFile.copyTo(targetFile, overwrite = true)
+                            }
+                        }
+                    }
+                    throw directErr
                 }
             }
             true
@@ -240,7 +262,8 @@ object EncryptedFileVault {
             File(appCtx.filesDir, "call_recordings"),
             File(appCtx.filesDir, "call_summaries"),
             File(appCtx.filesDir, "conversation_history"),
-            File(appCtx.filesDir, "memory")
+            File(appCtx.filesDir, "memory"),
+            File(appCtx.filesDir, "knowledge")
         )
         staleDirs.forEach { parent ->
             if (!parent.exists()) return@forEach

@@ -50,6 +50,7 @@ object BiometricGate {
         title: String,
         subtitle: String = "Verify it's you to continue",
         forcePrompt: Boolean = false,
+        allowUnenrolled: Boolean = false,
         onAuthorized: () -> Unit,
         onDenied: (String) -> Unit = {}
     ) {
@@ -60,13 +61,12 @@ object BiometricGate {
         val bm = BiometricManager.from(activity)
         val status = bm.canAuthenticate(allowedAuthenticators)
         if (status != BiometricManager.BIOMETRIC_SUCCESS) {
-            // Only bypass if the phone literally has no screen lock/biometric enrolled;
-            // if HW temporarily unavailable while device lock IS set, fail closed unless NONE_ENROLLED
-            if (status == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED || status == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE) {
-                Log.w(TAG, "No biometric/device lock enrolled (code=$status); permitting without prompt")
+            if (allowUnenrolled && (status == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED || status == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE)) {
+                Log.w(TAG, "No biometric/device lock enrolled (code=$status); permitting explicit fallback")
                 onAuthorized()
             } else {
-                onDenied("Biometric hardware unavailable ($status)")
+                Log.w(TAG, "Biometric/device lock unavailable or unenrolled (code=$status); denying access")
+                onDenied("Set a device screen lock or biometric in Android Settings to access protected data.")
             }
             return
         }

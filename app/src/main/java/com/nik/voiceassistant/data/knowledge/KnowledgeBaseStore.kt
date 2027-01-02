@@ -90,6 +90,20 @@ object KnowledgeBaseStore {
         persistLocked(context, updated)
     }
 
+    fun findByIdOrTitle(context: Context, idOrTitle: String): KnowledgeEntry? {
+        ensureLoaded(context)
+        return KnowledgeLogic.findEntry(_entries.value, idOrTitle)
+    }
+
+    fun deleteByIdOrTitle(context: Context, idOrTitle: String): KnowledgeEntry? = synchronized(lock) {
+        ensureLoaded(context)
+        val match = KnowledgeLogic.findEntry(_entries.value, idOrTitle) ?: return@synchronized null
+        val updated = _entries.value.filterNot { it.id == match.id }
+        _entries.value = updated
+        persistLocked(context, updated)
+        match
+    }
+
     fun search(
         context: Context,
         query: String,

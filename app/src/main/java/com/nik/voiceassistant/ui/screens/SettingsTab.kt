@@ -207,13 +207,10 @@ fun SettingsTab(
     val webhookRequireSecret by com.nik.voiceassistant.service.WebhookServer.requireSecret.collectAsState()
     val webhookRunning by com.nik.voiceassistant.service.WebhookServer.running.collectAsState()
     var securityUnlocked by remember {
-        mutableStateOf(
-            !AgentPolicy.current.biometricLockSensitive ||
-                !com.nik.voiceassistant.security.BiometricGate.isDeviceSecured(context)
-        )
+        mutableStateOf(!AgentPolicy.current.biometricLockSensitive)
     }
 
-    fun withSecurityAuth(title: String, forcePrompt: Boolean = false, action: () -> Unit) {
+    fun withSecurityAuth(title: String, forcePrompt: Boolean = false, allowUnenrolled: Boolean = false, action: () -> Unit) {
         val act = context.findFragmentActivity()
         if (act == null || (!forcePrompt && securityUnlocked)) {
             action()
@@ -224,6 +221,7 @@ fun SettingsTab(
             title = title,
             subtitle = "Confirm fingerprint or device PIN",
             forcePrompt = forcePrompt,
+            allowUnenrolled = allowUnenrolled,
             onAuthorized = {
                 securityUnlocked = true
                 action()
@@ -1549,7 +1547,7 @@ fun SettingsTab(
                             if (enable) {
                                 viewModel.updatePolicy { it.copy(biometricLockSensitive = true) }
                             } else {
-                                withSecurityAuth("Disable Biometric Lock", forcePrompt = true) {
+                                withSecurityAuth("Disable Biometric Lock", forcePrompt = true, allowUnenrolled = true) {
                                     viewModel.updatePolicy { it.copy(biometricLockSensitive = false) }
                                     securityUnlocked = true
                                 }

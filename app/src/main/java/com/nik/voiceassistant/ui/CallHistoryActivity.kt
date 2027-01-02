@@ -86,8 +86,8 @@ import java.util.Locale
 class CallHistoryActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        var unlocked by mutableStateOf(!com.nik.voiceassistant.security.AgentPolicy.current.biometricLockSensitive ||
-            !com.nik.voiceassistant.security.BiometricGate.isDeviceSecured(this))
+        var unlocked by mutableStateOf(!com.nik.voiceassistant.security.AgentPolicy.current.biometricLockSensitive)
+        var lockMessage by mutableStateOf("Authenticate with fingerprint or PIN to view recorded calls and transcripts.")
         if (!unlocked) {
             setContent {
                 NikVoiceTheme {
@@ -109,7 +109,7 @@ class CallHistoryActivity : FragmentActivity() {
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    "Authenticate with fingerprint or PIN to view recorded calls and transcripts.",
+                                    lockMessage,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -119,7 +119,10 @@ class CallHistoryActivity : FragmentActivity() {
                                         title = "Unlock Call Recordings",
                                         subtitle = "Required to access encrypted calls & transcripts",
                                         onAuthorized = { unlocked = true },
-                                        onDenied = { msg -> Toast.makeText(this@CallHistoryActivity, msg, Toast.LENGTH_SHORT).show() }
+                                        onDenied = { msg ->
+                                            lockMessage = msg
+                                            Toast.makeText(this@CallHistoryActivity, msg, Toast.LENGTH_SHORT).show()
+                                        }
                                     )
                                 }) {
                                     Text("Unlock")
@@ -134,7 +137,7 @@ class CallHistoryActivity : FragmentActivity() {
                 title = "Unlock Call Recordings",
                 subtitle = "Required to access encrypted calls & transcripts",
                 onAuthorized = { unlocked = true },
-                onDenied = { /* keep locked screen with Retry button */ }
+                onDenied = { msg -> lockMessage = msg }
             )
             return
         }

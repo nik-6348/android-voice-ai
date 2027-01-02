@@ -34,6 +34,9 @@ class ShivApplication : Application() {
         com.nik.voiceassistant.security.EncryptedFileVault.cleanupTempPlaybackFiles(this)
         com.nik.voiceassistant.service.DailyBriefManager.init(this)
         com.nik.voiceassistant.service.WhatsAppAutoReplyEngine.ensureNetworkWatcherRegistered(this)
+        com.nik.voiceassistant.data.macro.MacroDispatch.ensureSessionReady = { ctx ->
+            VoiceSession.get(ctx)
+        }
         com.nik.voiceassistant.worker.ShivSyncWorker.schedule(this)
 
         Log.i(

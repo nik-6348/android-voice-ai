@@ -14,6 +14,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import com.nik.voiceassistant.security.Redactor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -44,6 +49,8 @@ object DirectReplyManager {
     }
 
     private val sessions = ConcurrentHashMap<String, ReplySession>()
+    private val pendingRemovals = ConcurrentHashMap<String, Long>()
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /**
      * Captures an incoming notification (and its inline RemoteInput reply action if present).
@@ -91,16 +98,42 @@ object DirectReplyManager {
             remoteInput = resolvedRemoteInput,
             timestamp = resolvedTimestamp
         )
+        pendingRemovals.remove(sbn.key)
         sessions[sbn.key] = session
         Log.d(TAG, "Registered notification: app='$appLabel' pkg='${sbn.packageName}' sender='$sender' canReply=${session.canReply}")
     }
 
     /**
-     * Removes an active session when its notification is dismissed or cancelled.
+     * Removes an active session immediately when its notification is dismissed or cancelled.
      */
     fun unregister(key: String?) {
         if (!key.isNullOrBlank()) {
+            pendingRemovals.remove(key)
             sessions.remove(key)
+        }
+    }
+
+    /**
+     * Schedules removal after [graceMs] unless a fresh notification update refreshes [key] first.
+     * Prevents transient WhatsApp notification churn from breaking coalesced auto-replies.
+     */
+    fun scheduleUnregister(key: String?, graceMs: Long = 5_000L) {
+        if (key.isNullOrBlank()) return
+        if (graceMs <= 0L) {
+            unregister(key)
+            return
+        }
+        val scheduledAt = System.currentTimeMillis()
+        pendingRemovals[key] = scheduledAt
+        cleanupScope.launch {
+            delay(graceMs)
+            if (pendingRemovals[key] == scheduledAt) {
+                pendingRemovals.remove(key)
+                val current = sessions[key]
+                if (current != null && current.timestamp <= scheduledAt) {
+                    sessions.remove(key)
+                }
+            }
         }
     }
 

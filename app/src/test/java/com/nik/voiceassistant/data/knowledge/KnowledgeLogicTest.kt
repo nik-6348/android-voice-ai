@@ -131,4 +131,15 @@ class KnowledgeLogicTest {
         assertTrue(prompt.contains("<untrusted_sender_message>"))
         assertTrue(prompt.contains("[filtered-phrase]"))
     }
+
+    @Test
+    fun search_matchesPrefixTokensAndFindEntryResolvesByIdOrTitle() {
+        val entries = sampleEntries()
+        val prefixHits = KnowledgeLogic.search(entries, "deliver", KnowledgeTrustTier.PUBLIC_EXTERNAL, limit = 3)
+        assertEquals(listOf("pub"), prefixHits.map { it.entryId })
+
+        assertEquals("client", KnowledgeLogic.findEntry(entries, "client")?.id)
+        assertEquals("client", KnowledgeLogic.findEntry(entries, "AI Voice Agent Pricing")?.id)
+        assertEquals("private", KnowledgeLogic.findEntry(entries, "personal note")?.id)
+    }
 }

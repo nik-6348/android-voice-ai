@@ -16,6 +16,12 @@ object ElementVerifier {
         "unsuccessful", "denied", "blocked", "rejected", "invalid"
     )
 
+    private fun containsWord(haystackLower: String, wordLower: String): Boolean {
+        if (wordLower.isBlank()) return false
+        val pattern = Regex("(?<![a-z0-9])${Regex.escape(wordLower)}(?![a-z0-9])")
+        return pattern.containsMatchIn(haystackLower)
+    }
+
     /**
      * @param expect  What the model expects to be true after its action.
      * @param elements Accessibility element strings from the current screen.
@@ -29,9 +35,9 @@ object ElementVerifier {
         val expectLower = expect.lowercase()
 
         // --- Error detection: any error marker in elements → verified=no ---
-        val errorMarker = ERROR_MARKERS.firstOrNull { marker -> elementsText.contains(marker) }
+        val errorMarker = ERROR_MARKERS.firstOrNull { marker -> containsWord(elementsText, marker) }
         if (errorMarker != null) {
-            val matchingElement = elements.firstOrNull { it.lowercase().contains(errorMarker) } ?: ""
+            val matchingElement = elements.firstOrNull { containsWord(it.lowercase(), errorMarker) } ?: ""
             return VerifyResult(
                 verified = "no",
                 via = "elements",
@@ -52,19 +58,18 @@ object ElementVerifier {
 
         if (keywords.isEmpty()) return null
 
-        val matched = keywords.filter { kw -> elementsText.contains(kw) }
-        val score = matched.size
+        val matched = keywords.filter { kw -> containsWord(elementsText, kw) }
 
         // Check for exact 3-word phrase match from expect
         val words = expectLower.split(Regex("[^a-z0-9]+")).filter { it.length > 1 }
         val hasExactPhrase = words.size >= 3 && (0..words.size - 3).any { i ->
             val phrase = words.subList(i, i + 3).joinToString(" ")
-            elementsText.contains(phrase)
+            containsWord(elementsText, phrase)
         }
 
         // Significant keywords are long (>5 chars) and thus more discriminating
         val significantKeywords = keywords.filter { it.length > 5 }
-        val matchedSignificant = significantKeywords.filter { kw -> elementsText.contains(kw) }
+        val matchedSignificant = significantKeywords.filter { kw -> containsWord(elementsText, kw) }
 
         val isMatch = hasExactPhrase
             || matchedSignificant.size >= 2
@@ -74,7 +79,8 @@ object ElementVerifier {
         return if (isMatch) {
             val allMatched = matched + matchedSignificant
             val refs = elements.filter { el ->
-                allMatched.any { kw -> el.lowercase().contains(kw) }
+                val elLower = el.lowercase()
+                allMatched.any { kw -> containsWord(elLower, kw) }
             }.take(3)
             VerifyResult(
                 verified = "yes",

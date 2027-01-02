@@ -153,14 +153,29 @@ object WebhookServer {
         if (!matches) return false
 
         if (replayCache != null) {
-            // Prune expired replay entries
-            replayCache.entries.removeIf { abs(nowSec - it.value) > REPLAY_WINDOW_SEC + 5L }
+            pruneReplayCache(nowSec, replayCache)
             val replayKey = "$ts:$rawHexExpected:$normalizedPath"
             if (replayCache.putIfAbsent(replayKey, ts) != null) {
                 return false
             }
         }
         return true
+    }
+
+    internal fun pruneReplayCache(
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+        replayCache: MutableMap<String, Long> = seenSignatures
+    ) {
+        replayCache.entries.removeIf { abs(nowSec - it.value) > REPLAY_WINDOW_SEC + 5L }
+        if (replayCache.size > 512) {
+            val overflow = replayCache.size - 512
+            replayCache.entries.sortedBy { it.value }.take(overflow).forEach { replayCache.remove(it.key) }
+        }
+    }
+
+    internal fun requiresSecretForAddress(addr: InetAddress?, requireSecretSetting: Boolean): Boolean {
+        if (addr == null) return true
+        return requireSecretSetting || !addr.isLoopbackAddress
     }
 
     /** Only permits loopback, RFC1918 LAN, Tailscale CGNAT (100.64.0.0/10), or IPv6 ULA/link-local. */
@@ -335,7 +350,8 @@ object WebhookServer {
                     return@withContext
                 }
 
-                val mustHaveSecret = _requireSecret.value
+                pruneReplayCache()
+                val mustHaveSecret = requiresSecretForAddress(remoteAddr, _requireSecret.value)
                 var rejectedForMissingSecret = false
                 val macros = pathMacros.filter { macro ->
                     macro.triggers.any { trig ->

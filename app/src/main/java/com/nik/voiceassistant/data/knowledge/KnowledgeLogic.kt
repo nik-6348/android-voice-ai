@@ -177,6 +177,8 @@ object KnowledgeLogic {
                     val tf = bodyTokens.count { it == tok }
                     if (tf > 0) {
                         score += (2.2 * tf / docLenNorm)
+                    } else if (tok.length >= 4 && bodyTokens.any { it.startsWith(tok) || tok.startsWith(it) && it.length >= 4 }) {
+                        score += 1.6 / docLenNorm
                     } else if (chunkLower.contains(tok)) {
                         score += 1.4 / docLenNorm
                     }
@@ -224,6 +226,14 @@ object KnowledgeLogic {
             .trim()
             .take(maxLen)
         return "<untrusted_sender_message>\n$cleaned\n</untrusted_sender_message>"
+    }
+
+    fun findEntry(entries: List<KnowledgeEntry>, idOrTitle: String): KnowledgeEntry? {
+        val target = idOrTitle.trim().lowercase(Locale.ENGLISH)
+        if (target.isEmpty()) return null
+        return entries.firstOrNull { it.id.lowercase(Locale.ENGLISH) == target }
+            ?: entries.firstOrNull { it.title.trim().lowercase(Locale.ENGLISH) == target }
+            ?: entries.firstOrNull { it.title.trim().lowercase(Locale.ENGLISH).contains(target) }
     }
 
     /**

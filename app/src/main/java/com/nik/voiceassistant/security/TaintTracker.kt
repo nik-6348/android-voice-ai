@@ -74,7 +74,7 @@ class TaintTracker(private val ownPackageName: String = "com.nik.voiceassistant"
         private val STRICT_SEND_VERB = Regex("""(?i)\b(send|bhej\w*|reply|forward|tweet|post|likh\s*do|kar\s*do\s+reply)\b|भेज|जवाब""")
         private val STRICT_CALL_VERB = Regex("""(?i)\b(call|phone|dial|ring|lagao|laga\s*do|mila\s*do)\b|कॉल|फ़ोन|फोन""")
         private val STRICT_DELETE_VERB = Regex("""(?i)\b(delete|remove|hata\w*|mita\w*|uninstall|erase)\b|डिलीट|हटा|मिटा""")
-        private val STRICT_MEMORY_VERB = Regex("""(?i)\b(remember|yaad\s*rakh\w*|save\s+(?:this|fact|preference|note|memory)|forget|bhool\s*jao)\b|याद\s*रख|भूल\s*जा""")
+        private val STRICT_MEMORY_VERB = Regex("""(?i)\b(remember|yaad\s*rakh\w*|save\s+(?:this|fact|preference|note|memory|knowledge)|add\s+(?:to\s+)?knowledge|update\s+knowledge|forget|bhool\s*jao)\b|याद\s*रख|भूल\s*जा""")
         private val NEGATED_ACTION = Regex("""(?i)\b(don'?t|do not|never|mat|nahi|nahin|na)\b|नहीं|मत""")
 
     /**
@@ -103,25 +103,60 @@ class TaintTracker(private val ownPackageName: String = "com.nik.voiceassistant"
             "make_call", "call_and_talk" -> if (!askedCall) "Place call (untrusted content was read from $src)" else null
             "unlock_phone" -> "Unlock device after reading $src"
             "remember_fact", "forget_fact" -> if (!askedMemory) "Modify saved AI memory after reading $src" else null
+            "add_knowledge" -> if (!askedMemory) "Modify Knowledge Base after reading $src" else null
+            "update_knowledge" -> {
+                val requestedScope = args["scope"]?.toString()?.trim()?.lowercase()
+                val broadensScope = !requestedScope.isNullOrEmpty() && requestedScope != "owner_only"
+                when {
+                    broadensScope -> "Expose Knowledge Base entry to external scope ($requestedScope) after reading $src"
+                    !askedMemory -> "Modify Knowledge Base after reading $src"
+                    else -> null
+                }
+            }
+            "delete_knowledge" -> if (!askedDelete) "Delete Knowledge Base entry after reading $src" else null
             "register_webhook", "create_automation", "edit_automation", "schedule_followup",
             "schedule_ai_call", "add_incoming_call_rule" ->
                 "Modify automation/webhook/call rule after reading $src"
             "delete_automation", "manage_call_automation" -> if (!askedDelete) "Delete/modify call automation after reading $src" else null
             "launch_intent" -> {
-                val uri = args["uri"]?.toString()?.lowercase().orEmpty()
-                val action = args["action"]?.toString()?.uppercase().orEmpty()
+                val uri = args["uri"]?.toString()?.trim()?.lowercase().orEmpty()
+                val action = args["action"]?.toString()?.trim()?.uppercase().orEmpty()
+                val pkg = (args["package"] ?: args["pkg"])?.toString()?.trim().orEmpty()
+                val component = (args["class"] ?: args["component"])?.toString()?.trim().orEmpty()
+                val hasExtras = (args["extras"] as? Map<*, *>)?.isNotEmpty() == true ||
+                    (args["extras"] as? String)?.isNotBlank() == true
+                val isPaymentUri = uri.startsWith("upi:")
                 val isSensitiveUri = uri.startsWith("tel:") || uri.startsWith("sms:") ||
-                    uri.startsWith("smsto:") || uri.startsWith("upi:")
+                    uri.startsWith("smsto:") || uri.startsWith("intent:") ||
+                    uri.startsWith("market:") || uri.startsWith("whatsapp:") ||
+                    uri.startsWith("tg:") || uri.startsWith("mailto:") ||
+                    uri.startsWith("content:")
                 val isSensitiveAction = action.contains("CALL") || action.contains("DELETE") ||
-                    action.contains("UNINSTALL") || action.contains("SENDTO")
+                    action.contains("UNINSTALL") || action.contains("INSTALL") ||
+                    action.contains("SEND") || action.contains("DIAL") ||
+                    action.contains("EDIT")
+                val hasExplicitTarget = (pkg.isNotEmpty() && pkg != ownPackageName) || component.isNotEmpty() || hasExtras
                 when {
-                    uri.startsWith("upi:") -> "Open payment URI after reading $src"
-                    (isSensitiveUri || isSensitiveAction) && !askedCall && !askedSend ->
+                    isPaymentUri -> "Open payment URI after reading $src"
+                    (isSensitiveUri || isSensitiveAction || hasExplicitTarget) && !askedCall && !askedSend ->
                         "Run sensitive intent after reading $src"
                     else -> null
                 }
             }
             else -> null
         }
+    }
+
+    companion object {
+        private val PURE_CONFIRMATION = Regex(
+            """(?i)^\s*(?:(?:haan|haa|han|ha|yes|yeah|yep|ok|okay|sure|theek(?:\s+hai)?|approve|हाँ|हां|ठीक(?:\s+है)?)(?:[,\s]+(?:kar\s*do|karo|bhej\s*do|go\s+ahead|do\s+it|please))?|(?:kar\s*do|karo|bhej\s*do|go\s+ahead)|(?:nahi|nahin|nai|no|cancel|नहीं)(?:[,\s]+(?:mat\s+karo|ruko|cancel|मत|रुको))?|(?:mat\s+karo|ruko|मत|रुको))[.!?\s]*$"""
+        )
+
+        /**
+         * True only when a confirmation prompt is open AND the user's utterance is a standalone
+         * yes/no reply (never a new multi-word command like "Ok, read my WhatsApp messages").
+         */
+        fun isPureConfirmationReply(text: String, hasOpenPrompt: Boolean): Boolean =
+            hasOpenPrompt && PURE_CONFIRMATION.matches(text)
     }
 }

@@ -89,4 +89,25 @@ class ElementVerifierTest {
         assertTrue(vr.stepDone)
         assertNull(vr.nextAction)
     }
+
+    @Test
+    fun `substring inside unrelated word does not trigger false positive`() {
+        val result = ElementVerifier.check(
+            expect = "Setting screen visible",
+            elements = listOf("[1] TextView \"Resetting network\""),
+            app = "com.android.settings"
+        )
+        assertNull(result)
+    }
+
+    @Test
+    fun `error substring inside unrelated word does not trigger false error`() {
+        val result = ElementVerifier.check(
+            expect = "Mirror display connected",
+            elements = listOf("[1] TextView \"Mirror\"", "[2] TextView \"Display\""),
+            app = "com.android.settings"
+        )
+        assertNotNull(result)
+        assertEquals("yes", result!!.verified)
+    }
 }

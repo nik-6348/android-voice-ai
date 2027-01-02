@@ -890,34 +890,38 @@ class PhoneAgentService : AccessibilityService() {
         if (pin.isEmpty() || !pin.all { it.isDigit() }) return Unlock.NOT_NUMERIC
 
         Log.i(TAG, "Unlock: waking the screen (PIN)")
-        wakeScreen()
-        Thread.sleep(600)
-        // Reveal the PIN pad: swipe up from the bottom (the lock screen shows the clock first)
-        val m = resources.displayMetrics
-        gesture(m.widthPixels / 2f, m.heightPixels * 0.85f, m.widthPixels / 2f, m.heightPixels * 0.2f, 250)
-        Thread.sleep(800)
+        val wakeLock = wakeScreen()
+        try {
+            Thread.sleep(600)
+            // Reveal the PIN pad: swipe up from the bottom (the lock screen shows the clock first)
+            val m = resources.displayMetrics
+            gesture(m.widthPixels / 2f, m.heightPixels * 0.85f, m.widthPixels / 2f, m.heightPixels * 0.2f, 250)
+            Thread.sleep(800)
 
-        // Check the whole keypad is there before the first digit: nothing is typed into a partial match
-        if (pin.toSet().any { keypadKey(it) == null }) {
-            Log.w(TAG, "Unlock: lock screen PIN pad not found")
-            return Unlock.NO_KEYPAD
-        }
-        for (digit in pin) {
-            val key = keypadKey(digit) ?: return Unlock.NO_KEYPAD
-            if (!press(key)) return Unlock.NO_KEYPAD
-            Thread.sleep(200)
-        }
-        // Many PINs auto-submit at the right length; otherwise press enter/done/continue
-        Thread.sleep(500)
-        repeat(2) {
-            if (km.isKeyguardLocked) {
-                tapKeypadEnter()
-                Thread.sleep(800)
+            // Check the whole keypad is there before the first digit: nothing is typed into a partial match
+            if (pin.toSet().any { keypadKey(it) == null }) {
+                Log.w(TAG, "Unlock: lock screen PIN pad not found")
+                return Unlock.NO_KEYPAD
             }
+            for (digit in pin) {
+                val key = keypadKey(digit) ?: return Unlock.NO_KEYPAD
+                if (!press(key)) return Unlock.NO_KEYPAD
+                Thread.sleep(200)
+            }
+            // Many PINs auto-submit at the right length; otherwise press enter/done/continue
+            Thread.sleep(500)
+            repeat(2) {
+                if (km.isKeyguardLocked) {
+                    tapKeypadEnter()
+                    Thread.sleep(800)
+                }
+            }
+            val stillLocked = km.isKeyguardLocked
+            Log.i(TAG, "Unlock finished; unlocked=${!stillLocked}")
+            return if (stillLocked) Unlock.WRONG_PIN else Unlock.DONE
+        } finally {
+            releaseWakeLock(wakeLock)
         }
-        val stillLocked = km.isKeyguardLocked
-        Log.i(TAG, "Unlock finished; unlocked=${!stillLocked}")
-        return if (stillLocked) Unlock.WRONG_PIN else Unlock.DONE
     }
 
     /** Sets the saved password straight into the lock screen's password field, then confirms. */
@@ -926,30 +930,34 @@ class PhoneAgentService : AccessibilityService() {
         if (password.isEmpty()) return Unlock.NO_PIN
 
         Log.i(TAG, "Unlock: waking the screen (password)")
-        wakeScreen()
-        Thread.sleep(600)
-        val m = resources.displayMetrics
-        gesture(m.widthPixels / 2f, m.heightPixels * 0.85f, m.widthPixels / 2f, m.heightPixels * 0.2f, 250)
-        Thread.sleep(800)
+        val wakeLock = wakeScreen()
+        try {
+            Thread.sleep(600)
+            val m = resources.displayMetrics
+            gesture(m.widthPixels / 2f, m.heightPixels * 0.85f, m.widthPixels / 2f, m.heightPixels * 0.2f, 250)
+            Thread.sleep(800)
 
-        val field = passwordField()
-        if (field == null) {
-            Log.w(TAG, "Unlock: lock screen password field not found")
-            return Unlock.NO_KEYPAD
-        }
-        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, password) }
-        if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return Unlock.NO_KEYPAD
-
-        Thread.sleep(400)
-        repeat(2) {
-            if (km.isKeyguardLocked) {
-                tapKeypadEnter()
-                Thread.sleep(800)
+            val field = passwordField()
+            if (field == null) {
+                Log.w(TAG, "Unlock: lock screen password field not found")
+                return Unlock.NO_KEYPAD
             }
+            val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, password) }
+            if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return Unlock.NO_KEYPAD
+
+            Thread.sleep(400)
+            repeat(2) {
+                if (km.isKeyguardLocked) {
+                    tapKeypadEnter()
+                    Thread.sleep(800)
+                }
+            }
+            val stillLocked = km.isKeyguardLocked
+            Log.i(TAG, "Unlock finished; unlocked=${!stillLocked}")
+            return if (stillLocked) Unlock.WRONG_PIN else Unlock.DONE
+        } finally {
+            releaseWakeLock(wakeLock)
         }
-        val stillLocked = km.isKeyguardLocked
-        Log.i(TAG, "Unlock finished; unlocked=${!stillLocked}")
-        return if (stillLocked) Unlock.WRONG_PIN else Unlock.DONE
     }
 
     /** Draws the saved pattern as one continuous gesture on the lock screen's pattern grid. */
@@ -958,36 +966,49 @@ class PhoneAgentService : AccessibilityService() {
         if (cells.size < 4 || cells.any { it !in 0..8 }) return Unlock.NOT_NUMERIC
 
         Log.i(TAG, "Unlock: waking the screen (pattern)")
-        wakeScreen()
-        Thread.sleep(600)
-        val m = resources.displayMetrics
-        gesture(m.widthPixels / 2f, m.heightPixels * 0.85f, m.widthPixels / 2f, m.heightPixels * 0.2f, 250)
-        Thread.sleep(800)
+        val wakeLock = wakeScreen()
+        try {
+            Thread.sleep(600)
+            val m = resources.displayMetrics
+            gesture(m.widthPixels / 2f, m.heightPixels * 0.85f, m.widthPixels / 2f, m.heightPixels * 0.2f, 250)
+            Thread.sleep(800)
 
-        val bounds = patternViewBounds()
-        if (bounds == null) {
-            Log.w(TAG, "Unlock: lock screen pattern grid not found")
-            return Unlock.NO_KEYPAD
+            val bounds = patternViewBounds()
+            if (bounds == null) {
+                Log.w(TAG, "Unlock: lock screen pattern grid not found")
+                return Unlock.NO_KEYPAD
+            }
+            val dots = patternDotCenters(bounds)
+            val points = cells.map { dots[it] }
+            if (!patternGesture(points)) return Unlock.NO_KEYPAD
+
+            // The pattern submits itself on finger-lift; no separate confirm key
+            Thread.sleep(600)
+            val stillLocked = km.isKeyguardLocked
+            Log.i(TAG, "Unlock finished; unlocked=${!stillLocked}")
+            return if (stillLocked) Unlock.WRONG_PIN else Unlock.DONE
+        } finally {
+            releaseWakeLock(wakeLock)
         }
-        val dots = patternDotCenters(bounds)
-        val points = cells.map { dots[it] }
-        if (!patternGesture(points)) return Unlock.NO_KEYPAD
-
-        // The pattern submits itself on finger-lift; no separate confirm key
-        Thread.sleep(600)
-        val stillLocked = km.isKeyguardLocked
-        Log.i(TAG, "Unlock finished; unlocked=${!stillLocked}")
-        return if (stillLocked) Unlock.WRONG_PIN else Unlock.DONE
     }
 
     @Suppress("DEPRECATION")
-    private fun wakeScreen() {
-        val pm = getSystemService(android.os.PowerManager::class.java) ?: return
-        if (pm.isInteractive) return
-        pm.newWakeLock(
-            android.os.PowerManager.FULL_WAKE_LOCK or android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP or android.os.PowerManager.ON_AFTER_RELEASE,
-            "niksvoice:unlock"
-        ).apply { acquire(5000); try { release() } catch (_: Exception) {} }
+    private fun wakeScreen(): android.os.PowerManager.WakeLock? {
+        val pm = getSystemService(android.os.PowerManager::class.java) ?: return null
+        if (pm.isInteractive) return null
+        return runCatching {
+            pm.newWakeLock(
+                android.os.PowerManager.FULL_WAKE_LOCK or android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP or android.os.PowerManager.ON_AFTER_RELEASE,
+                "shiv:unlock"
+            ).apply { acquire(8_000L) }
+        }.getOrNull()
+    }
+
+    private fun releaseWakeLock(wakeLock: android.os.PowerManager.WakeLock?) {
+        if (wakeLock == null) return
+        runCatching {
+            if (wakeLock.isHeld) wakeLock.release()
+        }
     }
 
     /** Roots of the lock screen's windows (drawn by the system UI), top-most first. */
