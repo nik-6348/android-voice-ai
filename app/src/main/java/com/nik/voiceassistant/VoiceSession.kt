@@ -2651,6 +2651,8 @@ class VoiceSession private constructor(val context: Context) {
                 append(callKb.replace('\n', ' '))
             }
             val liveCalendar = com.nik.voiceassistant.data.context.CalendarContextProvider.currentPromptContext(context)
+            append(" ")
+            append(VoicePersonaLogic.formatCurrentDateTimeContext())
             if (liveCalendar.isNotBlank()) {
                 append(" ")
                 append(liveCalendar)
@@ -3545,9 +3547,11 @@ class VoiceSession private constructor(val context: Context) {
         }
         val gender = effectiveVoiceGender()
         val genderRule = VoicePersonaLogic.buildGenderGrammarClause(gender)
+        val nowContext = VoicePersonaLogic.formatCurrentDateTimeContext()
         val base = if (!_toolsEnabled.value) {
             "You are ${_assistantName.value}, a fast, natural, conversational live companion. " +
                 "$genderRule " +
+                "$nowContext " +
                 "Device tools are disabled right now, so answer questions directly and concisely without trying to tap or open apps."
         } else {
             val vision = if (_visionFrames.value && webSocketClient.supportsVision)
@@ -3585,7 +3589,7 @@ class VoiceSession private constructor(val context: Context) {
                 .replace("{SELF_SEARCH}", VoicePersonaLogic.selfSearchPhrase(gender))
                 .replace("{SELF_PLAN}", VoicePersonaLogic.selfPlanExamplePhrase(gender))
                 .replace("{SELF_RETRY}", VoicePersonaLogic.selfWebRetryPhrase(gender)) +
-                "\n\n$genderRule" + memorySection + fastMode + "\n\n" + lockPolicy()
+                "\n\n$nowContext\n\n$genderRule" + memorySection + fastMode + "\n\n" + lockPolicy()
         }
         if (resuming) return base
         val recent = _transcripts.value.filter { it.sender == "user" || it.sender == "assistant" }.takeLast(10)

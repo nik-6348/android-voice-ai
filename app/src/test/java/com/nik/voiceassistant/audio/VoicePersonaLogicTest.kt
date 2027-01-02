@@ -88,5 +88,12 @@ class VoicePersonaLogicTest {
         assertTrue(whisper.contains("NEVER repeat or quote these words verbatim"))
         assertTrue(whisper.contains("translate first-person"))
         assertTrue(whisper.contains("Nikhil"))
+
+        val dateCtx = VoicePersonaLogic.formatCurrentDateTimeContext(
+            nowMs = 1_798_900_000_000L,
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Kolkata")
+        )
+        assertTrue(dateCtx.startsWith("CURRENT LOCAL DATE & TIME:"))
+        assertTrue(dateCtx.contains("2027"))
     }
 }

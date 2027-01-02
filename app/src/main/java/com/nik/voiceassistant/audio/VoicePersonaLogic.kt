@@ -1,6 +1,9 @@
 package com.nik.voiceassistant.audio
 
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Resolves grammatical gender and modern natural persona rules for Shiv across Voice Chat,
@@ -160,5 +163,16 @@ object VoicePersonaLogic {
             "Examples: If $ownerName said 'isko bolo kal 5 baje milenge', you say something like 'Haan ji, Nikhil se baat hui — woh kal shaam 5 baje free hain, tab mil lenge!'. " +
             "If $ownerName said 'poochho budget kitna hai', ask politely 'Achha ek cheez aur, iske liye aapka approx budget kya rahega?'. " +
             "$grammarHint Speak 1-2 short natural sentences right now.)"
+    }
+
+    /** Formats the device's real local date, weekday, and time so Shiv stays grounded in real time. */
+    fun formatCurrentDateTimeContext(
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        val fmt = SimpleDateFormat("EEEE, dd MMM yyyy, h:mm a (z)", Locale.ENGLISH).apply {
+            this.timeZone = timeZone
+        }
+        return "CURRENT LOCAL DATE & TIME: ${fmt.format(Date(nowMs))}."
     }
 }

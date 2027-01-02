@@ -345,7 +345,8 @@ object WhatsAppRuleLogic {
         knowledgeContext: String = "",
         calendarContext: String = "",
         voiceGender: com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender =
-            com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.MALE
+            com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.MALE,
+        nowMs: Long = System.currentTimeMillis()
     ): String {
         val owner = ownerName.trim().ifBlank { "Nikhil" }
         val langInstruction = when (rule.languageKey.lowercase(Locale.ENGLISH)) {
@@ -369,9 +370,11 @@ object WhatsAppRuleLogic {
         val kbBlock = if (knowledgeContext.isBlank()) "" else "\nRELEVANT APPROVED KNOWLEDGE (safe to share when relevant):\n$knowledgeContext\n"
         val calBlock = if (calendarContext.isBlank()) "" else "\n$calendarContext\n"
         val fencedIncoming = com.nik.voiceassistant.data.knowledge.KnowledgeLogic.sanitizeAndFenceUntrustedInput(latestMessage)
+        val nowContext = com.nik.voiceassistant.audio.VoicePersonaLogic.formatCurrentDateTimeContext(nowMs)
 
         return """
 $identityHeader
+$nowContext
 
 HIGH-PRIORITY CUSTOM RULE ("${rule.title}"):
 ${rule.customInstruction.trim()}
