@@ -468,8 +468,8 @@ object WhatsAppAutoReplyEngine {
             return
         }
 
-        val gender = runCatching { com.nik.voiceassistant.VoiceSession.get(app).effectiveVoiceGender() }
-            .getOrDefault(com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.FEMALE)
+        // WhatsApp texts go out on owner's behalf, so use masculine texting grammar even though calls use female voice.
+        val gender = com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.MALE
         var recombinePass = 0
         var reply = ""
 

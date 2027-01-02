@@ -506,4 +506,26 @@ class WhatsAppRuleLogicTest {
             )
         )
     }
+
+    @Test
+    fun buildReplyPrompt_defaultsToMasculineOwnerGrammarForWhatsAppText() {
+        val rule = WhatsAppReplyRule(
+            title = "Personal",
+            languageKey = "hinglish",
+            customInstruction = "Reply concisely."
+        )
+        val prompt = WhatsAppRuleLogic.buildReplyPrompt(
+            rule = rule,
+            ownerName = "Nikhil",
+            assistantName = "Shiv",
+            chatTitle = "Keshav",
+            senderName = "Keshav",
+            isGroup = false,
+            recentTurns = emptyList(),
+            latestMessage = "Bhai file bhej dena"
+        )
+        assertTrue(prompt.contains("kar dunga"))
+        assertTrue(prompt.contains("check karta hu"))
+        assertTrue(prompt.contains("replying as Nikhil"))
+    }
 }

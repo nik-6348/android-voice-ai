@@ -345,7 +345,7 @@ object WhatsAppRuleLogic {
         knowledgeContext: String = "",
         calendarContext: String = "",
         voiceGender: com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender =
-            com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.FEMALE
+            com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.MALE
     ): String {
         val owner = ownerName.trim().ifBlank { "Nikhil" }
         val langInstruction = when (rule.languageKey.lowercase(Locale.ENGLISH)) {
@@ -354,7 +354,16 @@ object WhatsAppRuleLogic {
             "hinglish" -> "Reply in friendly, natural Hinglish (Hindi+English mix in Roman script)."
             else -> "Match the sender's language naturally (English, Hindi, or Hinglish)."
         }
-        val genderLine = com.nik.voiceassistant.audio.VoicePersonaLogic.buildGenderGrammarClause(voiceGender)
+        val genderLine = if (voiceGender == com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.MALE) {
+            "GRAMMAR & OWNER TEXTING PERSONA (MALE FIRST-PERSON — STRICT): Write directly as $owner in natural masculine Hindi/Hinglish (\"kar dunga\", \"check karta hu\", \"dekhta hu\", \"bata dunga\", \"bhej deta hu\", \"aa raha hu\"). NEVER use feminine verbs (no \"kar dungi\", \"check karti hu\", \"dekh rahi hoon\", \"bata dungi\") and NEVER refer to $owner in third person unless a rule explicitly asks."
+        } else {
+            com.nik.voiceassistant.audio.VoicePersonaLogic.buildGenderGrammarClause(voiceGender)
+        }
+        val identityHeader = if (voiceGender == com.nik.voiceassistant.audio.VoicePersonaLogic.VoiceGender.MALE) {
+            "You are replying as $owner on WhatsApp (${if (isGroup) "group chat \"$chatTitle\"" else "personal chat with \"$chatTitle\""})."
+        } else {
+            "You are $assistantName, texting naturally on $owner's WhatsApp (${if (isGroup) "group chat \"$chatTitle\"" else "personal chat with \"$chatTitle\""})."
+        }
         val historyText = if (recentTurns.isEmpty()) "(first message in this session)"
         else recentTurns.takeLast(12).joinToString("\n") { (who, msg) -> "$who: ${msg.take(260)}" }
         val kbBlock = if (knowledgeContext.isBlank()) "" else "\nRELEVANT APPROVED KNOWLEDGE (safe to share when relevant):\n$knowledgeContext\n"
@@ -362,7 +371,7 @@ object WhatsAppRuleLogic {
         val fencedIncoming = com.nik.voiceassistant.data.knowledge.KnowledgeLogic.sanitizeAndFenceUntrustedInput(latestMessage)
 
         return """
-You are $assistantName, texting naturally on $owner's WhatsApp (${if (isGroup) "group chat \"$chatTitle\"" else "personal chat with \"$chatTitle\""}).
+$identityHeader
 
 HIGH-PRIORITY CUSTOM RULE ("${rule.title}"):
 ${rule.customInstruction.trim()}
