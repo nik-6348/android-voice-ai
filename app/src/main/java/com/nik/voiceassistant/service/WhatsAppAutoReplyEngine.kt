@@ -310,6 +310,17 @@ object WhatsAppAutoReplyEngine {
             return
         }
 
+        // Capture actionable personal-chat tasks even if auto-reply rules don't trigger later
+        if (!effectiveIsGroup) {
+            CatchUpStore.captureWhatsAppActionItems(
+                context = app,
+                chatKey = chatKey,
+                chatTitle = cleanChat,
+                text = cleanMsg,
+                timestampMs = messagePostTimeMs.takeIf { it > 0L } ?: now
+            )
+        }
+
         // 4. Match highest-priority enabled rule (personal-only invariant enforced inside WhatsAppRuleLogic)
         val ownerName = CallHandoffController.getOwnerName(app)
         val assistantName = app.getSharedPreferences("voice_assistant_settings", Context.MODE_PRIVATE)
@@ -465,6 +476,21 @@ object WhatsAppAutoReplyEngine {
         while (true) {
             val epochBefore = epochFor(chatKey).get()
             val combinedIncoming = ready.messages.joinToString("\n").trim()
+        // Extract immediate Hinglish/English tasks & refine asynchronously via LLM without touching reply text
+        CatchUpStore.captureWhatsAppActionItems(
+            context = app,
+            chatKey = chatKey,
+            chatTitle = ready.chatTitle,
+            text = combinedIncoming,
+            timestampMs = ready.postTimeMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        )
+        if (combinedIncoming.length >= 16) {
+            val taskTime = ready.postTimeMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val taskChatTitle = ready.chatTitle
+            scope.launch {
+                extractWhatsAppTasksWithAi(app, chatKey, taskChatTitle, combinedIncoming, reply, taskTime)
+            }
+        }
             val trustTier = when (ready.rule.matcherType) {
                 WhatsAppMatcherType.SPECIFIC_CONTACTS -> KnowledgeTrustTier.CLIENT_EXTERNAL
                 WhatsAppMatcherType.ALL_PERSONAL -> KnowledgeTrustTier.CONTACT_EXTERNAL
@@ -538,6 +564,21 @@ object WhatsAppAutoReplyEngine {
             break
         }
         val combinedIncoming = ready.messages.joinToString("\n").trim()
+        // Extract immediate Hinglish/English tasks & refine asynchronously via LLM without touching reply text
+        CatchUpStore.captureWhatsAppActionItems(
+            context = app,
+            chatKey = chatKey,
+            chatTitle = ready.chatTitle,
+            text = combinedIncoming,
+            timestampMs = ready.postTimeMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        )
+        if (combinedIncoming.length >= 16) {
+            val taskTime = ready.postTimeMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val taskChatTitle = ready.chatTitle
+            scope.launch {
+                extractWhatsAppTasksWithAi(app, chatKey, taskChatTitle, combinedIncoming, reply, taskTime)
+            }
+        }
 
         if (ready.rule.replyMode == WhatsAppReplyMode.DRAFT_FIRST) {
             val draftId = java.util.UUID.randomUUID().toString()
@@ -793,7 +834,59 @@ object WhatsAppAutoReplyEngine {
         }
     }
 
-    private fun generateReplyText(context: Context, prompt: String): String? {
+    /** Shared LLM JSON helper (tries ai.nik6348.in proxy first, then Gemini REST) for post-call & WA tasks. */
+    fun generateSummaryJsonText(context: Context, prompt: String): String? =
+        generateReplyText(context, prompt, temperature = 0.2, maxTokens = 650)
+
+    private fun extractWhatsAppTasksWithAi(
+        context: Context,
+        chatKey: String,
+        chatTitle: String,
+        incomingText: String,
+        replyText: String,
+        timestampMs: Long
+    ) {
+        val prompt = """
+            Analyze this WhatsApp message exchange (English/Hindi/Hinglish) with "$chatTitle" and extract ONLY concrete action items for the phone owner (callbacks, documents/photos/links to send, meetings/times, payments/invoices, promises made in the reply).
+            Return ONLY valid JSON with no markdown fences:
+            {"action_items": ["short crisp task or empty array if casual chat with no task"]}
+
+            Sender ($chatTitle): $incomingText
+            Owner's reply (Shiv): $replyText
+        """.trimIndent()
+        val raw = generateSummaryJsonText(context, prompt) ?: return
+        val parsed = runCatching {
+            val cleaned = raw.replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s*```$"), "").trim()
+            val start = cleaned.indexOf('{')
+            val end = cleaned.lastIndexOf('}')
+            if (start < 0 || end <= start) return@runCatching emptyList<String>()
+            val arr = JSONObject(cleaned.substring(start, end + 1)).optJSONArray("action_items") ?: return@runCatching emptyList<String>()
+            buildList {
+                for (i in 0 until minOf(arr.length(), 4)) {
+                    val item = arr.optString(i).trim()
+                    if (item.isNotBlank()) add(item)
+                }
+            }
+        }.getOrDefault(emptyList())
+        if (parsed.isNotEmpty()) {
+            CatchUpStore.captureWhatsAppActionItems(
+                context = context,
+                chatKey = chatKey,
+                chatTitle = chatTitle,
+                text = incomingText,
+                explicitTasks = parsed,
+                timestampMs = timestampMs
+            )
+        }
+    }
+
+    private fun generateReplyText(
+        context: Context,
+        prompt: String,
+        temperature: Double = 0.72,
+        maxTokens: Int = 300
+    ): String? {
         // 1. Prefer user's own LLM Gateway (default https://ai.nik6348.in/v1/chat/completions)
         //    Skip briefly for 60s after repeated failures so replies stay ~1s via Gemini instead of stalling 20s+.
         val gatewayKey = SecurePrefs.secret(context, SecurePrefs.LLM_API_KEY)?.trim().orEmpty()
@@ -804,7 +897,7 @@ object WhatsAppAutoReplyEngine {
             val gwBody = JSONObject()
                 .put("model", "gemini-anon")
                 .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
-                .put("temperature", 0.72)
+                .put("temperature", temperature)
                 .put("stream", false)
                 .toString()
             for (attempt in 0..1) {
@@ -870,7 +963,7 @@ object WhatsAppAutoReplyEngine {
                 ).put(
                     "generationConfig",
                     JSONObject()
-                        .put("maxOutputTokens", 300)
+                        .put("maxOutputTokens", maxTokens)
                 )
                 val req = Request.Builder()
                     .url(url)

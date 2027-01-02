@@ -934,9 +934,9 @@ private fun TasksAndRemindersFeed(
 
         if (openTasks.isNotEmpty()) {
             item {
-                Text("Open Call Follow-Ups (${openTasks.size})", style = MaterialTheme.typography.labelMedium, color = AMBER_ACCENT)
+                Text("Open Call & WhatsApp Tasks (${openTasks.size})", style = MaterialTheme.typography.labelMedium, color = AMBER_ACCENT)
             }
-            items(openTasks, key = { "task_${it.callId}_${it.item.id}" }) { ref ->
+            items(openTasks, key = { "task_${it.source}_${it.callId}_${it.item.id}" }) { ref ->
                 OpenTaskCard(ref = ref)
             }
         }
@@ -966,12 +966,20 @@ private fun OpenTaskCard(ref: PendingCallTaskRef) {
                 Checkbox(
                     checked = false,
                     onCheckedChange = {
-                        CallSummaryStore.updateActionItemDone(context, ref.callId, ref.item.id, true)
+                        if (ref.source == "whatsapp") {
+                            CatchUpStore.markWaTaskDone(context, ref.item.id, true)
+                        } else {
+                            CallSummaryStore.updateActionItemDone(context, ref.callId, ref.item.id, true)
+                        }
                     }
                 )
                 Column(Modifier.weight(1f)) {
                     Text(ref.item.text, style = MaterialTheme.typography.bodySmall, color = Color.White)
-                    Text("From call: ${ref.callerLabel}", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                    Text(
+                        if (ref.source == "whatsapp") "From WhatsApp • ${ref.callerLabel}" else "From call • ${ref.callerLabel}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (ref.source == "whatsapp") EMERALD_ACCENT else Color(0xFF94A3B8)
+                    )
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

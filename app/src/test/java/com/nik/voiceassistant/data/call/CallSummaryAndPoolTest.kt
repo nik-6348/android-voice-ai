@@ -73,4 +73,22 @@ class CallSummaryAndPoolTest {
         val wrapped = pool.nextSlot()
         assertSame(first, wrapped)
     }
+
+    @Test
+    fun extractActionItems_handlesHinglishWhatsAppAndCallRequests() {
+        val callItems = CallSummaryGenerator.extractActionItemsFromText(
+            contactLabel = "Amit Client",
+            text = "Bhai kal 5 baje meeting rakhna aur quotation PDF bhej dena, payment ₹5000 UPI se bhejni hai",
+            isWhatsApp = false
+        )
+        assertTrue(callItems.any { it.contains("Send / share") })
+        assertTrue(callItems.any { it.contains("payment") })
+        assertTrue(callItems.any { it.contains("schedule / meeting") })
+
+        val camelRaw = """{"summary":"Call done","category":"Work","tags":["Work"],"actionItems":["Call back Rahul"]}"""
+        val parsed = CallSummaryGenerator.parseAiSummaryJson(camelRaw)
+        assertNotNull(parsed)
+        assertEquals(1, parsed?.actionItems?.size)
+        assertEquals("Call back Rahul", parsed?.actionItems?.firstOrNull()?.text)
+    }
 }

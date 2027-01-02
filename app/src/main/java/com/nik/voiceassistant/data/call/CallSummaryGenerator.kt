@@ -54,12 +54,12 @@ object CallSummaryGenerator {
         val dir = if (isIncoming) "Incoming" else "Outgoing"
         val numberPart = if (!callerNumber.isNullOrBlank()) " ($callerNumber)" else ""
         return """
-            Analyze this phone call handled by an AI assistant and return ONLY valid JSON with no markdown fences:
+            Analyze this phone or WhatsApp call handled by an AI assistant (often in English, Hindi, or Hinglish) and return ONLY valid JSON with no markdown fences:
             {
-              "summary": "Concise 2-3 sentence summary of why they called, key info, and outcome.",
+              "summary": "Concise 2-3 sentence summary of why they called, key info shared, and outcome.",
               "category": "Exactly one of: Work, Personal, Delivery, Bank / Finance, Spam, Support, Urgent, Follow-up, General",
               "tags": ["2 to 4 short tags (1-2 words each)"],
-              "action_items": ["Specific follow-up tasks or callbacks for the owner, or empty array if none"]
+              "action_items": ["Specific actionable follow-up tasks for the owner (callbacks, documents/links/photos to send, meetings/times, payments, promises made by Shiv), or empty array if none"]
             }
 
             Call: $dir call with $callerLabel$numberPart (${durationSec}s)
@@ -89,7 +89,7 @@ object CallSummaryGenerator {
                     }
                 }
             }
-            val itemsArr = obj.getAsJsonArray("action_items")
+            val itemsArr = obj.getAsJsonArray("action_items") ?: obj.getAsJsonArray("actionItems")
             val actionItems = buildList {
                 if (itemsArr != null) {
                     for (el in itemsArr) {
@@ -142,15 +142,62 @@ object CallSummaryGenerator {
             "Call with $callerLabel (${transcript.size} turns recorded)."
         }
 
-        val actionItems = buildList {
-            if (Regex("call back|callback|return.*call|call.*later").containsMatchIn(combined)) {
-                add(CallActionItem(text = "Call back $callerLabel"))
-            }
-            if (Regex("message|bata dena|pass.*message").containsMatchIn(combined)) {
-                add(CallActionItem(text = "Review message from $callerLabel"))
-            }
-        }
+        val actionItems = extractActionItemsFromText(
+            contactLabel = callerLabel,
+            text = transcript.joinToString("\n") { it.text },
+            isWhatsApp = false
+        ).map { CallActionItem(text = it) }
         return ParsedCallSummary(summary, category, tags, actionItems)
+    }
+
+    /**
+     * Bilingual (English + Hindi/Hinglish) local extractor for actionable tasks from call
+     * transcripts or WhatsApp messages when offline or before/alongside AI refinement.
+     */
+    fun extractActionItemsFromText(
+        contactLabel: String,
+        text: String,
+        isWhatsApp: Boolean = false
+    ): List<String> {
+        val cleanText = text.replace('\n', ' ').trim()
+        if (cleanText.isBlank()) return emptyList()
+        val label = contactLabel.trim().ifBlank { "Contact" }
+        val lower = cleanText.lowercase()
+        val snippet = cleanText.take(64)
+        val out = mutableListOf<String>()
+
+        val asksCallback = Regex(
+            """(?i)\b(call\s*back|callback|call\s*me|(?:call|phone|ring)\s*kar\w*|wapas\s*call|baat\s*kar\w*|baad\s*mein\s*call|call\s*later)\b"""
+        ).containsMatchIn(lower)
+        val asksSend = Regex(
+            """(?i)\b(send|share|forward|bhej\w*|pdf|file|doc|document|photo|pic|image|location|link|details|number|quote|quotation|estimate|resume|cv)\b"""
+        ).containsMatchIn(lower)
+        val asksSchedule = Regex(
+            """(?i)\b(meeting|meet|milna|milte|mil\w*|schedule|appointment|kal|parso|tomorrow|aaj\s*shaam|baje|\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm))\b"""
+        ).containsMatchIn(lower)
+        val asksPayment = Regex(
+            """(?i)\b(pay|payment|upi|gpay|phonepe|paytm|paise|rupaye|rupees|rs\.?|inr|invoice|bill|transfer|amount|due)\b|₹"""
+        ).containsMatchIn(lower)
+        val asksMessageOrReview = Regex(
+            """(?i)\b(bata\s*de\w*|bol\s*de\w*|pass\s*message|remind\w*|remember|check\s*kar\w*|confirm\w*|approv\w*|urgent|asap|zaroori|zaruri|zaroor)\b"""
+        ).containsMatchIn(lower)
+
+        if (asksCallback) {
+            out.add("Call back $label ($snippet)")
+        }
+        if (asksSend) {
+            out.add("Send / share requested info with $label ($snippet)")
+        }
+        if (asksPayment) {
+            out.add("Check payment / invoice with $label ($snippet)")
+        }
+        if (asksSchedule) {
+            out.add("Confirm schedule / meeting with $label ($snippet)")
+        }
+        if (asksMessageOrReview && out.isEmpty()) {
+            out.add(if (isWhatsApp) "Follow up with $label: \"$snippet\"" else "Review message from $label: \"$snippet\"")
+        }
+        return out.distinct().take(4)
     }
 
     /**

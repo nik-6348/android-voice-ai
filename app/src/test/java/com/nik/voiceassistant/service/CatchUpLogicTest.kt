@@ -130,4 +130,22 @@ class CatchUpLogicTest {
         assertTrue(spoken.contains("Call back Rahul Client at 5 PM"))
         assertTrue(spoken.contains("Send invoice"))
     }
+
+    @Test
+    fun `extractFallbackWhatsAppTasks creates open whatsapp action items and skips completed ones`() {
+        val tasks = CatchUpLogic.extractFallbackWhatsAppTasks(
+            chatKey = "com.whatsapp:rohit",
+            chatTitle = "Rohit",
+            text = "Bhai wo invoice PDF bhej do aur 6 baje call karna",
+            nowMs = 10_000L
+        )
+        assertTrue(tasks.size >= 2)
+        assertTrue(tasks.any { it.text.contains("Call back Rohit") })
+        assertTrue(tasks.any { it.text.contains("Send / share") })
+
+        val withOneDone = tasks.mapIndexed { idx, t -> if (idx == 0) t.copy(done = true) else t }
+        val openRefs = CatchUpLogic.collectOpenWhatsAppTasks(withOneDone)
+        assertEquals(tasks.size - 1, openRefs.size)
+        assertTrue(openRefs.all { it.source == "whatsapp" && it.callerLabel == "Rohit" })
+    }
 }

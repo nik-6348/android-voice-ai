@@ -1001,6 +1001,7 @@ class VoiceSession private constructor(val context: Context) {
     /** One reply from the gateway's /v1/chat/completions, with an optional JPEG attached. */
     private fun chat(prompt: String, jpeg: ByteArray?, what: String): String? {
         val body = JSONObject()
+            .put("model", "gemini-anon")
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
             .put("stream", false)
         if (jpeg != null) {
@@ -3479,13 +3480,17 @@ class VoiceSession private constructor(val context: Context) {
                 durationSec = durationSec,
                 transcript = transcriptLines
             )
-            val raw = if (_apiKey.value.isNotBlank()) chat(prompt, null, "Post-call summary") else null
-            val aiResult = raw?.let { CallSummaryGenerator.parseAiSummaryJson(it) }
+            val gatewayRaw = if (_apiKey.value.isNotBlank()) chat(prompt, null, "Post-call summary") else null
+            val gatewayParsed = gatewayRaw?.let { CallSummaryGenerator.parseAiSummaryJson(it) }
+            val aiResult = gatewayParsed ?: run {
+                val proxyRaw = com.nik.voiceassistant.service.WhatsAppAutoReplyEngine.generateSummaryJsonText(context, prompt)
+                proxyRaw?.let { CallSummaryGenerator.parseAiSummaryJson(it) }
+            }
             val finalRecord = initial.copy(
                 category = aiResult?.category ?: fallback.category,
                 tags = aiResult?.tags?.takeIf { it.isNotEmpty() } ?: fallback.tags,
                 summary = aiResult?.summary?.takeIf { it.isNotBlank() } ?: fallback.summary,
-                actionItems = aiResult?.actionItems ?: fallback.actionItems,
+                actionItems = aiResult?.actionItems?.takeIf { it.isNotEmpty() } ?: fallback.actionItems,
                 isGenerating = false
             )
             CallSummaryStore.save(context, finalRecord)

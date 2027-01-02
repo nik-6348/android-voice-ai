@@ -38,10 +38,12 @@ object CatchUpStore {
     private const val PREF_LAST_REVIEWED_MS = "catchup_last_reviewed_ms"
     private const val PREF_THREAD_REVIEWED_JSON = "catchup_thread_reviewed_json"
     private const val REMINDERS_FILE = "catchup_reminders.json.enc"
+    private const val WA_TASKS_FILE = "catchup_wa_tasks.json.enc"
     private const val CHANNEL_CATCHUP = "shiv_catchup_rolling"
     private const val CHANNEL_REMINDER = "shiv_catchup_reminders"
     private const val NOTIF_ROLLING_ID = 4720
     private const val MAX_REMINDERS = 80
+    private const val MAX_WA_TASKS = 80
     private val gson = Gson()
 
     const val ACTION_FIRE_REMINDER = "com.nik.voiceassistant.action.FIRE_CATCHUP_REMINDER"
@@ -58,6 +60,9 @@ object CatchUpStore {
     private val _reminders = MutableStateFlow<List<CatchUpReminder>>(emptyList())
     val reminders: StateFlow<List<CatchUpReminder>> = _reminders.asStateFlow()
 
+    private val _waTasks = MutableStateFlow<List<WhatsAppActionTask>>(emptyList())
+    val waTasks: StateFlow<List<WhatsAppActionTask>> = _waTasks.asStateFlow()
+
     private val _version = MutableStateFlow(0L)
     val version: StateFlow<Long> = _version.asStateFlow()
 
@@ -65,6 +70,9 @@ object CatchUpStore {
 
     private fun reminderFile(context: Context): File =
         File(context.applicationContext.filesDir, REMINDERS_FILE)
+
+    private fun waTasksFile(context: Context): File =
+        File(context.applicationContext.filesDir, WA_TASKS_FILE)
 
     @Synchronized
     fun ensureLoaded(context: Context) {
@@ -82,6 +90,7 @@ object CatchUpStore {
         val rawMap = prefs.getString(PREF_THREAD_REVIEWED_JSON, null)
         _threadReviewedMap.value = parseThreadMap(rawMap)
         _reminders.value = loadReminders(app)
+        _waTasks.value = loadWaTasks(app)
         loaded = true
     }
 
@@ -99,10 +108,13 @@ object CatchUpStore {
         val app = context.applicationContext
         ensureLoaded(app)
         WhatsAppRuleStore.ensureLoaded(app)
+        backfillWaTasksFromRecentLogs(app, WhatsAppRuleStore.logs.value)
         val calls = CallSummaryStore.getAllMetadata(app)
-        val openTasks = CatchUpLogic.collectOpenCallTasks(calls) { id ->
+        val callTasks = CatchUpLogic.collectOpenCallTasks(calls) { id ->
             CallSummaryStore.getById(app, id)?.actionItems.orEmpty()
         }
+        val waTasks = CatchUpLogic.collectOpenWhatsAppTasks(_waTasks.value)
+        val openTasks = (callTasks + waTasks).sortedByDescending { it.callEndedAtMs }
         return CatchUpLogic.buildSnapshot(
             callsMeta = calls,
             waLogs = WhatsAppRuleStore.logs.value,
@@ -111,6 +123,95 @@ object CatchUpStore {
             lastReviewedAtMs = _lastReviewedMs.value,
             perThreadReviewedMap = _threadReviewedMap.value
         )
+    }
+
+    @Synchronized
+    private fun backfillWaTasksFromRecentLogs(
+        context: Context,
+        logs: List<com.nik.voiceassistant.data.whatsapp.WhatsAppReplyLog>
+    ) {
+        if (logs.isEmpty()) return
+        val existing = _waTasks.value.toMutableList()
+        val seenKeys = existing.map { it.dedupeKey }.toMutableSet()
+        var added = 0
+        for (log in logs.take(25)) {
+            if (log.isGroup || log.status.equals("Paused", ignoreCase = true)) continue
+            val chatKey = "com.whatsapp:${log.chatTitle.trim().lowercase()}"
+            val extracted = CatchUpLogic.extractFallbackWhatsAppTasks(
+                chatKey = chatKey,
+                chatTitle = log.chatTitle,
+                text = log.incomingPreview,
+                nowMs = log.timestampMs
+            )
+            for (item in extracted) {
+                if (seenKeys.add(item.dedupeKey)) {
+                    existing.add(item)
+                    added++
+                }
+            }
+        }
+        if (added > 0) {
+            val sorted = existing.sortedByDescending { it.createdAtMs }.take(MAX_WA_TASKS)
+            _waTasks.value = sorted
+            EncryptedFileVault.writeEncryptedText(context, waTasksFile(context), gson.toJson(sorted))
+        }
+    }
+
+    @Synchronized
+    fun captureWhatsAppActionItems(
+        context: Context,
+        chatKey: String,
+        chatTitle: String,
+        text: String,
+        explicitTasks: List<String>? = null,
+        timestampMs: Long = System.currentTimeMillis()
+    ): Int {
+        val app = context.applicationContext
+        ensureLoaded(app)
+        val items = if (!explicitTasks.isNullOrEmpty()) {
+            explicitTasks.mapNotNull { raw ->
+                val clean = Redactor.forStorage(raw.trim()).take(140)
+                if (clean.isBlank()) null
+                else WhatsAppActionTask(
+                    chatKey = chatKey,
+                    chatTitle = Redactor.forStorage(chatTitle.trim()).ifBlank { "WhatsApp" },
+                    text = clean,
+                    dedupeKey = CatchUpLogic.buildWhatsAppTaskDedupeKey(chatKey, clean),
+                    createdAtMs = timestampMs,
+                    done = false
+                )
+            }
+        } else {
+            CatchUpLogic.extractFallbackWhatsAppTasks(
+                chatKey = chatKey,
+                chatTitle = Redactor.forStorage(chatTitle.trim()).ifBlank { "WhatsApp" },
+                text = Redactor.forStorage(text),
+                nowMs = timestampMs
+            )
+        }
+        if (items.isEmpty()) return 0
+
+        val existing = _waTasks.value.toMutableList()
+        val seenKeys = existing.map { it.dedupeKey }.toMutableSet()
+        var added = 0
+        for (item in items) {
+            if (seenKeys.add(item.dedupeKey)) {
+                existing.add(0, item)
+                added++
+            }
+        }
+        if (added > 0) {
+            persistWaTasks(app, existing.take(MAX_WA_TASKS))
+        }
+        return added
+    }
+
+    @Synchronized
+    fun markWaTaskDone(context: Context, id: String, done: Boolean = true) {
+        val app = context.applicationContext
+        ensureLoaded(app)
+        val updated = _waTasks.value.map { if (it.id == id) it.copy(done = done) else it }
+        persistWaTasks(app, updated)
     }
 
     @Synchronized
@@ -397,6 +498,23 @@ object CatchUpStore {
         _reminders.value = list
         _version.value = System.currentTimeMillis()
         EncryptedFileVault.writeEncryptedText(context, reminderFile(context), gson.toJson(list))
+    }
+
+    private fun loadWaTasks(context: Context): List<WhatsAppActionTask> {
+        val f = waTasksFile(context)
+        if (!f.exists()) return emptyList()
+        return runCatching {
+            val raw = EncryptedFileVault.readText(context, f) ?: return emptyList()
+            gson.fromJson<List<WhatsAppActionTask>>(raw, object : TypeToken<List<WhatsAppActionTask>>() {}.type)
+                .orEmpty()
+                .filterNotNull()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistWaTasks(context: Context, list: List<WhatsAppActionTask>) {
+        _waTasks.value = list
+        _version.value = System.currentTimeMillis()
+        EncryptedFileVault.writeEncryptedText(context, waTasksFile(context), gson.toJson(list))
     }
 }
 

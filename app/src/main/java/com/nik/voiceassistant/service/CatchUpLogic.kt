@@ -28,7 +28,18 @@ data class PendingCallTaskRef(
     val callerLabel: String,
     val callerNumber: String?,
     val callEndedAtMs: Long,
-    val item: CallActionItem
+    val item: CallActionItem,
+    val source: String = "call"
+)
+
+data class WhatsAppActionTask(
+    val id: String = UUID.randomUUID().toString(),
+    val chatKey: String,
+    val chatTitle: String,
+    val text: String,
+    val dedupeKey: String,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val done: Boolean = false
 )
 
 data class CatchUpReminder(
@@ -166,6 +177,45 @@ object CatchUpLogic {
         return out.sortedByDescending { it.callEndedAtMs }
     }
 
+    fun buildWhatsAppTaskDedupeKey(chatKey: String, text: String): String =
+        "${chatKey.trim().lowercase(Locale.ENGLISH)}|${text.trim().lowercase(Locale.ENGLISH).take(90)}"
+
+    fun extractFallbackWhatsAppTasks(
+        chatKey: String,
+        chatTitle: String,
+        text: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<WhatsAppActionTask> {
+        val label = chatTitle.trim().ifBlank { "WhatsApp" }
+        return com.nik.voiceassistant.data.call.CallSummaryGenerator
+            .extractActionItemsFromText(label, text, isWhatsApp = true)
+            .map { taskText ->
+                WhatsAppActionTask(
+                    chatKey = chatKey,
+                    chatTitle = label,
+                    text = taskText,
+                    dedupeKey = buildWhatsAppTaskDedupeKey(chatKey, taskText),
+                    createdAtMs = nowMs,
+                    done = false
+                )
+            }
+    }
+
+    fun collectOpenWhatsAppTasks(tasks: List<WhatsAppActionTask>): List<PendingCallTaskRef> =
+        tasks
+            .filter { !it.done && it.text.isNotBlank() }
+            .sortedByDescending { it.createdAtMs }
+            .map { t ->
+                PendingCallTaskRef(
+                    callId = "wa:${t.chatKey}",
+                    callerLabel = t.chatTitle,
+                    callerNumber = null,
+                    callEndedAtMs = t.createdAtMs,
+                    item = CallActionItem(id = t.id, text = t.text, done = false),
+                    source = "whatsapp"
+                )
+            }
+
     fun buildSnapshot(
         callsMeta: List<CallSummaryMeta>,
         waLogs: List<WhatsAppReplyLog>,
@@ -260,9 +310,10 @@ object CatchUpLogic {
             }
         }
         if (snapshot.openCallTasks.isNotEmpty()) {
-            append("Open call tasks (${snapshot.openCallTasks.size}):\n")
+            append("Open follow-up tasks (${snapshot.openCallTasks.size}):\n")
             snapshot.openCallTasks.take(maxItems).forEach { t ->
-                append("- [${t.callerLabel}] ${t.item.text}\n")
+                val tag = if (t.source == "whatsapp") "WA: ${t.callerLabel}" else t.callerLabel
+                append("- [$tag] ${t.item.text}\n")
             }
         }
         if (snapshot.activeReminders.isNotEmpty()) {
